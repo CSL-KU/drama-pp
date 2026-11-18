@@ -22,10 +22,9 @@
 #include <fstream>
 #include <string>
 #include "measure.h"
+#include "mapping_solver.h"
 
 
-#define POINTER_SIZE       (sizeof(void*) * 8) // #of bits of a pointer
-#define MAX_XOR_BITS       15    // orig: 7
 // ------------ global settings ----------------
 int verbosity = 1;
 size_t g_page_size;
@@ -50,7 +49,6 @@ char* g_output_file = nullptr;
 #define MAX_HIST_SIZE 2000
 
 std::vector <std::vector<addrpair>> sets;
-std::map<int, std::vector<pointer> > functions;
 
 int g_pagemap_fd = -1;
 void *mapping;
@@ -121,7 +119,7 @@ void setupMapping() {
 
 // ----------------------------------------------
 size_t frameNumberFromPagemap(size_t value) {
-    return value & ((1ULL << 54) - 1);
+    return value & ((1ULL << 55) - 1);
 }
 
 pointer getPhysicalAddr(pointer virtual_addr) {
@@ -134,6 +132,11 @@ pointer getPhysicalAddr(pointer virtual_addr) {
     assert(value & (1ULL << 63));
 
     pointer frame_num = frameNumberFromPagemap(value);
+    if (frame_num == 0) {
+        fprintf(stderr, "Physical page numbers are unavailable in /proc/self/pagemap; "
+                        "run with CAP_SYS_ADMIN (usually sudo)\n");
+        exit(1);
+    }
     return (frame_num * g_page_size) | (virtual_addr & (g_page_size - 1));
 }
 
@@ -219,284 +222,57 @@ void getRandomAddress(pointer *virt, pointer *phys) {
     *phys = getPhysicalAddr(*virt);
 }
 
-// Count bits in 64-bit word
-static inline int popcount64(uint64_t x) {
-    return __builtin_popcountll(x);
+// Solve both live timing sets and explicitly supplied offline sets through the
+// same verified solver. Do not open the output until recovery has succeeded.
+static int solve_mapping(const drama::BankSets& banks,
+                         const std::vector<drama::Region>& ranges, bool automatic) {
+    try {
+        drama::SolverOptions options;
+        options.low = g_start_bit;
+        options.high = g_end_bit;
+        options.automatic = automatic;
+        logInfo("Recovering mappings from %zu same-bank sets\n", banks.size());
+        fflush(stdout);
+        const auto recovered = drama::recover(banks, ranges, options);
+        const bool sectioned = automatic || !ranges.empty();
+        drama::write_map(std::cout, recovered, sectioned);
+        const char* filename = g_output_file ? g_output_file : "map.txt";
+        std::ofstream output(filename);
+        if (!output) throw std::runtime_error(std::string("cannot open output file: ") + filename);
+        drama::write_map(output, recovered, sectioned);
+        output.close();
+        if (!output) throw std::runtime_error(std::string("cannot write output file: ") + filename);
+        printf("Verified bank mapping saved to %s (%zu region%s)\n",
+               filename, recovered.size(), recovered.size() == 1 ? "" : "s");
+        return 0;
+    } catch (const std::exception& error) {
+        fprintf(stderr, "Mapping recovery failed: %s\n", error.what());
+        return 1;
+    }
 }
 
-// ----------------------------------------------
-int xor64(pointer addr) {
-    return (popcount64(addr)) & 1;
-}
-
-// xor64: compute parity (XOR of all bits) of a 64-bit value.
-// It uses `pop` to count ones in the low and high 32-bit halves and
-// returns parity (0 or 1). This is used to evaluate parity-based
-// bank-indexing functions.
-
-// ----------------------------------------------
-int apply_bitmask(pointer addr, pointer mask) {
-    return xor64(addr & mask);
-}
-
-// apply_bitmask: apply `mask` to `addr` and return the parity (0/1)
-// of the selected bits. In the context of bank-function discovery, the
-// code checks whether this parity is constant for all addresses in a set.
-
-// ----------------------------------------------
-char *name_bits(pointer mask) {
-    static char name[256], bn[8];
-    strcpy(name, "");
-    for (int i = 0; i < sizeof(pointer) * 8; i++) {
-        if (mask & (1ull << i)) {
-            sprintf(bn, "%d ", i);
-            strcat(name, bn);
-        }
-    }
-    return name;
-}
-
-// name_bits: return a human-readable string listing the bit positions
-// set in `mask`. Example: mask with bits 5 and 7 => "5 7". Used for
-// printing and saving discovered functions.
-
-
-// ----------------------------------------------
-std::vector<double> prob_function(std::vector <pointer> masks, int align_bit) {
-    std::vector<double> prob;
-    for (std::vector<pointer>::iterator it = masks.begin(); it != masks.end();
-         it++) {
-        pointer mask = *it;
-        int count = 0;            // number of sets with parity == 1
-        int used_sets = 0;        // number of non-empty sets considered
-
-        for (int set = 0; set < sets.size(); set++) {
-            if (sets[set].size() == 0) continue;
-
-            // majority voting across addresses in this set for robustness
-            int ones = 0;
-            for (size_t a = 0; a < sets[set].size(); a++) {
-                if (apply_bitmask(sets[set][a].second, mask)) ones++;
-            }
-            // all addresses in the set must have parity 1 to count this set as 1
-            int parity = (ones == (int)sets[set].size()) ? 1 : 0;
-            if (parity) count++;
-            used_sets++;
-        }
-
-        double p = 0.0;
-        if (used_sets > 0) p = (double) count / (double) used_sets;
-        // logDebug("%s: %.2f (used_sets=%d)\n", name_bits(mask), p, used_sets);
-        prob.push_back(p);
-    }
-    return prob;
-}
-
-// ---------------- GF(2) linear solver helpers ----------------
-
-// Build GF(2) matrix rows as uint64_t if B <= 64. We restrict to B<=64
-// in the simple implementation below to pack columns into a single word.
-// For larger B the code would need vector<uint64_t> rows.
-
-// find_function_linear:
-// Build linear equations v dot x = 0 (mod2) from set address pairs
-// and solve for x (unknown mask bits) using Gaussian elimination over GF(2).
-// Then enumerate nullspace combinations (when small) to find solutions with
-// Hamming weight == bits. Returns masks shifted left by g_start_bit.
-std::vector<pointer> find_function_linear(int bits, int pointer_bit, int align_bit) {
-    std::vector<pointer> results;
-
-    // remaining bit window: consider bits from align_bit .. g_end_bit inclusive
-    int B = (g_end_bit + 1 - align_bit);
-    if (B <= 0 || B > 64) {
-        // fallback: empty (unsupported B for this simple solver)
-        logWarning("find_function_linear: unsupported bit-window B=%d\n", B);
-        return results;
-    }
-
-    // Build equation matrix: for each set, for each address a != base, add equation
-    // ( (base ^ a) >> align_bit ) & ((1<<B)-1)  dot x == 0
-    std::vector<uint64_t> rows;
-    uint64_t mask_window = (B == 64) ? ~0ULL : ((1ULL << B) - 1);
-
-    for (size_t s = 0; s < sets.size(); s++) {
-        if (sets[s].size() <= 1) continue;
-        uint64_t base = (sets[s][0].second >> align_bit) & mask_window;
-        for (size_t j = 1; j < sets[s].size(); j++) {
-            uint64_t v = ((sets[s][j].second >> align_bit) & mask_window) ^ base;
-            if (v == 0) continue; // trivial equation
-            rows.push_back(v);
-        }
-    }
-
-    if (rows.empty()) return results;
-
-    // Gaussian elimination (row-reduction) over GF(2)
-    int m = rows.size();
-    int row = 0;
-    std::vector<int> pivot_col(B, -1);
-
-    for (int col = 0; col < B && row < m; col++) {
-        // find pivot row with bit 'col' set
-        int sel = -1;
-        for (int r = row; r < m; r++) {
-            if ((rows[r] >> col) & 1ULL) { sel = r; break; }
-        }
-        if (sel == -1) continue;
-        // swap
-        std::swap(rows[row], rows[sel]);
-        pivot_col[col] = row;
-        // eliminate this bit from all other rows
-        for (int r = 0; r < m; r++) {
-            if (r != row && ((rows[r] >> col) & 1ULL)) {
-                rows[r] ^= rows[row];
+static drama::BankSets read_sets(const std::vector<std::string>& filenames) {
+    drama::BankSets banks;
+    for (const auto& filename : filenames) {
+        std::ifstream input(filename);
+        if (!input) throw std::runtime_error("cannot open set file: " + filename);
+        std::vector<uint64_t> bank;
+        std::string line;
+        size_t line_number = 0;
+        while (std::getline(input, line)) {
+            ++line_number;
+            line = drama::trim(line.substr(0, line.find('#')));
+            if (line.empty()) continue;
+            try { bank.push_back(drama::number(line)); }
+            catch (const std::exception& error) {
+                throw std::runtime_error(filename + ":" + std::to_string(line_number) + ": " + error.what());
             }
         }
-        row++;
+        if (input.bad()) throw std::runtime_error("cannot read set file: " + filename);
+        if (bank.empty()) throw std::runtime_error("empty set file: " + filename);
+        banks.push_back(std::move(bank));
     }
-
-    int rank = row;
-    int nullity = B - rank;
-    logDebug("GF2 solve: B=%d, equations=%d, rank=%d, nullity=%d\n", B, m, rank, nullity);
-
-    // Determine free columns (those not pivot)
-    std::vector<int> free_cols;
-    for (int c = 0; c < B; c++) {
-        if (pivot_col[c] == -1) free_cols.push_back(c);
-    }
-
-    // If nullity == 0 then only zero solution -> no non-zero mask
-    if (nullity == 0) return results;
-
-    // Build nullspace basis vectors (t = nullity)
-    // For each free column f, set x[f]=1 and compute pivot columns via rows
-    std::vector<uint64_t> basis; basis.reserve(nullity);
-    for (int fi = 0; fi < (int)free_cols.size(); fi++) {
-        uint64_t vec = 0;
-        int fcol = free_cols[fi];
-        // set free bit
-        vec |= (1ULL << fcol);
-        // compute pivot bits: for each pivot column pcol, x[pcol] = rows[pivot_row][fcol]
-        for (int pcol = 0; pcol < B; pcol++) {
-            int prow = pivot_col[pcol];
-            if (prow == -1) continue;
-            // if entry at (prow, fcol) is 1 then pivot bit must be 1
-            if ((rows[prow] >> fcol) & 1ULL) vec |= (1ULL << pcol);
-        }
-        basis.push_back(vec);
-    }
-
-    // Now enumerate combinations of basis vectors to find solutions with Hamming weight == bits
-    int t = basis.size();
-    const int ENUM_LIMIT = 22; // up to 2^22 ~ 4M combos; adjust as needed
-    if (t <= ENUM_LIMIT) {
-        uint64_t combos = (1ULL << t);
-        for (uint64_t mask = 1; mask < combos; mask++) {
-            uint64_t vec = 0;
-            // combine basis
-            uint64_t mm = mask;
-            while (mm) {
-                int b = __builtin_ctzll(mm);
-                vec ^= basis[b];
-                mm &= mm - 1;
-            }
-            if ((int)popcount64(vec) == bits) {
-                // shift by g_start_bit to match existing code convention
-                results.push_back((pointer) (vec << g_start_bit));
-            }
-        }
-    } else {
-        // Nullity too large to enumerate fully. Use heuristics:
-        //  - include each single basis vector if weight matches
-        //  - include some pairwise combinations (cap)
-        const int PAIR_CAP = 20000;
-        for (int i = 0; i < t; i++) {
-            uint64_t v = basis[i];
-            if ((int)popcount64(v) == bits) results.push_back((pointer) (v << g_start_bit));
-        }
-        int added = 0;
-        for (int i = 0; i < t && added < PAIR_CAP; i++) {
-            for (int j = i + 1; j < t && added < PAIR_CAP; j++) {
-                uint64_t v = basis[i] ^ basis[j];
-                if ((int)popcount64(v) == bits) {
-                    results.push_back((pointer) (v << g_start_bit));
-                    added++;
-                }
-            }
-        }
-        // If still empty, include low-weight basis combinations by greedy
-        if (results.empty()) {
-            // greedy: try combinations formed by XORing up to 4 smallest-weight basis vectors
-            std::vector<std::pair<int,int>> weights; weights.reserve(t);
-            for (int i = 0; i < t; i++) weights.emplace_back(popcount64(basis[i]), i);
-            std::sort(weights.begin(), weights.end());
-            int limit = std::min(t, 12);
-            for (int i = 0; i < limit; i++) {
-                for (int j = i; j < limit; j++) {
-                    for (int k = j; k < limit; k++) {
-                        uint64_t v = basis[weights[i].second] ^ basis[weights[j].second] ^ basis[weights[k].second];
-                        if ((int)popcount64(v) == bits) results.push_back((pointer) (v << g_start_bit));
-                    }
-                }
-            }
-        }
-    }
-
-    // Deduplicate results
-    std::sort(results.begin(), results.end());
-    results.erase(std::unique(results.begin(), results.end()), results.end());
-    return results;
-}
-
-
-// ----------------------------------------------
-void save_bank_functions(const char* filename,
-                        const std::map<int, std::vector<pointer>>& functions,
-                        const std::vector<pointer>& false_positives,
-                        const std::map<int, std::vector<pointer>>& duplicates,
-                        const std::map<int, std::vector<double>>& prob) {
-    FILE* fp = fopen(filename, "w");
-    if (!fp) {
-        fprintf(stderr, "Error: Cannot open output file %s for writing\n", filename);
-        return;
-    }
-
-    // Save found functions
-    for (int bits = 1; bits <= MAX_XOR_BITS; bits++) {
-        for (int i = 0; i < functions.at(bits).size(); i++) {
-            bool show = true;
-
-            // Skip false positives
-            for (int fp = 0; fp < false_positives.size(); fp++) {
-                if ((functions.at(bits)[i] & false_positives[fp]) == false_positives[fp]) {
-                    show = false;
-                    break;
-                }
-            }
-            if (!show) continue;
-
-            // Skip duplicates
-            for (int dup = 0; dup < duplicates.at(bits).size(); dup++) {
-                if (functions.at(bits)[i] == duplicates.at(bits)[dup]) {
-                    show = false;
-                    break;
-                }
-            }
-            if (!show) continue;
-
-            // Write the function to file
-            // Each line contains the physical address bits that are XORed
-            char* bit_string = name_bits(functions.at(bits)[i]);
-            // Remove trailing space
-            if (strlen(bit_string) > 0 && bit_string[strlen(bit_string)-1] == ' ') {
-                bit_string[strlen(bit_string)-1] = '\0';
-            }
-            fprintf(fp, "%s\n", bit_string);
-        }
-    }
-
-    fclose(fp);
-    printf("Bank mapping functions saved to %s\n", filename);
+    return banks;
 }
 
 static uint64_t l1d_set_mask = 0;
@@ -559,7 +335,7 @@ void usage()
     printf("  -e <end_bit>        Ending bit for function search (default: 40)\n");
     printf("  -c <cpu_affinity>   CPU core to bind to (default: 0)\n");
     printf("  -g <mapping_size>   Size of memory mapping in GB (default: 1GB)\n");
-    printf("  -m <mapping_size>   Size of memory mapping with optional suffix (e.g. 512M, 2G) (default: 1GB)\n");
+    printf("  -m <mapping_size>   Size of memory mapping in MB (default: 1024)\n");
     printf("  -r <scale_factor>   Scale factor for timing results (default: 1)\n");
     printf("  -i <num_reads_outer> Number of outer loop reads for timing (default: 10)\n");
     printf("  -j <num_reads_inner> Number of inner loop reads for timing (default: 1, use higher for ARM64)\n");
@@ -568,6 +344,9 @@ void usage()
     printf("  -t <samebank_threshold> Threshold in cycles to separate same-bank from different-bank timings (default: auto-detect)\n");
     printf("  -v <verbosity>      Verbosity level (0=silent, higher=more verbose, default: 1)\n");
     printf("  -f <output_file>    Output file to save discovered bank functions (default `map.txt`)\n");
+    printf("  -A                  Automatically discover range/bit-selected mapping regions\n");
+    printf("  -R <start:end>      Restrict to an inclusive physical range (repeatable, hex or decimal)\n");
+    printf("  -I <set_file>       Solve saved same-bank physical addresses without measuring (repeatable)\n");
     printf("  -L                  Disable same-L1D-set filtering\n");
     printf("  -V                  Disable set validation\n");
 }
@@ -589,6 +368,9 @@ int main(int argc, char *argv[]) {
     int quit_sets = -1; // number of sets to quit early
     bool validate_sets = true;
     bool duplicate_check = true;
+    bool automatic_regions = false;
+    std::vector<drama::Region> physical_ranges;
+    std::vector<std::string> input_sets;
 
     // print the commandline used
     printf("Command:");
@@ -597,7 +379,7 @@ int main(int argc, char *argv[]) {
     }
     printf("\n");
 
-    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:v:f:LVDh")) != -1) {
+    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:v:f:R:I:ALVDh")) != -1) {
         switch (c) {
         case 'b':
             g_start_bit = atoi(optarg);
@@ -641,6 +423,19 @@ int main(int argc, char *argv[]) {
         case 'f':
             g_output_file = optarg;
             break;
+        case 'A':
+            automatic_regions = true;
+            break;
+        case 'R':
+            try { physical_ranges.push_back(drama::range(optarg)); }
+            catch (const std::exception& error) {
+                fprintf(stderr, "Invalid -R range: %s\n", error.what());
+                return 1;
+            }
+            break;
+        case 'I':
+            input_sets.push_back(optarg);
+            break;
         case 'L':
             enable_l1d_filter = false;
             break;
@@ -658,6 +453,30 @@ int main(int argc, char *argv[]) {
             usage();
             exit(1);
             break;
+        }
+    }
+
+    if (optind != argc || g_start_bit < 0 || g_end_bit > 63 || g_start_bit > g_end_bit ||
+        expected_sets < 2 || expected_sets > 1048576 || target_n < 8 || g_scale_factor <= 0 ||
+        num_reads_outer == 0 || num_reads_inner == 0 ||
+        (input_sets.empty() && (g_start_bit > 30 || mapping_size < 4096 ||
+                               mapping_size < (1ULL << g_start_bit)))) {
+        fprintf(stderr, "Invalid arguments: check search bits, sample counts, timing loops, and mapping size\n");
+        return 1;
+    }
+    std::sort(physical_ranges.begin(), physical_ranges.end(),
+              [](const drama::Region& a, const drama::Region& b) { return a.first < b.first; });
+    for (size_t i = 1; i < physical_ranges.size(); ++i) {
+        if (physical_ranges[i].first <= physical_ranges[i - 1].last) {
+            fprintf(stderr, "Input physical ranges overlap\n");
+            return 1;
+        }
+    }
+    if (!input_sets.empty()) {
+        try { return solve_mapping(read_sets(input_sets), physical_ranges, automatic_regions); }
+        catch (const std::exception& error) {
+            fprintf(stderr, "Cannot load saved sets: %s\n", error.what());
+            return 1;
         }
     }
 
@@ -705,9 +524,21 @@ int main(int argc, char *argv[]) {
     tries = expected_sets * target_n; // #of address samples to try.
 
     // build address pool
-    while (int cur_count = addr_pool.size() < tries) {
+    if (mapping_size / (1ULL << g_start_bit) < tries) {
+        fprintf(stderr, "Memory mapping is too small for the requested address pool\n");
+        return 1;
+    }
+    size_t attempts = 0;
+    while (addr_pool.size() < tries) {
+        if (++attempts > tries * 1000) {
+            fprintf(stderr, "Cannot sample enough addresses in the requested physical ranges; "
+                            "increase -g/-m or change -R\n");
+            return 1;
+        }
         getRandomAddress(&second, &second_phys);
-        addr_pool.insert(std::make_pair(second, second_phys));
+        bool include = physical_ranges.empty();
+        for (const auto& region : physical_ranges) include |= region.contains(second_phys);
+        if (include) addr_pool.insert(std::make_pair(second, second_phys));
     }
 
     auto ait = addr_pool.begin();
@@ -717,7 +548,7 @@ int main(int argc, char *argv[]) {
     logDebug("Address pool size: %lu\n", addr_pool.size());
 
     // row hit timing
-    t = getTiming(base, base + 64);
+    t = getTiming(base, base ^ 64);
     logInfo("Average ROW hit cycles: %ld \n", t);
 
     int failed;
@@ -726,10 +557,10 @@ int main(int argc, char *argv[]) {
     int prev_found_cycle = 0;
 
     while (found_sets < expected_sets) {
-        for (size_t i = 0; i < MAX_HIST_SIZE; ++i)
-            hist[i] = 0;
         failed = 0;
     search_set:
+        for (size_t i = 0; i < MAX_HIST_SIZE; ++i) hist[i] = 0;
+        if (addr_pool.empty()) break;
         failed++;
         if (failed > 10) {
             logWarning("%s\n", "Couldn't find set after 10 tries, giving up, sorry!");
@@ -800,7 +631,7 @@ int main(int argc, char *argv[]) {
         printf("Measured %lu addresses\n", measure_count);
 
         // add rowhit timing sample to ensure at least one rowhit timing is present in the histogram
-        t = getTiming(base, base + 64);
+        t = getTiming(base, base ^ 64);
         timing[t].push_back(std::make_pair(base, base_phys));
 
         // identify sets -> must be on the right, separated in the histogram
@@ -921,11 +752,13 @@ int main(int argc, char *argv[]) {
 	    printf("found(cycles): %d newset_sz: %lu (expected_sz: %lu) pool_sz: %lu\n",
                  found, new_set.size(), tries/expected_sets, addr_pool.size());
 
-        if (new_set.size() <= tries / expected_sets * 0.1) {
+        if (new_set.size() < 8 ||
+            (!automatic_regions && physical_ranges.empty() &&
+             new_set.size() <= tries / expected_sets * 0.1)) {
             logWarning("Set must be wrong, contains too few addresses (%lu). Try again...\n", new_set.size());
             goto search_set;
         }
-        if (new_set.size() > tries / expected_sets * 2) {
+        if (!automatic_regions && physical_ranges.empty() && new_set.size() > tries / expected_sets * 2) {
 	        logWarning("Set must be wrong, contains too many addresses (expected: %lu/found: %ld). Try again...\n", tries / expected_sets, new_set.size());
             goto search_set;
         }
@@ -945,6 +778,10 @@ int main(int argc, char *argv[]) {
                 }
             }
             logDebug("Validation done. New set size: %lu\n", new_set.size());
+        }
+        if (new_set.size() < 8) {
+            logWarning("Validated set has too few addresses (%zu), trying again\n", new_set.size());
+            goto search_set;
         }
         // remove found addresses from pool
         logDebug("Removing found addresses from pool (%lu) -->", addr_pool.size());
@@ -992,159 +829,22 @@ int main(int argc, char *argv[]) {
         fclose(f);
     }
 
-    // try to find a xor function
-    std::map<int, std::vector<double> > prob;
-    for (int bits = 1; bits <= MAX_XOR_BITS; bits++) {
-        // Use linear GF(2) solver instead of expensive combinatorial enumeration
-        functions[bits] = find_function_linear(bits, POINTER_SIZE, g_start_bit);
-        prob[bits] = prob_function(functions[bits], g_start_bit);
+    if (quit_sets <= 0 && size_t(found_sets) != expected_sets) {
+        fprintf(stderr, "Did not find all expected banks; increase sampling coverage or check "
+                        "-s and the timing threshold. The map will not be replaced.\n");
+        munmap(mapping, mapping_size);
+        close(g_pagemap_fd);
+        return 1;
     }
 
-    // filter out false positives
-    std::vector <pointer> false_positives;
-    for (int bits = 1; bits <= MAX_XOR_BITS; bits++) {
-        for (int j = 0; j < prob[bits].size(); j++) {
-            if (prob[bits][j] <= 0.01 || prob[bits][j] >= 0.99) {
-                // false positives, this bits are always 0 or 1
-                false_positives.push_back(functions[bits][j]);
-                // logDebug("False positive function: %s\n", name_bits(functions[bits][j]));
-            }
-        }
+    drama::BankSets banks;
+    for (const auto& set : sets) {
+        std::vector<uint64_t> bank;
+        for (const auto& address : set) bank.push_back(address.second);
+        banks.push_back(std::move(bank));
     }
-
-    // optimize functions -> remove all, that are combinations of others
-    std::map<int, std::vector<pointer> > duplicates;
-
-    // get dimensions
-    uint64_t rows = 0, cols = 0;
-    // find number of functions, highest bit and lowest bit
-    for (int bits = 1; bits <= MAX_XOR_BITS; bits++) {
-        rows += functions[bits].size();
-	    logDebug("functions[%d].size(): %ld\n", bits, functions[bits].size());
-        for (pointer f : functions[bits]) {
-            if (f > cols) cols = f;
-        }
-    }
-    cols = (int) (std::log2(cols) + 0.5) + 1;
-
-    // allocate matrix
-    int **matrix = new int *[rows];
-    for (int r = 0; r < rows; r++) {
-        matrix[r] = new int[cols];
-    }
-
-    // build matrix
-    int r = 0;
-    for (int bits = 1; bits <= MAX_XOR_BITS; bits++) {
-        for (pointer f : functions[bits]) {
-
-            for (int b = 0; b < cols; b++) {
-                matrix[r][cols - b - 1] = (f & (1ull << b)) ? 1 : 0;
-            }
-            r++;
-        }
-    }
-
-    // transpose matrix
-    int **matrix_t = new int *[cols];
-    for (int r = 0; r < cols; r++) {
-        matrix_t[r] = new int[rows];
-    }
-    for (int i = 0; i < rows; i++) {
-        for (int j = 0; j < cols; j++) {
-            matrix_t[j][i] = matrix[i][j];
-        }
-    }
-
-    int i = 0;
-    int j = 0;
-    int t_rows = cols;
-    int t_cols = rows;
-    std::vector<int> jb;
-    // gauss-jordan
-    while (i < t_rows && j < t_cols) {
-
-        // get value and index of largest element in current column j
-        int max_v = -9999, max_p = 0;
-        for (int p = i; p < t_rows; p++) {
-            if (matrix_t[p][j] > max_v) {
-                max_v = matrix_t[p][j];
-                max_p = p;
-            }
-        }
-        if (max_v == 0) {
-            // column is zero, goto next
-            j++;
-        } else {
-            // remember column index
-            jb.push_back(j);
-            // swap i-th and max_p-th row
-            int *temp_row = matrix_t[i];
-            matrix_t[i] = matrix_t[max_p];
-            matrix_t[max_p] = temp_row;
-
-            // subtract multiples of the pivot row from all other rows
-            for (int k = 0; k < t_rows; k++) {
-                if (k == i) continue;
-                int kj = matrix_t[k][j];
-                for (int p = j; p < t_cols; p++) {
-                    matrix_t[k][p] ^= kj & matrix_t[i][p];
-                }
-            }
-            i++;
-            j++;
-        }
-    }
-
-    std::cout << "reduced to " << jb.size() << " functions" << std::endl;
-
-    // remove duplicates
-    r = 0;
-    for (int bits = 1; bits <= MAX_XOR_BITS; bits++) {
-        for (pointer f : functions[bits]) {
-            if (std::find(jb.begin(), jb.end(), r) == jb.end()) {
-                duplicates[bits].push_back(f);
-            }
-            r++;
-        }
-    }
-
-    for (int i = 0; i < rows; i++) {
-        delete[] matrix[i];
-    }
-    delete[] matrix;
-
-
-    // display found functions
-    for (int bits = 1; bits <= MAX_XOR_BITS; bits++) {
-	    logDebug("Bits: %d, sz=%d\n", bits, (int)functions[bits].size());
-
-        for (int i = 0; i < functions[bits].size(); i++) {
-            bool show = true;
-            for (int fp = 0; fp < false_positives.size(); fp++) {
-                if ((functions[bits][i] & false_positives[fp]) == false_positives[fp]) {
-                    show = false;
-                    break;
-                }
-            }
-            if (!show) continue;
-
-            for (int dup = 0; dup < duplicates[bits].size(); dup++) {
-                if (functions[bits][i] == duplicates[bits][dup]) {
-                    show = false;
-                };
-            }
-            if (!show)
-                continue;
-
-            printf("%s (Correct: %d%%)\n", name_bits(functions[bits][i]),
-                   (int) (100 - fabs(0.5 - prob[bits][i]) * 200));
-        }
-    }
-
-    // Save bank mapping functions to file
-    const char* output_filename = g_output_file ? g_output_file : "map.txt";
-    save_bank_functions(output_filename, functions, false_positives, duplicates, prob);
-
-    fprintf(stderr, "Finishing\n");
+    const int result = solve_mapping(banks, physical_ranges, automatic_regions);
+    munmap(mapping, mapping_size);
+    close(g_pagemap_fd);
+    return result;
 }

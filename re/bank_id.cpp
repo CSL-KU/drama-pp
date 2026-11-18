@@ -8,67 +8,7 @@
 #include <dirent.h>
 #include <sched.h>
 #include <unistd.h>
-
-int g_debug = 0;
-static std::vector<std::vector<int>> g_bank_functions;
-
-// Read bank bit mapping functions from file
-void read_bank_map_file(const char* filename) {
-    FILE* fp = fopen(filename, "r");
-    if (!fp) {
-        fprintf(stderr, "Error: Cannot open map file %s\n", filename);
-        exit(1);
-    }
-
-    char line[256];
-    g_bank_functions.clear();
-
-    while (fgets(line, sizeof(line), fp)) {
-        // Skip empty lines and comments
-        if (line[0] == '\n' || line[0] == '#') continue;
-        std::vector<int> function_bits;
-        char* token = strtok(line, " \t\n");
-        while (token != nullptr) {
-            int bit = atoi(token);
-            function_bits.push_back(bit);
-            token = strtok(nullptr, " \t\n");
-        }
-        if (!function_bits.empty()) {
-            g_bank_functions.push_back(function_bits);
-        }
-    }
-    fclose(fp);
-
-    if (g_debug) {
-        printf("Loaded %zu bank mapping functions:\n", g_bank_functions.size());
-        for (size_t i = 0; i < g_bank_functions.size(); i++) {
-            printf("Function %zu: XOR bits ", i);
-            for (int bit : g_bank_functions[i]) {
-                printf("%d ", bit);
-            }
-            printf("\n");
-        }
-    }
-}
-
-int paddr_to_color(unsigned long mask, unsigned long paddr)
-{
-    int color = 0;
-    for (size_t func_idx = 0; func_idx < g_bank_functions.size(); func_idx++) {
-        int bit_result = 0;
-        
-        // XOR all the specified bits for this function
-        for (int bit_pos : g_bank_functions[func_idx]) {
-            bit_result ^= ((paddr >> bit_pos) & 0x1);
-        }
-        
-        // Set the corresponding bit in the color
-        if (bit_result) {
-            color |= (1 << func_idx);
-        }
-    }
-    return color;
-}
+#include "bank_mapping.h"
 
 // Append L1D/L2/L3 indices using the current CPU's cache geometry.
 // Assumes contiguous physical-address set bits; hashing/slices are not modeled.
@@ -131,16 +71,19 @@ int main(int argc, char *argv[]) {
                   << "  -c  Include L1D, L2, and L3 set indices\n";
         return 1;
     }
-    uint64_t address = std::stoull(argv[optind + 1], nullptr, 0);
-
-    read_bank_map_file(argv[optind]);
-
-    int bank_num = 0;
-
-    bank_num = paddr_to_color(0, address);
-    std::cout << "0x" << std::hex << address << ' ' << std::dec << bank_num;
-    if (print_cache) print_cache_set_indices(address);
-    std::cout << std::endl;
+    try {
+        const uint64_t address = drama::number(argv[optind + 1]);
+        std::ifstream input(argv[optind]);
+        if (!input) throw std::runtime_error(std::string("cannot open map file: ") + argv[optind]);
+        const auto regions = drama::read_map(input);
+        const uint64_t bank_num = drama::bank_id(regions, address);
+        std::cout << "0x" << std::hex << address << ' ' << std::dec << bank_num;
+        if (print_cache) print_cache_set_indices(address);
+        std::cout << std::endl;
+    } catch (const std::exception& error) {
+        std::cerr << "Error: " << error.what() << '\n';
+        return 1;
+    }
     
     return 0;
 }
