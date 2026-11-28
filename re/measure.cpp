@@ -43,6 +43,7 @@ size_t expected_sets = 16;
 int g_start_bit = 5; // search start bit
 int g_end_bit = 40; // search end bit
 char* g_output_file = nullptr;
+double g_max_outlier_pct = 1.0; // max % of timing outliers tolerated on fallback (0 = strict)
 
 // ----------------------------------------------
 
@@ -231,10 +232,33 @@ static int solve_mapping(const drama::BankSets& banks,
         options.low = g_start_bit;
         options.high = g_end_bit;
         options.automatic = automatic;
+        options.max_outlier_rate = 0.0;
         logInfo("Recovering mappings from %zu same-bank sets\n", banks.size());
         fflush(stdout);
-        const auto recovered = drama::recover(banks, ranges, options);
-        const bool sectioned = automatic || !ranges.empty();
+        std::vector<drama::Region> recovered;
+        bool used_outlier_tolerance = false;
+        try {
+            recovered = drama::recover(banks, ranges, options);
+        } catch (const std::exception&) {
+            if (g_max_outlier_pct <= 0.0) throw;
+            options.max_outlier_rate = g_max_outlier_pct / 100.0;
+            recovered = drama::recover(banks, ranges, options);
+            used_outlier_tolerance = true;
+        }
+        bool sectioned = automatic || !ranges.empty();
+        for (const auto& region : recovered) {
+            if (region.interleave.enabled() || !region.selectors.empty() ||
+                region.first != 0 || region.last != UINT64_MAX) {
+                sectioned = true;
+                break;
+            }
+        }
+        if (used_outlier_tolerance) {
+            const auto stats = drama::count_mismatches(banks, recovered);
+            const double pct = stats.second ? (100.0 * double(stats.first) / double(stats.second)) : 0.0;
+            fprintf(stderr, "Note: strict recovery failed; recovered mapping with %zu/%zu (%.2f%%) "
+                            "timing outliers excluded.\n", stats.first, stats.second, pct);
+        }
         drama::write_map(std::cout, recovered, sectioned);
         const char* filename = g_output_file ? g_output_file : "map.txt";
         std::ofstream output(filename);
@@ -344,6 +368,7 @@ void usage()
     printf("  -t <samebank_threshold> Threshold in cycles to separate same-bank from different-bank timings (default: auto-detect)\n");
     printf("  -v <verbosity>      Verbosity level (0=silent, higher=more verbose, default: 1)\n");
     printf("  -f <output_file>    Output file to save discovered bank functions (default `map.txt`)\n");
+    printf("  -n <max_noise_pct>  Max %% of timing outlier addresses to tolerate on fallback (0=strict, default: 1.0)\n");
     printf("  -A                  Automatically discover range/bit-selected mapping regions\n");
     printf("  -R <start:end>      Restrict to an inclusive physical range (repeatable, hex or decimal)\n");
     printf("  -I <set_file>       Solve saved same-bank physical addresses without measuring (repeatable)\n");
@@ -379,7 +404,7 @@ int main(int argc, char *argv[]) {
     }
     printf("\n");
 
-    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:v:f:R:I:ALVDh")) != -1) {
+    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:v:f:n:R:I:ALVDh")) != -1) {
         switch (c) {
         case 'b':
             g_start_bit = atoi(optarg);
@@ -423,6 +448,15 @@ int main(int argc, char *argv[]) {
         case 'f':
             g_output_file = optarg;
             break;
+        case 'n': {
+            char *end = nullptr;
+            g_max_outlier_pct = strtod(optarg, &end);
+            if (!optarg[0] || (end && *end != '\0') || g_max_outlier_pct < 0.0 || g_max_outlier_pct >= 50.0) {
+                fprintf(stderr, "Invalid -n noise percentage: %s (expected 0..50)\n", optarg);
+                return 1;
+            }
+            break;
+        }
         case 'A':
             automatic_regions = true;
             break;

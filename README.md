@@ -9,6 +9,9 @@ This code is based on [DRAMA](https://github.com/isec-tugraz/drama) and includes
 - Improved timing measurements.
 - Added recovery of separate XOR mappings for asymmetric physical ranges and
   address-bit-selected regions.
+- Added recovery of non-power-of-two N-way channel interleaving (e.g., 3-channel
+  X99/Haswell-E and 6-channel Xeon) with automatic PCI-hole offset discovery and
+  optional timing-outlier tolerance.
 - Additional changes for improved functionality, usability, reliability, and portability.
 
 To see all changes, run:
@@ -59,6 +62,9 @@ Notes:
 - `-q`: stop after N sets are found.
 - `-v`: verbosity level.
 - `-f`: output file for discovered functions (default `map.txt`).
+- `-n`: maximum percentage of timing outlier addresses to tolerate as a fallback
+  when strict zero-error recovery fails (`0` enforces strict exact matching;
+  default: `1.0`).
 - `-A`: automatically partition the sampled physical addresses when one XOR
   mapping cannot distinguish all measured banks.
 - `-R`: restrict sampling and recovery to an inclusive physical address range;
@@ -158,6 +164,32 @@ selector 1 6
 15 18
 16 19
 ```
+
+### Non-power-of-two channel interleaving (e.g., 3-channel X99 / 6-channel Xeon)
+
+Memory controllers with a non-power-of-two number of channels (such as 3×4GB on
+a quad-channel Haswell-E/X99 board) interleave across channels using modulo and
+integer division by `WAYS` after subtracting any PCI MMIO hole offset:
+
+- `channel = ((PA - OFFSET) >> SHIFT) % WAYS`
+- `CA = ((((PA - OFFSET) >> SHIFT) / WAYS) << SHIFT) | ((PA - OFFSET) & ((1 << SHIFT) - 1))`
+
+The recovered map represents this with an `interleave WAYS SHIFT OFFSET` line
+(and an optional `channel C` line when channels have different DIMM geometries),
+followed by the intra-channel XOR functions over `CA` bits:
+
+```text
+[0x10f1c3000-0x27e369fff]
+interleave 3 6 0x40000000
+6 20
+17 21
+18 22
+19 23
+```
+
+`bank_id` automatically evaluates `interleave` and `channel` directives and
+assigns `WAYS × 2^(number of functions)` disjoint bank IDs to a symmetric
+interleaved region (or `2^(number of functions)` per channel-specialized region).
 
 To solve existing timing sets without repeating measurements, explicitly list
 the files from **one measurement run**:

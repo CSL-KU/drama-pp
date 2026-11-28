@@ -1,0 +1,869 @@
+#ifndef DRAMA_MAPPING_SOLVER_H
+#define DRAMA_MAPPING_SOLVER_H
+
+#include "bank_mapping.h"
+#include <array>
+#include <map>
+#include <set>
+#include <utility>
+
+namespace drama {
+
+using BankSets = std::vector<std::vector<uint64_t>>;
+
+// A packed incremental GF(2) basis; rows have their highest bit as pivot.
+struct LinearBasis {
+    std::array<uint64_t, 64> rows{};
+    bool add(uint64_t row) {
+        for (int bit = 63; bit >= 0; --bit) {
+            if (!(row & (1ULL << bit))) continue;
+            if (rows[bit]) row ^= rows[bit];
+            else { rows[bit] = row; return true; }
+        }
+        return false;
+    }
+
+    std::vector<uint64_t> nullspace(uint64_t active) const {
+        std::vector<uint64_t> result;
+        for (int free = 0; free < 64; ++free) {
+            if (!(active & (1ULL << free)) || rows[free]) continue;
+            uint64_t mask = 1ULL << free;
+            for (int pivot = 0; pivot < 64; ++pivot)
+                if (rows[pivot] && parity(rows[pivot] & mask)) mask ^= 1ULL << pivot;
+            result.push_back(mask);
+        }
+        return result;
+    }
+};
+
+inline BankSets restrict_sets(const BankSets& sets, const Region& region) {
+    BankSets result;
+    for (const auto& set : sets) {
+        std::vector<uint64_t> local;
+        for (auto address : set)
+            if (region.contains(address)) local.push_back(address);
+        std::sort(local.begin(), local.end());
+        local.erase(std::unique(local.begin(), local.end()), local.end());
+        if (!local.empty()) result.push_back(std::move(local));
+    }
+    return result;
+}
+
+inline BankSets transform_sets(const BankSets& sets, const Interleave& interleave) {
+    if (!interleave.enabled()) return sets;
+    BankSets result;
+    result.reserve(sets.size());
+    for (const auto& set : sets) {
+        std::vector<uint64_t> local;
+        local.reserve(set.size());
+        for (auto address : set) local.push_back(interleave.transform(address));
+        result.push_back(std::move(local));
+    }
+    return result;
+}
+
+inline uint64_t eval_masks(uint64_t address, const std::vector<uint64_t>& masks) {
+    uint64_t code = 0;
+    for (size_t i = 0; i < masks.size(); ++i)
+        code |= uint64_t(parity(address & masks[i])) << i;
+    return code;
+}
+
+struct Fit {
+    size_t banks = 0;
+    size_t samples = 0;
+    size_t collisions = 0;
+    size_t equations = 0;
+    bool supported = false;
+    std::vector<uint64_t> basis;
+    bool valid() const { return supported && collisions == 0; }
+};
+
+inline Fit fit_grouped_exact(const BankSets& sets, const std::vector<size_t>& groups,
+                             size_t num_groups, int low, int high, size_t min_samples) {
+    Fit result;
+    result.banks = sets.size();
+    if (sets.size() < 2) return result;
+    uint64_t variation = 0;
+    const uint64_t reference = sets.front().front();
+    for (const auto& set : sets) {
+        result.samples += set.size();
+        for (auto address : set) variation |= address ^ reference;
+    }
+    const uint64_t window = (UINT64_MAX << low) & (UINT64_MAX >> (63 - high));
+    const uint64_t active = variation & window;
+    LinearBasis equations;
+    for (const auto& set : sets)
+        for (size_t i = 1; i < set.size(); ++i)
+            if ((set[i] ^ set.front()) & active) {
+                equations.add((set[i] ^ set.front()) & active);
+                ++result.equations;
+            }
+    result.basis = equations.nullspace(active);
+
+    std::vector<std::set<uint64_t>> group_codes(num_groups);
+    std::vector<size_t> group_counts(num_groups, 0);
+    for (size_t i = 0; i < sets.size(); ++i) {
+        const size_t g = groups[i];
+        ++group_counts[g];
+        group_codes[g].insert(eval_masks(sets[i].front(), result.basis));
+    }
+    for (size_t g = 0; g < num_groups; ++g)
+        result.collisions += group_counts[g] - group_codes[g].size();
+
+    // A physical bank may have only one address in a small range. Such a
+    // fragment supplies no equations, but its representative still has to get
+    // a distinct bank code. Judge evidence across the region, not per fragment.
+    result.supported = result.equations >= std::max(min_samples, size_t(__builtin_popcountll(active)));
+    return result;
+}
+
+inline Fit fit(const BankSets& sets, int low, int high, size_t min_samples) {
+    const std::vector<size_t> groups(sets.size(), 0);
+    return fit_grouped_exact(sets, groups, 1, low, high, min_samples);
+}
+
+// Prefer short XORs, discarding constants and dependent output functions by
+// their behavior on bank representatives (rather than by mask containment).
+inline std::vector<uint64_t> compact_grouped(const BankSets& sets, const std::vector<size_t>& groups,
+                                             size_t num_groups, const Fit& fitted) {
+    std::vector<uint64_t> candidates = fitted.basis;
+    if (candidates.size() <= 16) {
+        const size_t count = size_t(1) << candidates.size();
+        std::vector<uint64_t> combinations(count, 0);
+        for (size_t i = 1; i < count; ++i)
+            combinations[i] = combinations[i & (i - 1)] ^ candidates[__builtin_ctzll(i)];
+        candidates.assign(combinations.begin() + 1, combinations.end());
+    }
+    std::sort(candidates.begin(), candidates.end(), [](uint64_t a, uint64_t b) {
+        const int wa = __builtin_popcountll(a), wb = __builtin_popcountll(b);
+        return wa == wb ? a < b : wa < wb;
+    });
+
+    std::vector<uint64_t> codes(sets.size(), 0), selected;
+    auto count_distinct = [&](const std::vector<uint64_t>& cur_codes) {
+        std::vector<std::set<uint64_t>> by_group(num_groups);
+        for (size_t i = 0; i < sets.size(); ++i) by_group[groups[i]].insert(cur_codes[i]);
+        size_t total = 0;
+        for (size_t g = 0; g < num_groups; ++g) total += by_group[g].size();
+        return total;
+    };
+
+    size_t distinct = count_distinct(codes);
+    if (distinct == sets.size()) return selected;
+    for (auto mask : candidates) {
+        std::vector<uint64_t> trial(sets.size());
+        for (size_t i = 0; i < sets.size(); ++i)
+            trial[i] = codes[i] | (uint64_t(parity(sets[i].front() & mask)) << selected.size());
+        const size_t next_distinct = count_distinct(trial);
+        if (next_distinct == distinct) continue;
+        codes.swap(trial);
+        selected.push_back(mask);
+        distinct = next_distinct;
+        if (distinct == sets.size()) break;
+    }
+    if (distinct != sets.size()) throw std::runtime_error("cannot distinguish all banks in region");
+    return selected;
+}
+
+inline std::vector<uint64_t> compact(const BankSets& sets, const Fit& fitted) {
+    const std::vector<size_t> groups(sets.size(), 0);
+    return compact_grouped(sets, groups, 1, fitted);
+}
+
+struct SolverOptions {
+    int low = 5;
+    int high = 40;
+    bool automatic = false;
+    size_t min_samples = 8;
+    unsigned max_depth = 8;
+    size_t max_regions = 16;
+    size_t max_nodes = 256;
+    double max_outlier_rate = 0.0; // 0.0 = strict exact verification
+};
+
+inline uint64_t splitmix64(uint64_t& state) {
+    uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+struct RobustEval {
+    bool ok = false;
+    size_t mismatches = 0;
+    size_t collisions = 0;
+    std::vector<uint64_t> dominant;
+};
+
+inline RobustEval evaluate_grouped(const BankSets& sets, const std::vector<size_t>& groups,
+                                   size_t num_groups, const std::vector<uint64_t>& masks,
+                                   double max_outlier_rate) {
+    RobustEval ev;
+    ev.dominant.resize(sets.size(), 0);
+    size_t total_samples = 0;
+    for (const auto& s : sets) total_samples += s.size();
+    const size_t max_allowed = size_t(double(total_samples) * max_outlier_rate);
+
+    std::vector<std::set<uint64_t>> group_codes(num_groups);
+    std::vector<size_t> group_counts(num_groups, 0);
+    for (size_t i = 0; i < sets.size(); ++i) {
+        std::map<uint64_t, size_t> freq;
+        for (auto a : sets[i]) ++freq[eval_masks(a, masks)];
+        uint64_t best_code = 0;
+        size_t best_cnt = 0;
+        for (const auto& kv : freq) {
+            if (kv.second > best_cnt) {
+                best_cnt = kv.second;
+                best_code = kv.first;
+            }
+        }
+        if (best_cnt * 2 <= sets[i].size()) return ev; // require strict majority per bank
+        ev.dominant[i] = best_code;
+        ev.mismatches += sets[i].size() - best_cnt;
+        if (ev.mismatches > max_allowed) return ev;
+        ++group_counts[groups[i]];
+        group_codes[groups[i]].insert(best_code);
+    }
+    for (size_t g = 0; g < num_groups; ++g)
+        ev.collisions += group_counts[g] - group_codes[g].size();
+    ev.ok = (ev.collisions == 0);
+    return ev;
+}
+
+// Try exact GF(2) recovery; when max_outlier_rate > 0 and exact fails, use
+// deterministic RANSAC over same-bank pairs followed by exact refitting on inliers.
+inline bool fit_and_compact_grouped(const BankSets& sets, const std::vector<size_t>& groups,
+                                    size_t num_groups, const SolverOptions& options,
+                                    std::vector<uint64_t>& out_functions) {
+    if (sets.size() < 2) return false;
+    const Fit exact = fit_grouped_exact(sets, groups, num_groups, options.low, options.high, options.min_samples);
+    if (exact.valid()) {
+        out_functions = compact_grouped(sets, groups, num_groups, exact);
+        return true;
+    }
+    if (options.max_outlier_rate <= 0.0 || !exact.supported) return false;
+
+    uint64_t variation = 0;
+    const uint64_t reference = sets.front().front();
+    std::vector<size_t> multi_banks;
+    for (size_t i = 0; i < sets.size(); ++i) {
+        if (sets[i].size() >= 2) multi_banks.push_back(i);
+        for (auto a : sets[i]) variation |= a ^ reference;
+    }
+    if (multi_banks.empty()) return false;
+    const uint64_t window = (UINT64_MAX << options.low) & (UINT64_MAX >> (63 - options.high));
+    const uint64_t active = variation & window;
+    const size_t n_active = size_t(__builtin_popcountll(active));
+    const size_t pair_budget = std::max(options.min_samples, n_active) + 12;
+
+    uint64_t rng = 0x243f6a8885a308d3ULL ^ uint64_t(sets.size()) ^ (uint64_t(num_groups) << 16);
+    for (int trial = 0; trial < 64; ++trial) {
+        LinearBasis eq;
+        for (size_t p = 0; p < pair_budget; ++p) {
+            const size_t b = multi_banks[splitmix64(rng) % multi_banks.size()];
+            const auto& bank = sets[b];
+            const size_t i0 = splitmix64(rng) % bank.size();
+            size_t i1 = splitmix64(rng) % (bank.size() - 1);
+            if (i1 >= i0) ++i1;
+            const uint64_t diff = (bank[i0] ^ bank[i1]) & active;
+            if (diff) eq.add(diff);
+        }
+        const auto basis = eq.nullspace(active);
+        if (basis.empty() || basis.size() > 20) continue;
+        const RobustEval ev = evaluate_grouped(sets, groups, num_groups, basis, options.max_outlier_rate);
+        if (!ev.ok) continue;
+
+        // Refit strictly on inliers so every kept equation is verified.
+        BankSets inliers(sets.size());
+        for (size_t i = 0; i < sets.size(); ++i) {
+            for (auto a : sets[i])
+                if (eval_masks(a, basis) == ev.dominant[i]) inliers[i].push_back(a);
+            if (inliers[i].empty()) return false;
+        }
+        const Fit refit = fit_grouped_exact(inliers, groups, num_groups, options.low, options.high, options.min_samples);
+        if (!refit.valid()) continue;
+        const auto selected = compact_grouped(inliers, groups, num_groups, refit);
+        const RobustEval final_ev = evaluate_grouped(sets, groups, num_groups, selected, options.max_outlier_rate);
+        if (!final_ev.ok) continue;
+        out_functions = selected;
+        return true;
+    }
+    return false;
+}
+
+struct InterleaveCandidate {
+    uint64_t ways = 0;
+    unsigned shift = 0;
+    size_t channel_mismatches = 0;
+    size_t distinct_channels = 0;
+    std::vector<uint64_t> bank_residues; // dominant (PA >> shift) % ways for each bank
+};
+
+inline std::vector<InterleaveCandidate> detect_interleave(const BankSets& sets, const SolverOptions& options) {
+    std::vector<InterleaveCandidate> result;
+    if (sets.size() < 2) return result;
+    size_t total_samples = 0;
+    for (const auto& s : sets) total_samples += s.size();
+    const size_t max_allowed = size_t(double(total_samples) * options.max_outlier_rate);
+
+    static const uint64_t kWays[] = {3, 6, 5, 7, 12};
+    const int max_shift = std::min(options.high, 20);
+    for (size_t wi = 0; wi < sizeof(kWays) / sizeof(kWays[0]); ++wi) {
+        const uint64_t ways = kWays[wi];
+        for (int shift = options.low; shift <= max_shift; ++shift) {
+            size_t mismatches = 0;
+            bool ok = true;
+            std::set<uint64_t> seen_channels;
+            std::vector<uint64_t> bank_residues(sets.size(), 0);
+            for (size_t i = 0; i < sets.size(); ++i) {
+                std::array<size_t, 16> counts{};
+                for (auto a : sets[i]) ++counts[(a >> shift) % ways];
+                uint64_t best_r = 0;
+                size_t best_c = 0;
+                for (uint64_t r = 0; r < ways; ++r) {
+                    if (counts[r] > best_c) {
+                        best_c = counts[r];
+                        best_r = r;
+                    }
+                }
+                const size_t bank_mism = sets[i].size() - best_c;
+                if (options.max_outlier_rate == 0.0 ? (bank_mism > 0) : (best_c * 2 <= sets[i].size())) {
+                    ok = false;
+                    break;
+                }
+                mismatches += bank_mism;
+                if (mismatches > max_allowed) {
+                    ok = false;
+                    break;
+                }
+                bank_residues[i] = best_r;
+                seen_channels.insert(best_r);
+            }
+            if (!ok || seen_channels.size() < 2) continue;
+            InterleaveCandidate cand;
+            cand.ways = ways;
+            cand.shift = unsigned(shift);
+            cand.channel_mismatches = mismatches;
+            cand.distinct_channels = seen_channels.size();
+            cand.bank_residues = std::move(bank_residues);
+            result.push_back(std::move(cand));
+        }
+    }
+    std::stable_sort(result.begin(), result.end(), [](const InterleaveCandidate& a, const InterleaveCandidate& b) {
+        if (a.channel_mismatches != b.channel_mismatches)
+            return a.channel_mismatches < b.channel_mismatches;
+        if (a.distinct_channels != b.distinct_channels)
+            return a.distinct_channels > b.distinct_channels;
+        if (a.ways != b.ways) return a.ways < b.ways;
+        return a.shift < b.shift;
+    });
+    return result;
+}
+
+inline std::vector<uint64_t> candidate_offsets(uint64_t region_first, uint64_t min_addr, unsigned shift) {
+    const uint64_t gran = 1ULL << shift;
+    std::vector<uint64_t> out;
+    std::set<uint64_t> seen;
+    auto push = [&](uint64_t off) {
+        if (off > min_addr) return;
+        if (off & (gran - 1)) return;
+        if (seen.insert(off).second) out.push_back(off);
+    };
+
+    push(0);
+    if (region_first > 0) push(region_first);
+
+    // 64 MiB-aligned PCI hole / TAD offsets up to 4 GiB, preferring >=1 GiB alignment then smaller offset.
+    std::vector<uint64_t> grid;
+    const uint64_t step = uint64_t(64) << 20;
+    const uint64_t cap = std::min(min_addr, uint64_t(4) << 30);
+    for (uint64_t off = step; off <= cap; off += step) grid.push_back(off);
+    std::stable_sort(grid.begin(), grid.end(), [](uint64_t a, uint64_t b) {
+        const int ca = std::min(__builtin_ctzll(a), 30);
+        const int cb = std::min(__builtin_ctzll(b), 30);
+        return ca == cb ? a < b : ca > cb;
+    });
+    for (auto off : grid) push(off);
+
+    // Power-of-two aligned bases below min_addr (handles >4 GiB TAD bases and small synthetic offsets).
+    const unsigned min_b = std::max(shift, 12u);
+    for (unsigned b = 40; b >= min_b; --b) {
+        push(min_addr & ~((1ULL << b) - 1));
+        if (b == 0) break;
+    }
+    return out;
+}
+
+inline bool verify_recovered_region(const BankSets& local, const Region& region,
+                                    double max_outlier_rate) {
+    size_t total_samples = 0;
+    for (const auto& s : local) total_samples += s.size();
+    const size_t max_allowed = size_t(double(total_samples) * max_outlier_rate);
+
+    size_t mismatches = 0;
+    std::set<uint64_t> distinct_colors;
+    for (const auto& set : local) {
+        std::map<uint64_t, size_t> freq;
+        for (auto a : set) {
+            if (!region.contains(a)) return false;
+            ++freq[region.color(a)];
+        }
+        uint64_t best_color = 0;
+        size_t best_cnt = 0;
+        for (const auto& kv : freq) {
+            if (kv.second > best_cnt) {
+                best_cnt = kv.second;
+                best_color = kv.first;
+            }
+        }
+        if (best_cnt * 2 <= set.size()) return false;
+        mismatches += set.size() - best_cnt;
+        if (mismatches > max_allowed) return false;
+        if (!distinct_colors.insert(best_color).second) return false;
+    }
+    return true;
+}
+
+inline bool discover(const BankSets& sets, const Region& region, const SolverOptions& options,
+                     unsigned depth, std::vector<Region>& result, size_t& nodes);
+
+inline bool try_interleave(const BankSets& local, const Region& region, const SolverOptions& options,
+                           unsigned depth, std::vector<Region>& result, size_t& nodes) {
+    if (region.interleave.enabled() || !region.selectors.empty()) return false;
+    const auto detected = detect_interleave(local, options);
+    if (detected.empty()) return false;
+
+    uint64_t min_addr = UINT64_MAX, max_addr = 0;
+    for (const auto& s : local)
+        for (auto a : s) {
+            min_addr = std::min(min_addr, a);
+            max_addr = std::max(max_addr, a);
+        }
+
+    const size_t max_cands = std::min(size_t(4), detected.size());
+    for (size_t ci = 0; ci < max_cands; ++ci) {
+        const auto& cand = detected[ci];
+        const auto offsets = candidate_offsets(region.first, min_addr, cand.shift);
+
+        // Mode 1: Symmetric N-way interleave (all channels share identical intra-DIMM XOR functions).
+        for (auto offset : offsets) {
+            Interleave ilv;
+            ilv.ways = cand.ways;
+            ilv.shift = cand.shift;
+            ilv.offset = offset;
+
+            BankSets ca_sets(local.size());
+            std::vector<size_t> groups(local.size(), 0);
+            bool valid_groups = true;
+            for (size_t i = 0; i < local.size(); ++i) {
+                std::array<size_t, 16> ch_cnt{};
+                for (auto a : local[i]) ++ch_cnt[ilv.channel_of(a)];
+                uint64_t best_ch = 0;
+                size_t best_c = 0;
+                for (uint64_t c = 0; c < ilv.ways; ++c) {
+                    if (ch_cnt[c] > best_c) {
+                        best_c = ch_cnt[c];
+                        best_ch = c;
+                    }
+                }
+                groups[i] = size_t(best_ch);
+                for (auto a : local[i])
+                    if (ilv.channel_of(a) == best_ch) ca_sets[i].push_back(ilv.transform(a));
+                if (ca_sets[i].empty()) { valid_groups = false; break; }
+            }
+            if (!valid_groups) continue;
+
+            std::vector<uint64_t> functions;
+            if (!fit_and_compact_grouped(ca_sets, groups, size_t(ilv.ways), options, functions))
+                continue;
+
+            Region recovered = region;
+            recovered.interleave = ilv;
+            recovered.functions = std::move(functions);
+            if (recovered.first < offset) {
+                recovered.first = min_addr & ~uint64_t(4095);
+                if (recovered.last == UINT64_MAX) recovered.last = max_addr | uint64_t(4095);
+            }
+            if (!verify_recovered_region(local, recovered, options.max_outlier_rate))
+                continue;
+
+            result.push_back(std::move(recovered));
+            return true;
+        }
+
+        // Mode 2: Asymmetric N-way interleave (channels have distinct DIMM geometries/ranks).
+        if (!options.automatic || depth >= options.max_depth) continue;
+
+        struct OffsetScore {
+            uint64_t offset;
+            size_t fitted_channels;
+            size_t total_collisions;
+        };
+        std::vector<OffsetScore> ranked;
+        for (auto offset : offsets) {
+            Interleave ilv;
+            ilv.ways = cand.ways;
+            ilv.shift = cand.shift;
+            ilv.offset = offset;
+
+            std::vector<BankSets> by_ch(size_t(ilv.ways));
+            for (size_t i = 0; i < local.size(); ++i) {
+                std::array<size_t, 16> ch_cnt{};
+                for (auto a : local[i]) ++ch_cnt[ilv.channel_of(a)];
+                uint64_t best_ch = 0;
+                size_t best_c = 0;
+                for (uint64_t c = 0; c < ilv.ways; ++c) {
+                    if (ch_cnt[c] > best_c) {
+                        best_c = ch_cnt[c];
+                        best_ch = c;
+                    }
+                }
+                std::vector<uint64_t> ca_bank;
+                for (auto a : local[i])
+                    if (ilv.channel_of(a) == best_ch) ca_bank.push_back(ilv.transform(a));
+                if (!ca_bank.empty()) by_ch[size_t(best_ch)].push_back(std::move(ca_bank));
+            }
+            size_t fitted = 0, collisions = 0;
+            for (size_t c = 0; c < size_t(ilv.ways); ++c) {
+                if (by_ch[c].size() < 2) continue;
+                std::vector<uint64_t> fn;
+                const std::vector<size_t> zeros(by_ch[c].size(), 0);
+                if (fit_and_compact_grouped(by_ch[c], zeros, 1, options, fn)) {
+                    ++fitted;
+                } else {
+                    const Fit f = fit(by_ch[c], options.low, options.high, options.min_samples);
+                    collisions += f.collisions;
+                }
+            }
+            if (fitted > 0) ranked.push_back(OffsetScore{offset, fitted, collisions});
+        }
+        std::stable_sort(ranked.begin(), ranked.end(), [](const OffsetScore& a, const OffsetScore& b) {
+            if (a.fitted_channels != b.fitted_channels) return a.fitted_channels > b.fitted_channels;
+            return a.total_collisions < b.total_collisions;
+        });
+
+        const size_t max_off = std::min(size_t(2), ranked.size());
+        for (size_t oi = 0; oi < max_off; ++oi) {
+            const uint64_t offset = ranked[oi].offset;
+            Interleave base_ilv;
+            base_ilv.ways = cand.ways;
+            base_ilv.shift = cand.shift;
+            base_ilv.offset = offset;
+
+            std::vector<BankSets> pa_by_ch(size_t(base_ilv.ways));
+            for (size_t i = 0; i < local.size(); ++i) {
+                std::array<size_t, 16> ch_cnt{};
+                for (auto a : local[i]) ++ch_cnt[base_ilv.channel_of(a)];
+                uint64_t best_ch = 0;
+                size_t best_c = 0;
+                for (uint64_t c = 0; c < base_ilv.ways; ++c) {
+                    if (ch_cnt[c] > best_c) {
+                        best_c = ch_cnt[c];
+                        best_ch = c;
+                    }
+                }
+                pa_by_ch[size_t(best_ch)].push_back(local[i]);
+            }
+
+            std::vector<Region> children;
+            bool all_ok = true;
+            for (uint64_t c = 0; c < base_ilv.ways; ++c) {
+                if (pa_by_ch[size_t(c)].empty()) continue;
+                Region child = region;
+                child.interleave = base_ilv;
+                child.interleave.has_channel = true;
+                child.interleave.channel = c;
+                if (child.first < offset) {
+                    child.first = min_addr & ~uint64_t(4095);
+                    if (child.last == UINT64_MAX) child.last = max_addr | uint64_t(4095);
+                }
+                if (!discover(pa_by_ch[size_t(c)], child, options, depth + 1, children, nodes)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok && !children.empty() && children.size() <= options.max_regions) {
+                size_t total_samples = 0, mismatches = 0;
+                for (const auto& s : local) total_samples += s.size();
+                const size_t max_allowed = size_t(double(total_samples) * options.max_outlier_rate);
+                std::set<uint64_t> global_codes;
+                bool verified = true;
+                for (const auto& s : local) {
+                    std::map<uint64_t, size_t> freq;
+                    for (auto a : s) {
+                        uint64_t id = 0;
+                        bool matched = false;
+                        uint64_t code_off = 0;
+                        for (const auto& r : children) {
+                            const uint64_t cnt = r.bank_count();
+                            if (r.contains(a)) {
+                                if (matched) { verified = false; break; }
+                                matched = true;
+                                id = code_off + r.color(a);
+                            }
+                            code_off += cnt;
+                        }
+                        if (!verified || !matched) { verified = false; break; }
+                        ++freq[id];
+                    }
+                    if (!verified) break;
+                    uint64_t best_id = 0;
+                    size_t best_cnt = 0;
+                    for (const auto& kv : freq) {
+                        if (kv.second > best_cnt) { best_cnt = kv.second; best_id = kv.first; }
+                    }
+                    if (best_cnt * 2 <= s.size()) { verified = false; break; }
+                    mismatches += s.size() - best_cnt;
+                    if (mismatches > max_allowed || !global_codes.insert(best_id).second) {
+                        verified = false;
+                        break;
+                    }
+                }
+                if (verified) {
+                    result.insert(result.end(), children.begin(), children.end());
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+struct Split {
+    Region left, right;
+    double loss;
+    size_t repeated;
+    size_t imbalance;
+};
+
+inline bool discover(const BankSets& sets, const Region& region, const SolverOptions& options,
+                     unsigned depth, std::vector<Region>& result, size_t& nodes) {
+    if (nodes >= options.max_nodes) return false;
+    ++nodes;
+    const BankSets local = restrict_sets(sets, region);
+    const BankSets target = transform_sets(local, region.interleave);
+    const Fit parent = fit(target, options.low, options.high, options.min_samples);
+    const std::vector<size_t> single_group(target.size(), 0);
+    std::vector<uint64_t> recovered_functions;
+    if (fit_and_compact_grouped(target, single_group, 1, options, recovered_functions)) {
+        Region recovered = region;
+        recovered.functions = std::move(recovered_functions);
+        if (verify_recovered_region(local, recovered, options.max_outlier_rate)) {
+            result.push_back(std::move(recovered));
+            return true;
+        }
+    }
+
+    // Try non-power-of-two N-way channel interleaving (e.g. 3-channel X99, 6-channel Xeon).
+    if (parent.supported && try_interleave(local, region, options, depth, result, nodes))
+        return true;
+
+    if (!options.automatic || depth >= options.max_depth || !parent.supported) return false;
+
+    const bool parent_has_interleave =
+        !region.interleave.enabled() && region.selectors.empty() && !detect_interleave(local, options).empty();
+
+    std::vector<Split> splits;
+    const auto consider = [&](Region left, Region right, bool check_interleave) {
+        const auto left_sets = restrict_sets(local, left), right_sets = restrict_sets(local, right);
+        const auto left_target = transform_sets(left_sets, left.interleave);
+        const auto right_target = transform_sets(right_sets, right.interleave);
+        const Fit a = fit(left_target, options.low, options.high, options.min_samples);
+        const Fit b = fit(right_target, options.low, options.high, options.min_samples);
+        if (!a.supported || !b.supported) return;
+        Split split;
+        // Normalize by labels and weight by observations. Counting colliding
+        // labels directly penalizes a correct range split whenever a bank
+        // spans the boundary and is consequently present in both children.
+        double loss_a = double(a.samples) * a.collisions / a.banks;
+        double loss_b = double(b.samples) * b.collisions / b.banks;
+        if (check_interleave && !region.interleave.enabled() && region.selectors.empty()) {
+            if (parent_has_interleave) {
+                // Channel modulo is already constant across the parent (e.g. a PCI hole
+                // shifts the TAD offset without changing (PA >> shift) % ways). Check
+                // whether each child actually admits a single interleaved mapping.
+                SolverOptions probe_opts = options;
+                probe_opts.automatic = false;
+                size_t dummy_nodes = 0;
+                if (a.collisions > 0) {
+                    std::vector<Region> probe;
+                    if (try_interleave(left_sets, left, probe_opts, depth + 1, probe, dummy_nodes))
+                        loss_a = 0.0;
+                }
+                if (b.collisions > 0) {
+                    std::vector<Region> probe;
+                    if (try_interleave(right_sets, right, probe_opts, depth + 1, probe, dummy_nodes))
+                        loss_b = 0.0;
+                }
+            } else {
+                if (a.collisions > 0) {
+                    const auto ilv_a = detect_interleave(left_sets, options);
+                    if (!ilv_a.empty()) loss_a = std::min(loss_a, double(ilv_a.front().channel_mismatches) + 0.5);
+                }
+                if (b.collisions > 0) {
+                    const auto ilv_b = detect_interleave(right_sets, options);
+                    if (!ilv_b.empty()) loss_b = std::min(loss_b, double(ilv_b.front().channel_mismatches) + 0.5);
+                }
+            }
+        }
+        split.loss = loss_a + loss_b;
+        // Slightly prefer strongly aligned controller boundaries when nearby
+        // cuts explain almost the same observations. This avoids introducing
+        // extra bank bits just to absorb one sparse fragment across a boundary.
+        if (left.last != right.last)
+            split.loss += 0.1 * (63 - __builtin_ctzll(right.first));
+        split.repeated = a.banks + b.banks - parent.banks;
+        split.imbalance = a.samples > b.samples ? a.samples - b.samples : b.samples - a.samples;
+        split.left = std::move(left);
+        split.right = std::move(right);
+        splits.push_back(std::move(split));
+    };
+
+    // Both low-order interleaving and high-order rank/channel selectors.
+    for (int bit = options.low; bit <= options.high; ++bit) {
+        Region left = region, right = region;
+        left.selectors.push_back(Selector{1ULL << bit, 0});
+        right.selectors.push_back(Selector{1ULL << bit, 1});
+        consider(left, right, false);
+    }
+
+    // Derive boundaries from adjacent observed physical addresses. The most
+    // aligned boundary in each gap includes small remapped tails without
+    // scanning every possible byte or imposing a 256MiB minimum alignment.
+    std::set<uint64_t> boundaries;
+    std::vector<uint64_t> addresses;
+    for (const auto& set : local)
+        addresses.insert(addresses.end(), set.begin(), set.end());
+    std::sort(addresses.begin(), addresses.end());
+    for (size_t i = 1; i < addresses.size(); ++i) {
+        const uint64_t different = addresses[i - 1] ^ addresses[i];
+        if (!different) continue;
+        const int bit = 63 - __builtin_clzll(different);
+        const uint64_t boundary = addresses[i] & (UINT64_MAX << bit);
+        boundaries.insert(boundary);
+    }
+    std::vector<uint64_t> candidates(boundaries.begin(), boundaries.end());
+    std::stable_sort(candidates.begin(), candidates.end(), [](uint64_t a, uint64_t b) {
+        return __builtin_ctzll(a) > __builtin_ctzll(b);
+    });
+    // Refinement is local to each recursive range, so finer boundaries enter
+    // the search as its extent shrinks. Every candidate separates observations.
+    if (candidates.size() > 512) candidates.resize(512);
+    size_t interleave_checks = 0;
+    for (auto boundary : candidates) {
+        Region left = region, right = region;
+        left.last = boundary - 1;
+        right.first = boundary;
+        const bool check_ilv = (__builtin_ctzll(boundary) >= 24) && (interleave_checks < 32);
+        if (check_ilv) ++interleave_checks;
+        consider(left, right, check_ilv);
+    }
+    std::stable_sort(splits.begin(), splits.end(), [](const Split& a, const Split& b) {
+        if (a.loss != b.loss) return a.loss < b.loss;
+        if (a.repeated != b.repeated) return a.repeated < b.repeated;
+        // Favor simple physical range descriptions when the evidence ties.
+        if (a.left.selectors.size() != b.left.selectors.size())
+            return a.left.selectors.size() < b.left.selectors.size();
+        return a.imbalance < b.imbalance;
+    });
+    // Bounded backtracking allows a first split whose children still need
+    // different mappings, without partitioning indefinitely to fit noise.
+    const size_t attempts = std::min(size_t(4), splits.size());
+    for (size_t i = 0; i < attempts; ++i) {
+        std::vector<Region> children;
+        if (discover(local, splits[i].left, options, depth + 1, children, nodes) &&
+            discover(local, splits[i].right, options, depth + 1, children, nodes) &&
+            children.size() <= options.max_regions) {
+            result.insert(result.end(), children.begin(), children.end());
+            return true;
+        }
+    }
+    return false;
+}
+
+// Count addresses that disagree with their bank set's dominant code within each physical range.
+inline std::pair<size_t, size_t> count_mismatches(const BankSets& sets, const std::vector<Region>& regions) {
+    std::map<std::pair<uint64_t, uint64_t>, std::vector<size_t>> by_range;
+    for (size_t i = 0; i < regions.size(); ++i)
+        by_range[std::make_pair(regions[i].first, regions[i].last)].push_back(i);
+    size_t mismatches = 0, total = 0;
+    for (const auto& kv : by_range) {
+        for (const auto& set : sets) {
+            std::map<uint64_t, size_t> freq;
+            size_t count = 0;
+            for (auto a : set) {
+                if (a < kv.first.first || a > kv.first.second) continue;
+                uint64_t id = 0;
+                bool matched = false;
+                uint64_t off = 0;
+                for (size_t idx : kv.second) {
+                    const uint64_t cnt = regions[idx].bank_count();
+                    if (regions[idx].contains(a)) {
+                        matched = true;
+                        id = off + regions[idx].color(a);
+                        break;
+                    }
+                    off += cnt;
+                }
+                ++count;
+                if (matched) ++freq[id];
+            }
+            if (count == 0) continue;
+            size_t best = 0;
+            for (const auto& f : freq) best = std::max(best, f.second);
+            mismatches += count - best;
+            total += count;
+        }
+    }
+    return std::make_pair(mismatches, total);
+}
+
+inline std::vector<Region> recover(const BankSets& sets, std::vector<Region> ranges,
+                                  const SolverOptions& options) {
+    if (options.low < 0 || options.high > 63 || options.low > options.high)
+        throw std::runtime_error("search bits must satisfy 0 <= start <= end <= 63");
+    if (options.max_outlier_rate < 0.0 || options.max_outlier_rate >= 0.5)
+        throw std::runtime_error("max_outlier_rate must be in [0, 0.5)");
+    if (sets.empty()) throw std::runtime_error("no same-bank sets to solve");
+    if (ranges.empty()) {
+        Region region;
+        if (options.automatic) {
+            region.first = UINT64_MAX;
+            region.last = 0;
+            for (const auto& set : sets)
+                for (auto address : set) {
+                    region.first = std::min(region.first, address & ~uint64_t(4095));
+                    region.last = std::max(region.last, address | uint64_t(4095));
+                }
+        }
+        ranges.push_back(region);
+    }
+    std::sort(ranges.begin(), ranges.end(), [](const Region& a, const Region& b) { return a.first < b.first; });
+    for (size_t i = 1; i < ranges.size(); ++i)
+        if (ranges[i].first <= ranges[i - 1].last) throw std::runtime_error("overlapping input physical ranges");
+    std::vector<Region> result;
+    for (const auto& region : ranges) {
+        size_t nodes = 0;
+        if (!discover(sets, region, options, 0, result, nodes)) {
+            const auto local = restrict_sets(sets, region);
+            const Fit initial = fit(local, options.low, options.high, options.min_samples);
+            size_t samples = 0;
+            for (const auto& bank : local) samples += bank.size();
+            std::ostringstream message;
+            message << "cannot recover a verified mapping for [0x" << std::hex
+                    << region.first << "-0x" << region.last << std::dec << "]: "
+                    << local.size() << " bank fragments, " << samples << " addresses, "
+                    << initial.equations << " same-bank equations; tried " << nodes << " search nodes";
+            if (nodes >= options.max_nodes) message << " (node budget reached)";
+            message << ". No verified partition within the search/evidence limits; "
+                       "check timing sets and bit window, collect more samples, or specify physical ranges with -R";
+            throw std::runtime_error(message.str());
+        }
+        if (result.size() > options.max_regions) throw std::runtime_error("too many mapping regions");
+    }
+    return result;
+}
+
+} // namespace drama
+#endif

@@ -1,0 +1,377 @@
+#include "../mapping_solver.h"
+#include <cassert>
+#include <iostream>
+#include <random>
+
+using namespace drama;
+
+template<class F> static void must_fail(F function) {
+    bool failed = false;
+    try { function(); } catch (const std::exception&) { failed = true; }
+    assert(failed);
+}
+
+// Generate labeled physical addresses from known controller functions. Tests
+// compare partitions, since valid XOR bases can assign different bank numbers.
+static BankSets samples(const std::vector<Region>& truth, size_t count = 100, uint64_t seed = 90210) {
+    std::mt19937_64 random(seed);
+    BankSets result;
+    for (const auto& region : truth) {
+        BankSets banks(size_t(region.bank_count()));
+        size_t filled = 0;
+        while (filled < banks.size() * count) {
+            uint64_t address = region.first + random() % (region.last - region.first + 1);
+            address &= ~uint64_t(31);
+            if (!region.contains(address)) continue;
+            auto& bank = banks[region.color(address)];
+            if (bank.size() == count) continue;
+            bank.push_back(address);
+            ++filled;
+        }
+        result.insert(result.end(), banks.begin(), banks.end());
+    }
+    return result;
+}
+
+static void verify(const BankSets& banks, const std::vector<Region>& map) {
+    for (const auto& region : map) {
+        std::set<uint64_t> colors;
+        for (const auto& bank : banks) {
+            bool present = false;
+            uint64_t color = 0;
+            for (auto address : bank) {
+                if (!region.contains(address)) continue;
+                if (present) assert(region.color(address) == color);
+                present = true;
+                color = region.color(address);
+            }
+            if (present) assert(colors.insert(color).second);
+        }
+    }
+    for (const auto& bank : banks)
+        for (auto address : bank) {
+            size_t matches = 0;
+            for (const auto& region : map) matches += region.contains(address);
+            assert(matches == 1);
+        }
+}
+
+// Test unseen addresses against the generating controller, not just the
+// equations used for fitting. Automatic maps only claim their sampled envelope.
+static void verify_predictions(const std::vector<Region>& truth, const BankSets& training,
+                               const std::vector<Region>& recovered) {
+    const auto unseen = samples(truth, 20, 1234567);
+    size_t tested = 0;
+    for (size_t i = 0; i < unseen.size(); ++i) {
+        const auto expected = bank_id(recovered, training[i].front());
+        for (auto address : unseen[i]) {
+            bool covered = false;
+            for (const auto& region : recovered) covered |= region.contains(address);
+            if (!covered) continue;
+            assert(bank_id(recovered, address) == expected);
+            ++tested;
+        }
+    }
+    assert(tested >= unseen.size() * 18);
+}
+
+static uint64_t bits(std::initializer_list<int> positions) {
+    uint64_t mask = 0;
+    for (int position : positions) mask |= 1ULL << position;
+    return mask;
+}
+
+int main() {
+    SolverOptions uniform, automatic;
+    automatic.automatic = true;
+    Region normal;
+    normal.last = (1ULL << 34) - 1;
+    normal.functions = {bits({6, 14}), bits({15, 19}), bits({16, 20})};
+    const auto regular = samples({normal});
+    const auto map = recover(regular, {}, uniform);
+    assert(map.size() == 1 && map.front().functions.size() == 3);
+    verify(regular, map);
+    verify_predictions({normal}, regular, map);
+
+    // Affine constants, high PA bits, and varying bits outside the search window.
+    Region high = normal;
+    high.first = 1ULL << 62;
+    high.last = UINT64_MAX;
+    high.functions = {bits({63, 14}), bits({15, 60})};
+    SolverOptions all_bits;
+    all_bits.low = 14;
+    all_bits.high = 63;
+    const auto high_sets = samples({high});
+    const auto high_map = recover(high_sets, {}, all_bits);
+    verify(high_sets, high_map);
+    for (auto function : high_map.front().functions) assert(!(function & ((1ULL << 14) - 1)));
+
+    // Three DIMMs/four ranks: 16+8+8 bank codes, interleaved by PA6/PA16.
+    Region a = normal, b = normal, c = normal;
+    a.selectors = {Selector{bits({6}), 0}, Selector{bits({16}), 0}};
+    a.functions = {bits({14, 19}), bits({15, 20}), bits({17, 21}), bits({18, 22})};
+    b.selectors = {Selector{bits({6}), 0}, Selector{bits({16}), 1}};
+    b.functions = {bits({14, 18}), bits({15, 19}), bits({17, 20})};
+    c.selectors = {Selector{bits({6}), 1}};
+    c.functions = {bits({14, 17}), bits({15, 18}), bits({16, 19})};
+    const auto asymmetric = samples({a, b, c});
+    must_fail([&] { recover(asymmetric, {}, uniform); });
+    const auto split = recover(asymmetric, {}, automatic);
+    assert(split.size() == 3);
+    verify(asymmetric, split);
+    verify_predictions({a, b, c}, asymmetric, split);
+    std::set<uint64_t> global_colors;
+    for (const auto& bank : asymmetric) {
+        const auto color = bank_id(split, bank.front());
+        assert(global_colors.insert(color).second);
+        for (auto address : bank) assert(bank_id(split, address) == color);
+    }
+
+    // Non-power-of-two physical boundary, with different bank counts.
+    Region lower = normal, upper = normal;
+    const uint64_t boundary = 3ULL << 30;
+    lower.last = boundary - 1;
+    upper.first = boundary;
+    upper.last = (8ULL << 30) - 1;
+    upper.functions = {bits({6, 15}), bits({16, 20}), bits({17, 21}), bits({18, 22})};
+    const auto ranged_sets = samples({lower, upper});
+    const auto ranged = recover(ranged_sets, {}, automatic);
+    assert(ranged.size() == 2);
+    assert(ranged[0].last == boundary - 1 && ranged[1].first == boundary);
+    assert(ranged[0].selectors.empty() && ranged[1].selectors.empty());
+    verify(ranged_sets, ranged);
+    verify_predictions({lower, upper}, ranged_sets, ranged);
+
+    // Range and bit selectors can occur together in the same recovery tree.
+    Region mixed_a = a, mixed_b = b, mixed_c = c;
+    mixed_a.last = mixed_b.last = mixed_c.last = boundary - 1;
+    const auto mixed_sets = samples({mixed_a, mixed_b, mixed_c, upper});
+    const auto mixed_map = recover(mixed_sets, {}, automatic);
+    assert(mixed_map.size() == 4);
+    verify(mixed_sets, mixed_map);
+    verify_predictions({mixed_a, mixed_b, mixed_c, upper}, mixed_sets, mixed_map);
+
+    // Unequal populations must not be treated as false positive functions.
+    auto unbalanced = samples({a}, 24);
+    const auto medium = samples({b}, 80), large = samples({c}, 200);
+    unbalanced.insert(unbalanced.end(), medium.begin(), medium.end());
+    unbalanced.insert(unbalanced.end(), large.begin(), large.end());
+    const auto unbalanced_map = recover(unbalanced, {}, automatic);
+    assert(unbalanced_map.size() == 3);
+    verify_predictions({a, b, c}, unbalanced, unbalanced_map);
+
+    // Regression: the same physical banks span several address modes. The
+    // remapped tail begins 32MiB below 16GiB, and has only 3-8 PAs per bank.
+    // Neither a 256MiB boundary grid nor a per-fragment minimum can handle it.
+    const uint64_t remap_start = (16ULL << 30) - (32ULL << 20);
+    Region first_a = a, first_b = b, first_c = c;
+    first_a.last = first_b.last = first_c.last = (8ULL << 30) - 1;
+    Region middle_a = a, middle_b = b;
+    middle_a.first = middle_b.first = 8ULL << 30;
+    middle_a.last = middle_b.last = (12ULL << 30) - 1;
+    middle_a.selectors = {Selector{bits({15}), 0}};
+    middle_b.selectors = {Selector{bits({15}), 1}};
+    middle_a.functions = {bits({13, 18}), bits({14, 19}), bits({16, 20}), bits({17, 21})};
+    middle_b.functions = {bits({13, 17}), bits({14, 18}), bits({16, 19})};
+    Region last = a;
+    last.first = 12ULL << 30;
+    last.last = remap_start - 1;
+    last.selectors.clear();
+    last.functions = {bits({13, 17}), bits({14, 18}), bits({15, 19}), bits({16, 20})};
+    Region tail_a = a, tail_b = b, tail_c = c;
+    tail_a.first = tail_b.first = tail_c.first = remap_start;
+    tail_a.last = tail_b.last = tail_c.last = (17ULL << 30) - 1;
+    const std::vector<Region> modes = {first_a, first_b, first_c, middle_a, middle_b,
+                                       last, tail_a, tail_b, tail_c};
+    const size_t counts[] = {60, 60, 60, 30, 30, 35, 3, 5, 8};
+    const size_t offsets[] = {0, 16, 24, 0, 16, 0, 0, 16, 24};
+    BankSets fragmented(32), separate;
+    for (size_t mode = 0; mode < modes.size(); ++mode) {
+        const auto part = samples({modes[mode]}, counts[mode]);
+        separate.insert(separate.end(), part.begin(), part.end());
+        for (size_t bank = 0; bank < part.size(); ++bank) {
+            auto& output = fragmented[offsets[mode] + bank];
+            output.insert(output.end(), part[bank].begin(), part[bank].end());
+        }
+    }
+    const auto fragmented_map = recover(fragmented, {}, automatic);
+    assert(fragmented_map.size() == 9);
+    verify(fragmented, fragmented_map);
+    verify_predictions(modes, separate, fragmented_map);
+    bool found_tail = false;
+    for (const auto& region : fragmented_map) found_tail |= region.first == remap_start;
+    assert(found_tail);
+
+    lower.functions.clear();
+    upper.functions.clear();
+    const auto explicit_map = recover(ranged_sets, {lower, upper}, uniform);
+    verify(ranged_sets, explicit_map);
+    assert(explicit_map[0].first == 0 && explicit_map[1].last == (8ULL << 30) - 1);
+
+    // The same timing set may cross a range boundary: constrain each part locally.
+    BankSets crossing(16);
+    for (size_t i = 0; i < ranged_sets.size(); ++i) {
+        auto& bank = crossing[i % crossing.size()];
+        bank.insert(bank.end(), ranged_sets[i].begin(), ranged_sets[i].end());
+    }
+    const auto crossed = recover(crossing, {lower, upper}, uniform);
+    verify(crossing, crossed);
+
+    // Missing banks need not be a power of two; constant functions are removed.
+    BankSets partial(regular.begin(), regular.begin() + 5);
+    verify(partial, recover(partial, {}, uniform));
+
+    // Inconsistent/noisy labels and too-small leaves must not produce a map.
+    auto noisy = asymmetric;
+    noisy[0].push_back(asymmetric[1].front());
+    must_fail([&] { recover(noisy, {}, automatic); });
+    auto sparse = regular;
+    sparse[0].resize(7);
+    verify_predictions({normal}, sparse, recover(sparse, {}, automatic));
+    for (auto& bank : sparse) bank.resize(2);
+    must_fail([&] { recover(sparse, {}, automatic); });
+    auto duplicates = regular;
+    duplicates.push_back(regular.front());
+    must_fail([&] { recover(duplicates, {}, uniform); });
+    SolverOptions limited = automatic;
+    limited.max_nodes = 1;
+    must_fail([&] { recover(asymmetric, {}, limited); });
+    must_fail([&] { recover(regular, {range("0:100"), range("100:200")}, uniform); });
+    must_fail([&] { recover({}, {}, uniform); });
+    SolverOptions invalid;
+    invalid.high = 64;
+    must_fail([&] { recover(regular, {}, invalid); });
+
+    // Round-trip range/selector maps and legacy flat maps.
+    std::ostringstream serialized;
+    write_map(serialized, split, true);
+    std::istringstream input(serialized.str());
+    verify(asymmetric, read_map(input));
+    std::istringstream flat(" # comment\n6 14\n15 19 # inline\n16 20\n");
+    const auto flat_map = read_map(flat);
+    assert(flat_map.size() == 1 && flat_map[0].functions == normal.functions);
+    std::istringstream legacy("region\nselector 0 6\n14 19\n\nregion\nselector 1 6\n14 17\n");
+    const auto legacy_map = read_map(legacy);
+    assert(bank_id(legacy_map, 0) == 0 && bank_id(legacy_map, 64) == 2);
+    std::istringstream hashed("[0x0-0xffff]\nselector 1 6 7\n14 15\n");
+    const auto hashed_map = read_map(hashed);
+    assert(hashed_map.front().contains(64) && !hashed_map.front().contains(192));
+
+    // Inclusive range endpoints, unmatched addresses, and ambiguous sections.
+    std::istringstream endpoints("[0x100-0x1ff]\n6\n[0x200-0x2ff]\n7\n");
+    const auto endpoints_map = read_map(endpoints);
+    assert(bank_id(endpoints_map, 0x100) == 0);
+    assert(bank_id(endpoints_map, 0x1ff) == 1);
+    assert(bank_id(endpoints_map, 0x200) == 2);
+    assert(bank_id(endpoints_map, 0x2ff) == 3);
+    must_fail([&] { bank_id(endpoints_map, 0xff); });
+    must_fail([&] { bank_id(endpoints_map, 0x300); });
+    std::istringstream overlapping("[0x0-0xff]\n6\n[0x0-0xff]\n7\n");
+    const auto overlapping_map = read_map(overlapping);
+    must_fail([&] { bank_id(overlapping_map, 0); });
+    for (const auto& text : {"", "[0x100-0x0]\n6\n", "[0-100]\n", "64\n", "6 6\n",
+                              "selector 0 6\n14\n", "6\n[0-100]\n7\n", "nonsense\n",
+                              "region\nselector 2 6\n14\n", "[0-100\n6\n",
+                              "interleave 3 6 0\n14\n",
+                              "[0x0-0xfff]\ninterleave 1 6 0\n14\n",
+                              "[0x0-0xfff]\ninterleave 3 64 0\n14\n",
+                              "[0x0-0xfff]\ninterleave 3 6 0x2000\n14\n",
+                              "[0x0-0xfff]\nchannel 0\n14\n",
+                              "[0x0-0xfff]\ninterleave 3 6 0\nchannel 3\n14\n",
+                              "[0x0-0xfff]\ninterleave 3 6 0 extra\n14\n",
+                              "[0x0-0xfff]\n14\ninterleave 3 6 0\n"}) {
+        must_fail([&] { std::istringstream bad(text); read_map(bad); });
+    }
+
+    // Symmetric 3-channel interleaving with 1GiB PCI MMIO hole (Haswell-E / X99 layout).
+    Region x99_3ch;
+    x99_3ch.first = 0x100000000ULL;
+    x99_3ch.last = 0x33fffffffULL;
+    x99_3ch.interleave = Interleave{3, 6, 0x40000000ULL, false, 0};
+    x99_3ch.functions = {bits({6, 20}), bits({17, 21}), bits({18, 22}), bits({19, 23})};
+    const auto x99_sets = samples({x99_3ch}, 60, 5930);
+    assert(x99_sets.size() == 48);
+    const auto x99_uniform = recover(x99_sets, {}, uniform);
+    assert(x99_uniform.size() == 1 && x99_uniform[0].interleave.ways == 3 &&
+           x99_uniform[0].interleave.shift == 6 && x99_uniform[0].functions.size() == 4);
+    verify(x99_sets, x99_uniform);
+    verify_predictions({x99_3ch}, x99_sets, x99_uniform);
+    const auto x99_auto = recover(x99_sets, {}, automatic);
+    assert(x99_auto.size() == 1 && x99_auto[0].interleave.ways == 3);
+    verify(x99_sets, x99_auto);
+    verify_predictions({x99_3ch}, x99_sets, x99_auto);
+    {
+        std::ostringstream out;
+        write_map(out, x99_auto, true);
+        std::istringstream in(out.str());
+        const auto rt = read_map(in);
+        verify(x99_sets, rt);
+        verify_predictions({x99_3ch}, x99_sets, rt);
+    }
+
+    // Outlier tolerance on 3-channel sets: strict rejects, tolerant recovers exact mapping.
+    auto x99_noisy = x99_sets;
+    x99_noisy[0].push_back(x99_sets[17].front()); // wrong channel + bank
+    x99_noisy[5].push_back(x99_sets[6].front());  // same channel, wrong bank
+    must_fail([&] { recover(x99_noisy, {}, automatic); });
+    SolverOptions tolerant = automatic;
+    tolerant.max_outlier_rate = 0.01;
+    const auto x99_recovered_noisy = recover(x99_noisy, {}, tolerant);
+    assert(x99_recovered_noisy.size() == 1 && x99_recovered_noisy[0].interleave.ways == 3);
+    const auto mism = count_mismatches(x99_noisy, x99_recovered_noisy);
+    assert(mism.first == 2);
+    verify_predictions({x99_3ch}, x99_sets, x99_recovered_noisy);
+
+    // Symmetric 6-channel interleaving at 256B granularity (bit 8).
+    Region ch6;
+    ch6.first = 0;
+    ch6.last = (6ULL << 30) - 1;
+    ch6.interleave = Interleave{6, 8, 0, false, 0};
+    ch6.functions = {bits({14, 18}), bits({15, 19}), bits({16, 20})};
+    const auto ch6_sets = samples({ch6}, 50, 6666);
+    assert(ch6_sets.size() == 48);
+    const auto ch6_map = recover(ch6_sets, {}, uniform);
+    assert(ch6_map.size() == 1 && ch6_map[0].interleave.ways == 6 && ch6_map[0].interleave.shift == 8);
+    verify(ch6_sets, ch6_map);
+    verify_predictions({ch6}, ch6_sets, ch6_map);
+
+    // Asymmetric 3-channel: Ch0 has 16 banks (4 functions), Ch1 & Ch2 have 8 banks (3 functions).
+    Region ac0, ac1, ac2;
+    ac0.last = ac1.last = ac2.last = (6ULL << 30) - 1;
+    ac0.interleave = Interleave{3, 6, 0, true, 0};
+    ac1.interleave = Interleave{3, 6, 0, true, 1};
+    ac2.interleave = Interleave{3, 6, 0, true, 2};
+    ac0.functions = {bits({14, 19}), bits({15, 20}), bits({17, 21}), bits({18, 22})};
+    ac1.functions = {bits({14, 18}), bits({15, 19}), bits({17, 20})};
+    ac2.functions = {bits({14, 17}), bits({15, 18}), bits({16, 19})};
+    const auto asym_3ch = samples({ac0, ac1, ac2}, 60, 31337);
+    assert(asym_3ch.size() == 32);
+    must_fail([&] { recover(asym_3ch, {}, uniform); });
+    const auto asym_3ch_map = recover(asym_3ch, {}, automatic);
+    assert(asym_3ch_map.size() == 3);
+    verify(asym_3ch, asym_3ch_map);
+    verify_predictions({ac0, ac1, ac2}, asym_3ch, asym_3ch_map);
+
+    // Multi-range 3-channel spanning low RAM (offset 0) and high RAM (offset 0x40000000).
+    Region low_3ch = x99_3ch;
+    low_3ch.first = 0;
+    low_3ch.last = 0xbfffffffULL;
+    low_3ch.interleave = Interleave{3, 6, 0, false, 0};
+    const auto low_sets = samples({low_3ch}, 40, 1111);
+    const auto high_sets_3ch = samples({x99_3ch}, 40, 2222);
+    BankSets spanning_3ch(48);
+    for (size_t i = 0; i < 48; ++i) {
+        spanning_3ch[i].insert(spanning_3ch[i].end(), low_sets[i].begin(), low_sets[i].end());
+        spanning_3ch[i].insert(spanning_3ch[i].end(), high_sets_3ch[i].begin(), high_sets_3ch[i].end());
+    }
+    const auto spanning_map = recover(spanning_3ch, {}, automatic);
+    assert(spanning_map.size() == 2);
+    verify(spanning_3ch, spanning_map);
+    verify_predictions({low_3ch, x99_3ch}, [&]() {
+        BankSets sep = low_sets;
+        sep.insert(sep.end(), high_sets_3ch.begin(), high_sets_3ch.end());
+        return sep;
+    }(), spanning_map);
+
+    std::cout << "Mapping solver and format tests passed\n";
+}

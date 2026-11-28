@@ -1,0 +1,141 @@
+"""Exercise the real offline measure -> map -> bank_id path without root."""
+import pathlib
+import random
+import subprocess
+import tempfile
+import unittest
+
+RE = pathlib.Path(__file__).resolve().parents[1]
+
+
+class CliTests(unittest.TestCase):
+    def run_cli(self, program, *args, ok=True):
+        result = subprocess.run([str(RE / program), *map(str, args)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        return result
+
+    def test_offline_and_bank_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = pathlib.Path(directory)
+            rng = random.Random(12345)
+            banks = [[] for _ in range(16)]
+            while any(len(bank) < 32 for bank in banks):
+                address = rng.randrange(1 << 30) & ~31
+                if address & 64:
+                    color = (((address >> 14) ^ (address >> 17)) & 1)
+                    color |= ((((address >> 15) ^ (address >> 18)) & 1) << 1)
+                    color |= ((((address >> 16) ^ (address >> 19)) & 1) << 2)
+                    color += 8
+                else:
+                    color = (((address >> 14) ^ (address >> 19)) & 1)
+                    color |= ((((address >> 15) ^ (address >> 20)) & 1) << 1)
+                    color |= ((((address >> 17) ^ (address >> 21)) & 1) << 2)
+                if len(banks[color]) < 32:
+                    banks[color].append(address)
+            args = []
+            for i, bank in enumerate(banks):
+                path = directory / f"set{i}.txt"
+                path.write_text("# synthetic same-bank set\n" + "\n".join(hex(a) for a in bank))
+                args += ["-I", path]
+            output = directory / "map.txt"
+            self.run_cli("measure", "-A", *args, "-f", output)
+            self.assertEqual(output.read_text().count("["), 2)
+            colors = set()
+            for bank in banks:
+                color = self.run_cli("bank_id", output, hex(bank[0])).stdout.split()[1]
+                self.assertNotIn(color, colors)
+                colors.add(color)
+                for address in bank[1:3]:
+                    self.assertEqual(self.run_cli("bank_id", output, hex(address)).stdout.split()[1], color)
+            original = output.read_text()
+            failure = self.run_cli("measure", *args, "-f", output, ok=False)
+            self.assertIn("bank fragments", failure.stderr)
+            self.assertIn("same-bank equations", failure.stderr)
+            self.assertEqual(output.read_text(), original)  # Failed recovery preserves the map.
+            # Supplying the same timing set twice is a label collision.
+            self.run_cli("measure", "-A", *args, "-I", directory / "set0.txt", "-f", output, ok=False)
+            self.assertEqual(output.read_text(), original)
+
+    def test_inputs_and_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = pathlib.Path(directory)
+            path = directory / "map.txt"
+            path.write_text("[0x100-0x1ff]\n6\n[0x200-0x2ff]\n7\n")
+            self.assertEqual(self.run_cli("bank_id", path, "0x1ff").stdout.strip(), "0x1ff 1")
+            self.assertEqual(self.run_cli("bank_id", path, "0x200").stdout.strip(), "0x200 2")
+            self.assertEqual(len(self.run_cli("bank_id", "-c", path, "0x200").stdout.split()), 5)
+            self.run_cli("bank_id", path, "0xff", ok=False)
+            self.run_cli("bank_id", path, "-1", ok=False)
+            path.write_text("region\nselector 1 6\n14 17\n")
+            self.assertEqual(self.run_cli("bank_id", path, "0x40").stdout.strip(), "0x40 0")
+            path.write_text("64\n")
+            self.run_cli("bank_id", path, "0", ok=False)
+            self.run_cli("measure", "-R", "100:50", ok=False)
+            self.run_cli("measure", "-R", "0:100", "-R", "100:200", ok=False)
+            self.run_cli("measure", "-I", directory / "missing.txt", ok=False)
+            self.run_cli("measure", "-b", "-1", ok=False)
+            self.run_cli("measure", "-e", "64", ok=False)
+            self.run_cli("measure", "-b", "64", "-e", "64", ok=False)
+            path.write_text("0x100\ninvalid\n")
+            self.run_cli("measure", "-I", path, ok=False)
+            self.run_cli("measure", "-n", "-1", ok=False)
+            self.run_cli("measure", "-n", "50", ok=False)
+
+    def test_three_channel_interleave(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = pathlib.Path(directory)
+            rng = random.Random(5930)
+            hole = 0x40000000
+            masks = [(1 << 6) | (1 << 20), (1 << 17) | (1 << 21),
+                     (1 << 18) | (1 << 22), (1 << 19) | (1 << 23)]
+            banks = [[] for _ in range(48)]
+            while any(len(bank) < 40 for bank in banks):
+                address = rng.randrange(0x100000000, 0x340000000) & ~31
+                adj = address - hole
+                line = adj >> 6
+                ch = line % 3
+                ca = ((line // 3) << 6) | (adj & 0x3f)
+                local = 0
+                for i, mask in enumerate(masks):
+                    if bin(ca & mask).count("1") & 1:
+                        local |= 1 << i
+                color = ch * 16 + local
+                if len(banks[color]) < 40:
+                    banks[color].append(address)
+
+            args = []
+            for i, bank in enumerate(banks):
+                path = directory / f"set{i}.txt"
+                path.write_text("\n".join(hex(a) for a in bank) + "\n")
+                args += ["-I", path]
+            output = directory / "map3ch.txt"
+            self.run_cli("measure", "-n", "0", *args, "-f", output)
+            text = output.read_text()
+            self.assertIn("interleave 3 6", text)
+
+            colors = set()
+            for bank in banks:
+                color = self.run_cli("bank_id", output, hex(bank[0])).stdout.split()[1]
+                self.assertNotIn(color, colors)
+                colors.add(color)
+                for address in bank[1:4]:
+                    self.assertEqual(
+                        self.run_cli("bank_id", output, hex(address)).stdout.split()[1],
+                        color,
+                    )
+
+            # Inject 2 outliers: strict (-n 0) fails, default tolerant fallback succeeds.
+            (directory / "set0.txt").write_text(
+                (directory / "set0.txt").read_text() + hex(banks[17][0]) + "\n"
+            )
+            (directory / "set5.txt").write_text(
+                (directory / "set5.txt").read_text() + hex(banks[6][0]) + "\n"
+            )
+            self.run_cli("measure", "-A", "-n", "0", *args, "-f", output, ok=False)
+            res = self.run_cli("measure", "-A", *args, "-f", output)
+            self.assertIn("timing outliers excluded", res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
