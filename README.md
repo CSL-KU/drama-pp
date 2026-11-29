@@ -46,7 +46,7 @@ these tests do not require root or access to DRAM timing measurements.
 Measure DRAM bank functions and save them to `map.txt`:
 
 ```
-./measure [-A] [-R <physical start:end>] [-I <set file>] [-b <start bit>] [-e <end bit>] [-c <cpu core>] [-r <scale factor>] [-m <memory size in MB>] [-g <memory size in GB>] [-i <outer loops>] [-j <inner loops>] [-s <expected sets>] [-q <sets for early quit>] [-t <threshold cycles>] [-v <verbosity>] [-f <output file>] [-L] [-V]
+./measure [-A] [-R <physical start:end>] [-I <set file>] [-b <start bit>] [-e <end bit>] [-c <cpu core>] [-r <scale factor>] [-m <memory size in MB>] [-g <memory size in GB>] [-i <outer loops>] [-j <inner loops>] [-s <expected sets>] [-q <sets for early quit>] [-t <threshold cycles>] [-T <val tolerance>] [-v <verbosity>] [-f <output file>] [-n <max noise pct>] [-L] [-V]
 
 ```
 
@@ -59,6 +59,8 @@ Notes:
 - `-r`: timing scale factor (advanced tuning).
 - `-i`/`-j`: outer/inner loop counts; ARM64 may benefit from a higher `-j`.
 - `-t`: timing threshold (cycles) to override auto gap detection.
+- `-T`: validation tolerance in cycles below threshold (`0` for strict
+  `timing >= threshold`; default: auto `max(1, threshold / 50)` ≈ 2%).
 - `-b`/`-e`: search bit window (defaults: 5..40).
 - `-q`: stop after N sets are found.
 - `-v`: verbosity level.

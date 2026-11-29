@@ -366,6 +366,7 @@ void usage()
     printf("  -s <expected_sets>  Expected number of sets to find (default: 16)\n");
     printf("  -q <quit_sets>      Quit early after finding this many sets (default: -1, meaning find all expected sets)\n");
     printf("  -t <samebank_threshold> Threshold in cycles to separate same-bank from different-bank timings (default: auto-detect)\n");
+    printf("  -T <val_tolerance>  Validation tolerance in cycles below threshold (0=strict, default: auto 2%%, min 1)\n");
     printf("  -v <verbosity>      Verbosity level (0=silent, higher=more verbose, default: 1)\n");
     printf("  -f <output_file>    Output file to save discovered bank functions (default `map.txt`)\n");
     printf("  -n <max_noise_pct>  Max %% of timing outlier addresses to tolerate on fallback (0=strict, default: 1.0)\n");
@@ -391,6 +392,7 @@ int main(int argc, char *argv[]) {
     int cpu_affinity = -1;
     int target_n = 125; // target number of addresses per set
     int quit_sets = -1; // number of sets to quit early
+    int validation_tolerance = -1; // -1: auto (2% of threshold, min 1), >=0: cycles below threshold
     bool validate_sets = true;
     bool duplicate_check = true;
     bool automatic_regions = false;
@@ -404,7 +406,7 @@ int main(int argc, char *argv[]) {
     }
     printf("\n");
 
-    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:v:f:n:R:I:ALVDh")) != -1) {
+    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:T:v:f:n:R:I:ALVDh")) != -1) {
         switch (c) {
         case 'b':
             g_start_bit = atoi(optarg);
@@ -442,6 +444,17 @@ int main(int argc, char *argv[]) {
         case 't':
             samebank_threshold = atoi(optarg);
             break;
+        case 'T': {
+            char *end = nullptr;
+            long val = strtol(optarg, &end, 10);
+            if (!optarg[0] || (end && *end != '\0') || val < 0 || val > MAX_HIST_SIZE) {
+                fprintf(stderr, "Invalid -T validation tolerance: %s (expected 0..%d)\n",
+                        optarg, MAX_HIST_SIZE);
+                return 1;
+            }
+            validation_tolerance = (int)val;
+            break;
+        }
         case 'v':
             verbosity = atoi(optarg);
             break;
@@ -799,13 +812,16 @@ int main(int argc, char *argv[]) {
 
         if (validate_sets) {
             // validate if all addresses in the new set are indeed same-bank
-            logDebug("Validating set with %lu addresses...\n", new_set.size());
+            int tol = (validation_tolerance >= 0) ? validation_tolerance : std::max(1, found / 50);
+            int val_threshold = (found > tol) ? (found - tol) : 0;
+            logDebug("Validating set with %lu addresses (threshold: %d, tolerance: %d)...\n",
+                     new_set.size(), val_threshold, tol);
             for (size_t i = 1; i < new_set.size(); i++) {
                 // re-measure timing (exclude base address at index 0)
                 t = getTiming(base, new_set[i].first);
-                if (t < found) {
-                    logWarning("Validation failed: address 0x%lx has timing %lu < %d. removing it from the set\n",
-                               new_set[i].first, t, found);
+                if (t < (size_t)val_threshold) {
+                    logWarning("Validation failed: address 0x%lx has timing %lu < %d (found=%d, tol=%d). removing it from the set\n",
+                               new_set[i].first, t, val_threshold, found, tol);
                     // remove it from the new set
                     new_set.erase(new_set.begin() + i);
                     i--;
