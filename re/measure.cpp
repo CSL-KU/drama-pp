@@ -784,7 +784,6 @@ int main(int argc, char *argv[]) {
         }
 
         new_set.push_back(std::make_pair(base, base_phys)); // this is needed. another bug in the original code
-        prev_found_cycle = found;
 
         // remove found addresses from pool
         for (hit = timing.begin(); hit != timing.end(); hit++) {
@@ -796,8 +795,8 @@ int main(int argc, char *argv[]) {
             }
         }
 
-	    printf("found(cycles): %d newset_sz: %lu (expected_sz: %lu) pool_sz: %lu\n",
-                 found, new_set.size(), tries/expected_sets, addr_pool.size());
+	printf("found(cycles): %d newset_sz: %lu (expected_sz: %lu) pool_sz: %lu\n",
+            found, new_set.size(), tries/expected_sets, addr_pool.size());
 
         if (new_set.size() < 8 ||
             (!automatic_regions && physical_ranges.empty() &&
@@ -849,6 +848,8 @@ int main(int argc, char *argv[]) {
             }
         }
         logDebug(" %lu\n", addr_pool.size());
+
+        prev_found_cycle = found;
 
         // save identified set if one was found
         sets.push_back(new_set);
