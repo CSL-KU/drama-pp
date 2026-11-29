@@ -601,15 +601,15 @@ int main(int argc, char *argv[]) {
     int failed;
     uint64_t measure_count = 0;
 
-    int prev_found_cycle = 0;
+    std::vector<int> set_thresholds;
 
     while (found_sets < expected_sets) {
         failed = 0;
+        int dup_skips = 0;
     search_set:
         for (size_t i = 0; i < MAX_HIST_SIZE; ++i) hist[i] = 0;
         if (addr_pool.empty()) break;
-        failed++;
-        if (failed > 10) {
+        if (failed >= 10) {
             logWarning("%s\n", "Couldn't find set after 10 tries, giving up, sorry!");
             break;
         }
@@ -621,26 +621,82 @@ int main(int argc, char *argv[]) {
         base_phys = ait->second;
 
         // verify that base address is not already in any of the found sets
-        // the verification is done by checking if the measured timing between the first
-        // address of each found set and the new base address shows a row hit (low timing)
-        // or a row miss (high timing). If the timing is high, it means that the new base
-        // address is in the same bank as the first address of the found set, and thus
-        // should not be used as a base address for a new set. If the timing is low, it
-        // means that the new base address is in a different bank, and can be used as a base
-        // address for a new set.
+        // using a stable threshold across sets and multiple non-L1D-colliding
+        // probes per set (avoids single-set threshold spikes and sub-bank
+        // latency variation hiding a duplicate bank).
         if (duplicate_check && found_sets > 0) {
-            logDebug("Verifying base address 0x%lx against %d found sets...\n", base, found_sets);
+            const int ref_threshold = (samebank_threshold > 0)
+                                          ? samebank_threshold
+                                          : median_threshold(set_thresholds);
+            logDebug("Verifying base address 0x%lx against %d found sets (ref_threshold=%d)...\n",
+                     base, found_sets, ref_threshold);
 
-            for (size_t s = 0; s < found_sets; s++) {
-                if (sets[s].size() == 0) continue;
-                pointer set_base = sets[s][0].first;
-                uint64_t timing = getTiming(base, set_base);
-                if (timing >= prev_found_cycle) {
-                    logError("Base address 0x%lx is in the same bank as set %zu (timing: %lu >= %d), skipping...\n", base, s, timing, prev_found_cycle);
+            for (size_t s = 0; s < (size_t)found_sets; s++) {
+                if (sets[s].empty()) continue;
+                const int set_th = (samebank_threshold > 0)
+                                       ? samebank_threshold
+                                       : std::min(set_thresholds[s], ref_threshold);
+                const int dup_tol = (validation_tolerance >= 0)
+                                        ? validation_tolerance
+                                        : std::max(1, set_th / 50);
+                const int dup_th = (set_th > dup_tol) ? (set_th - dup_tol) : 0;
+
+                size_t probe_indices[3] = {0, sets[s].size() / 2, sets[s].size() - 1};
+                size_t num_candidates = (sets[s].size() >= 3) ? 3 : sets[s].size();
+                if (num_candidates == 2) probe_indices[1] = 1;
+
+                int probed = 0;
+                int hits = 0;
+                pointer hit_virt = 0;
+                uint64_t hit_timing = 0;
+                for (size_t pi = 0; pi < num_candidates; ++pi) {
+                    const addrpair &cand = sets[s][probe_indices[pi]];
+                    if (same_l1d_set(base_phys, cand.second)) continue;
+                    uint64_t probe_t = getTiming(base, cand.first);
+                    probed++;
+                    if (probe_t >= (uint64_t)dup_th) {
+                        hits++;
+                        if (hits == 1) {
+                            hit_virt = cand.first;
+                            hit_timing = probe_t;
+                        }
+                    }
+                }
+                if (probed == 0) {
+                    uint64_t probe_t = getTiming(base, sets[s][0].first);
+                    probed = 1;
+                    if (probe_t >= (uint64_t)dup_th) {
+                        hits = 1;
+                        hit_virt = sets[s][0].first;
+                        hit_timing = probe_t;
+                    }
+                }
+
+                bool is_dup = (hits >= 2) || (probed == 1 && hits == 1);
+                if (!is_dup && hits == 1 && probed >= 2) {
+                    // Confirm single-probe hit once to distinguish a genuine
+                    // sub-bank hit from a one-off timing glitch.
+                    uint64_t confirm_t = getTiming(base, hit_virt);
+                    if (confirm_t >= (uint64_t)dup_th) {
+                        is_dup = true;
+                        hit_timing = confirm_t;
+                    }
+                }
+                if (is_dup) {
+                    logError("Base address 0x%lx is in the same bank as set %zu (timing: %lu >= %d, hits=%d/%d), skipping...\n",
+                             base, s, hit_timing, dup_th, hits, probed);
+                    addr_pool.erase(ait);
+                    if (++dup_skips >= 200) {
+                        logWarning("%s\n", "Too many duplicate base addresses skipped, giving up!");
+                        break;
+                    }
                     goto search_set;
                 }
             }
+            if (dup_skips >= 200) break;
         }
+
+        failed++;
 
         // remove base address from pool to avoid reusing it
         addr_pool.erase(ait);
@@ -721,49 +777,10 @@ int main(int argc, char *argv[]) {
         if (samebank_threshold > 0) {
             found = samebank_threshold;
         } else if (samebank_threshold == -2) {
-            // weighted k-means for 2 clusters using hist[] as weight
-            double cluster1 = (double)min;
-            double cluster2 = (double)max;
-            double prev_cluster1 = -1e9;
-            double prev_cluster2 = -1e9;
-            int max_iterations = 1000;
-            int iterations = 0;
-            const double EPS = 1e-6;
-
-            while ((fabs(cluster1 - prev_cluster1) > EPS || fabs(cluster2 - prev_cluster2) > EPS) &&
-                    iterations < max_iterations) {
-                prev_cluster1 = cluster1;
-                prev_cluster2 = cluster2;
-
-                int64_t sum1 = 0, sum2 = 0;
-                int64_t cnt1 = 0, cnt2 = 0;
-
-                for (int b = min; b <= max; b++) {
-                    size_t c = hist[b];
-                    if (c == 0) continue;
-                    int d1 = abs(b - cluster1);
-                    int d2 = abs(b - cluster2);
-                    if (d1 < d2) {
-                        sum1 += c * b;
-                        cnt1 += c;
-                    } else {
-                        sum2 += c * b;
-                        cnt2 += c;
-                    }
-                }
-
-                if (cnt1 > 0) cluster1 = (double)sum1 / cnt1;
-                if (cnt2 > 0) cluster2 = (double)sum2 / cnt2;
-
-                iterations++;
-
-                logDebug("K-means iteration %d: cluster1: %.2f cluster2: %.2f\n",
-                            iterations, cluster1, cluster2);
-            }
-
-            found = (int)(cluster2 - (cluster2 - cluster1) / 4.0); // biased towards cluster2
-            logDebug("K-means clustering found threshold at %d (cluster1: %d, cluster2: %d)\n",
-                        found, (int)cluster1, (int)cluster2);
+            const KMeansThreshold km = find_kmeans_threshold(hist, min, max);
+            found = km.threshold;
+            logDebug("K-means clustering found threshold at %d (cluster1: %.2f, cluster2: %.2f, iterations: %d)\n",
+                        found, km.cluster1, km.cluster2, km.iterations);
         } else {
             // find a gap of at least 5 empty bins, starting from the right (high cycle counts)
             for (int i = max; i >= min; i--) {
@@ -849,7 +866,7 @@ int main(int argc, char *argv[]) {
         }
         logDebug(" %lu\n", addr_pool.size());
 
-        prev_found_cycle = found;
+        set_thresholds.push_back(found);
 
         // save identified set if one was found
         sets.push_back(new_set);

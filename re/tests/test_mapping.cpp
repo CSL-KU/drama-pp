@@ -1,4 +1,5 @@
 #include "../mapping_solver.h"
+#include "../measure.h"
 #include <cassert>
 #include <iostream>
 #include <random>
@@ -418,6 +419,93 @@ int main() {
     const auto xeon_mism = count_mismatches(xeon_noisy, xeon_noisy_map);
     assert(xeon_mism.first == 3);
     verify_predictions({xeon_a, xeon_b, xeon_cd}, xeon_sets, xeon_noisy_map);
+
+    // Histogram k-means + valley thresholding tests (Rocket Lake multi-modal, outliers, edge cases).
+    {
+        std::mt19937 rng(4242);
+        auto add_gauss = [&](std::vector<size_t>& h, size_t n, double mu, double sd) {
+            std::normal_distribution<double> dist(mu, sd);
+            for (size_t i = 0; i < n; ++i) {
+                int b = (int)std::floor(dist(rng) + 0.5);
+                b = std::max(1, std::min(1999, b));
+                h[b]++;
+            }
+        };
+        auto run_th = [](const std::vector<size_t>& h) {
+            int mn = 2000, mx = 0;
+            for (int b = 0; b < (int)h.size(); ++b) {
+                if (h[b]) { mn = std::min(mn, b); mx = std::max(mx, b); }
+            }
+            return find_kmeans_threshold(h.data(), mn, mx);
+        };
+
+        // 1. Multi-modal Rocket Lake same-bank peak (378 / 398 / 428) vs diff-bank (295).
+        std::vector<size_t> rkl(2000, 0);
+        rkl[240] = 1;
+        add_gauss(rkl, 11880, 295.0, 9.0);
+        add_gauss(rkl, 30, 378.0, 5.0);
+        add_gauss(rkl, 60, 398.0, 6.0);
+        add_gauss(rkl, 30, 428.0, 7.0);
+        auto km = run_th(rkl);
+        assert(km.threshold >= 330 && km.threshold <= 368);
+
+        // 2. Same histogram + 6 extreme tail outliers (interrupt/refresh spikes).
+        std::vector<size_t> rkl_out = rkl;
+        rkl_out[780] = 1; rkl_out[850] = 1; rkl_out[920] = 1;
+        rkl_out[1100] = 1; rkl_out[1300] = 1; rkl_out[1450] = 1;
+        km = run_th(rkl_out);
+        assert(km.threshold >= 330 && km.threshold <= 368);
+
+        // 3. Wide 2-lobe diff-bank (275 + 305) + low row-hit (180) + 60 dual-rank same-bank.
+        std::vector<size_t> wide_dr(2000, 0);
+        wide_dr[180] = 1;
+        add_gauss(wide_dr, 6000, 275.0, 8.0);
+        add_gauss(wide_dr, 5940, 305.0, 9.0);
+        add_gauss(wide_dr, 15, 378.0, 5.0);
+        add_gauss(wide_dr, 30, 398.0, 6.0);
+        add_gauss(wide_dr, 15, 430.0, 7.0);
+        km = run_th(wide_dr);
+        assert(km.threshold >= 335 && km.threshold <= 368);
+
+        // 4. Overlapping tails (no completely empty valley).
+        std::vector<size_t> overlap(2000, 0);
+        overlap[220] = 1;
+        add_gauss(overlap, 7875, 285.0, 16.0);
+        add_gauss(overlap, 125, 400.0, 12.0);
+        km = run_th(overlap);
+        assert(km.threshold >= 335 && km.threshold <= 372);
+
+        // 5. Last bank in pool (1 row-hit at 240 + 60 same-bank at 378..428).
+        std::vector<size_t> last_bank(2000, 0);
+        last_bank[240] = 1;
+        add_gauss(last_bank, 15, 378.0, 5.0);
+        add_gauss(last_bank, 30, 398.0, 6.0);
+        add_gauss(last_bank, 15, 428.0, 7.0);
+        km = run_th(last_bank);
+        assert(km.threshold >= 245 && km.threshold <= 365);
+
+        // 6. Unimodal diff-bank + 3 stray spikes (no real bank cluster -> reject with 0).
+        std::vector<size_t> unimodal(2000, 0);
+        unimodal[240] = 1;
+        add_gauss(unimodal, 4000, 290.0, 9.0);
+        unimodal[600] = 1; unimodal[700] = 1; unimodal[800] = 1;
+        km = run_th(unimodal);
+        assert(km.threshold == 0);
+
+        // 7. Extreme sub-peak split (370 / 395 / 550) must still pick the diff/same valley.
+        std::vector<size_t> extreme(2000, 0);
+        extreme[240] = 1;
+        add_gauss(extreme, 11880, 295.0, 9.0);
+        add_gauss(extreme, 30, 370.0, 5.0);
+        add_gauss(extreme, 60, 395.0, 5.0);
+        add_gauss(extreme, 30, 550.0, 7.0);
+        km = run_th(extreme);
+        assert(km.threshold >= 330 && km.threshold <= 365);
+
+        // 8. median_threshold stays unaffected by high-threshold outliers.
+        assert(median_threshold({355, 360, 358, 410, 356}) == 358);
+        assert(median_threshold({}) == 0);
+    }
 
     std::cout << "Mapping solver and format tests passed\n";
 }
