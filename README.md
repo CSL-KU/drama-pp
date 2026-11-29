@@ -8,7 +8,8 @@ This code is based on [DRAMA](https://github.com/isec-tugraz/drama) and includes
 - Fixed a logical bug that left the `base` address in the address pool when it should have been added to the set.
 - Improved timing measurements.
 - Added recovery of separate XOR mappings for asymmetric physical ranges and
-  address-bit-selected regions.
+  single-bit or multi-bit XOR-selected regions (e.g., hashed multi-channel
+  controllers with mixed single-rank and dual-rank DIMMs).
 - Added recovery of non-power-of-two N-way channel interleaving (e.g., 3-channel
   X99/Haswell-E and 6-channel Xeon) with automatic PCI-hole offset discovery and
   optional timing-outlier tolerance.
@@ -208,9 +209,11 @@ fragments, including single addresses, are allowed when the region as a whole
 provides enough equations: at least eight nonzero same-bank differences and at
 least as many as there are varying address bits in the search window. All
 fragments still have to satisfy the recovered functions and have distinct codes.
-Region discovery searches single address-bit selectors and physical boundaries
-inferred from gaps between sampled addresses (up to 512 boundary candidates per
-node), preferring strongly aligned boundaries when the evidence is similar.
+Region discovery searches single address-bit selectors, multi-bit linear XOR
+selectors derived from the parent GF(2) nullspace (for hashed channel/DIMM
+interleaving), and physical boundaries inferred from gaps between sampled
+addresses (up to 512 boundary candidates per node), preferring strongly aligned
+boundaries and lower-weight selectors when the evidence is similar.
 The search allows eight splits along each path, 16 output regions, and up to
 256 search nodes per input range. Use `-R` for known boundaries. Without
 `-R`, automatic output covers the sampled address envelope rounded to 4KiB;
@@ -253,12 +256,13 @@ See: [Found-DRAM-BankMap.md](./Found-DRAM-BankMap.md) for examples of discovered
 
 ## Limitations
 Each recovered region must have a linear or affine XOR mapping over the selected
-physical address bits. Automatic partitioning supports contiguous ranges and
-single-bit selectors; arbitrary nonlinear selectors and noisy or mislabeled
-timing sets may prevent recovery. The map is validated against supplied samples,
-so sufficient address diversity and coverage remain necessary. The standalone
-Python `gf2_bank_solver.py` remains a uniform-mapping solver; use `measure -A -I`
-for asymmetric offline recovery.
+physical address bits (or after N-way channel de-interleaving). Automatic
+partitioning supports contiguous ranges, N-way modulo channel interleaving, and
+single-bit or multi-bit linear XOR selectors; arbitrary nonlinear selectors and
+excessively noisy or mislabeled timing sets may prevent recovery. The map is
+validated against supplied samples, so sufficient address diversity and coverage
+remain necessary. The standalone Python `gf2_bank_solver.py` remains a
+uniform-mapping solver; use `measure -A -I` for asymmetric offline recovery.
 
 ## Citation
 

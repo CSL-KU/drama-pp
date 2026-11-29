@@ -373,5 +373,51 @@ int main() {
         return sep;
     }(), spanning_map);
 
+    // Asymmetric 4-channel with multi-bit XOR channel hashes (Haswell-EP / Xeon E5 v3 style):
+    // Ch0 (2x2R, 64 banks) vs Ch1/Ch2/Ch3 (2x1R, 32 banks each), selected by 7^17 and 8^12^14^16^18^20^22^24^26.
+    const uint64_t ch1_hash = bits({7, 17});
+    const uint64_t ch0_hash = bits({8, 12, 14, 16, 18, 20, 22, 24, 26});
+    Region xeon_a, xeon_b, xeon_cd;
+    xeon_a.first = xeon_b.first = xeon_cd.first = 0xf00000000ULL;
+    xeon_a.last = xeon_b.last = xeon_cd.last = 0xf3fffffffULL;
+    xeon_a.selectors = {Selector{ch1_hash, 0}, Selector{ch0_hash, 0}};
+    xeon_a.functions = {bits({15}), bits({16}), bits({6, 24}), bits({21, 25}), bits({22, 26}), bits({23, 27})};
+    xeon_b.selectors = {Selector{ch1_hash, 0}, Selector{ch0_hash, 1}};
+    xeon_b.functions = {bits({15}), bits({6, 23}), bits({20, 24}), bits({21, 25}), bits({22, 26})};
+    xeon_cd.selectors = {Selector{ch1_hash, 1}};
+    xeon_cd.functions = {bits({15}), bits({8, 12, 14, 16, 18}), bits({6, 23}), bits({20, 24}), bits({21, 25}), bits({22, 26})};
+    const auto xeon_sets = samples({xeon_a, xeon_b, xeon_cd}, 40, 2658);
+    assert(xeon_sets.size() == 160);
+    must_fail([&] { recover(xeon_sets, {}, uniform); });
+    const auto xeon_map = recover(xeon_sets, {}, automatic);
+    assert(xeon_map.size() == 3);
+    verify(xeon_sets, xeon_map);
+    verify_predictions({xeon_a, xeon_b, xeon_cd}, xeon_sets, xeon_map);
+    {
+        std::ostringstream out;
+        write_map(out, xeon_map, true);
+        std::istringstream in(out.str());
+        const auto rt = read_map(in);
+        verify(xeon_sets, rt);
+        verify_predictions({xeon_a, xeon_b, xeon_cd}, xeon_sets, rt);
+    }
+
+    // Partial sampling (128 of 160 banks) and outlier tolerance on multi-bit XOR asymmetric channels.
+    BankSets xeon_partial(xeon_sets.begin(), xeon_sets.begin() + 128);
+    const auto xeon_partial_map = recover(xeon_partial, {}, automatic);
+    assert(xeon_partial_map.size() == 3);
+    verify(xeon_partial, xeon_partial_map);
+
+    auto xeon_noisy = xeon_sets;
+    xeon_noisy[0].push_back(xeon_sets[100].front());  // inter-channel outlier (Ch2/3 into Ch0)
+    xeon_noisy[70].push_back(xeon_sets[10].front());  // inter-channel outlier (Ch0 into Ch1)
+    xeon_noisy[110].push_back(xeon_sets[111].front()); // intra-channel outlier (same channel, wrong bank)
+    must_fail([&] { recover(xeon_noisy, {}, automatic); });
+    const auto xeon_noisy_map = recover(xeon_noisy, {}, tolerant);
+    assert(xeon_noisy_map.size() == 3);
+    const auto xeon_mism = count_mismatches(xeon_noisy, xeon_noisy_map);
+    assert(xeon_mism.first == 3);
+    verify_predictions({xeon_a, xeon_b, xeon_cd}, xeon_sets, xeon_noisy_map);
+
     std::cout << "Mapping solver and format tests passed\n";
 }

@@ -136,6 +136,48 @@ class CliTests(unittest.TestCase):
             res = self.run_cli("measure", "-A", *args, "-f", output)
             self.assertIn("timing outliers excluded", res.stderr)
 
+    def test_hashed_asymmetric_channels(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = pathlib.Path(directory)
+            rng = random.Random(2658)
+            ch_mask = (1 << 7) | (1 << 17)
+            fn0 = [(1 << 15), (1 << 16), (1 << 6) | (1 << 24), (1 << 21) | (1 << 25)]
+            fn1 = [(1 << 15), (1 << 6) | (1 << 23), (1 << 20) | (1 << 24)]
+            banks = [[] for _ in range(24)]
+            while any(len(bank) < 40 for bank in banks):
+                address = (0xf00000000 + rng.randrange(1 << 30)) & ~31
+                ch = bin(address & ch_mask).count("1") & 1
+                fns = fn0 if ch == 0 else fn1
+                local = 0
+                for i, mask in enumerate(fns):
+                    if bin(address & mask).count("1") & 1:
+                        local |= 1 << i
+                color = local if ch == 0 else 16 + local
+                if len(banks[color]) < 40:
+                    banks[color].append(address)
+
+            args = []
+            for i, bank in enumerate(banks):
+                path = directory / f"set{i}.txt"
+                path.write_text("\n".join(hex(a) for a in bank) + "\n")
+                args += ["-I", path]
+            output = directory / "map_xor.txt"
+            self.run_cli("measure", "-A", "-n", "0", *args, "-f", output)
+            text = output.read_text()
+            self.assertIn("selector 0 7 17", text)
+            self.assertIn("selector 1 7 17", text)
+
+            colors = set()
+            for bank in banks:
+                color = self.run_cli("bank_id", output, hex(bank[0])).stdout.split()[1]
+                self.assertNotIn(color, colors)
+                colors.add(color)
+                for address in bank[1:4]:
+                    self.assertEqual(
+                        self.run_cli("bank_id", output, hex(address)).stdout.split()[1],
+                        color,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

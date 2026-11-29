@@ -425,6 +425,68 @@ inline bool verify_recovered_region(const BankSets& local, const Region& region,
     return true;
 }
 
+inline bool verify_recovered_regions(const BankSets& local, const std::vector<Region>& regions,
+                                     double max_outlier_rate) {
+    if (regions.empty()) return false;
+    std::map<std::pair<uint64_t, uint64_t>, std::vector<size_t>> by_range;
+    for (size_t i = 0; i < regions.size(); ++i)
+        by_range[std::make_pair(regions[i].first, regions[i].last)].push_back(i);
+
+    size_t total_samples = 0;
+    for (const auto& s : local) total_samples += s.size();
+    const size_t max_allowed = size_t(double(total_samples) * max_outlier_rate);
+
+    // Every address in local must match exactly one recovered region.
+    for (const auto& s : local) {
+        for (auto a : s) {
+            size_t matches = 0;
+            for (const auto& r : regions)
+                if (r.contains(a)) ++matches;
+            if (matches != 1) return false;
+        }
+    }
+
+    size_t mismatches = 0;
+    for (const auto& kv : by_range) {
+        std::set<uint64_t> range_codes;
+        for (const auto& s : local) {
+            std::map<uint64_t, size_t> freq;
+            size_t count = 0;
+            for (auto a : s) {
+                if (a < kv.first.first || a > kv.first.second) continue;
+                uint64_t id = 0;
+                uint64_t code_off = 0;
+                bool matched = false;
+                for (size_t idx : kv.second) {
+                    const uint64_t cnt = regions[idx].bank_count();
+                    if (regions[idx].contains(a)) {
+                        if (matched) return false;
+                        matched = true;
+                        id = code_off + regions[idx].color(a);
+                    }
+                    code_off += cnt;
+                }
+                if (!matched) return false;
+                ++count;
+                ++freq[id];
+            }
+            if (count == 0) continue;
+            uint64_t best_id = 0;
+            size_t best_cnt = 0;
+            for (const auto& f : freq) {
+                if (f.second > best_cnt) {
+                    best_cnt = f.second;
+                    best_id = f.first;
+                }
+            }
+            if (best_cnt * 2 <= count) return false;
+            mismatches += count - best_cnt;
+            if (mismatches > max_allowed || !range_codes.insert(best_id).second) return false;
+        }
+    }
+    return true;
+}
+
 inline bool discover(const BankSets& sets, const Region& region, const SolverOptions& options,
                      unsigned depth, std::vector<Region>& result, size_t& nodes);
 
@@ -583,51 +645,247 @@ inline bool try_interleave(const BankSets& local, const Region& region, const So
                     break;
                 }
             }
-            if (all_ok && !children.empty() && children.size() <= options.max_regions) {
-                size_t total_samples = 0, mismatches = 0;
-                for (const auto& s : local) total_samples += s.size();
-                const size_t max_allowed = size_t(double(total_samples) * options.max_outlier_rate);
-                std::set<uint64_t> global_codes;
-                bool verified = true;
-                for (const auto& s : local) {
-                    std::map<uint64_t, size_t> freq;
-                    for (auto a : s) {
-                        uint64_t id = 0;
-                        bool matched = false;
-                        uint64_t code_off = 0;
-                        for (const auto& r : children) {
-                            const uint64_t cnt = r.bank_count();
-                            if (r.contains(a)) {
-                                if (matched) { verified = false; break; }
-                                matched = true;
-                                id = code_off + r.color(a);
-                            }
-                            code_off += cnt;
-                        }
-                        if (!verified || !matched) { verified = false; break; }
-                        ++freq[id];
-                    }
-                    if (!verified) break;
-                    uint64_t best_id = 0;
-                    size_t best_cnt = 0;
-                    for (const auto& kv : freq) {
-                        if (kv.second > best_cnt) { best_cnt = kv.second; best_id = kv.first; }
-                    }
-                    if (best_cnt * 2 <= s.size()) { verified = false; break; }
-                    mismatches += s.size() - best_cnt;
-                    if (mismatches > max_allowed || !global_codes.insert(best_id).second) {
-                        verified = false;
-                        break;
-                    }
-                }
-                if (verified) {
-                    result.insert(result.end(), children.begin(), children.end());
-                    return true;
-                }
+            if (all_ok && !children.empty() && children.size() <= options.max_regions &&
+                verify_recovered_regions(local, children, options.max_outlier_rate)) {
+                result.insert(result.end(), children.begin(), children.end());
+                return true;
             }
         }
     }
     return false;
+}
+
+inline bool selector_partition_signature(const BankSets& target, uint64_t mask,
+                                         double max_outlier_rate, size_t max_allowed,
+                                         std::vector<uint64_t>& sig, size_t& out_mismatches) {
+    const size_t B = target.size();
+    const size_t words = (B + 63) / 64;
+    sig.assign(words, 0);
+    out_mismatches = 0;
+    bool first_p = false;
+    bool has_diff = false;
+    for (size_t i = 0; i < B; ++i) {
+        bool p = false;
+        if (max_outlier_rate == 0.0) {
+            p = parity(target[i].front() & mask) != 0;
+        } else {
+            size_t ones = 0;
+            for (auto a : target[i]) ones += parity(a & mask);
+            const size_t zeros = target[i].size() - ones;
+            const size_t maj = ones > zeros ? ones : zeros;
+            if (maj * 2 <= target[i].size()) return false;
+            out_mismatches += target[i].size() - maj;
+            if (out_mismatches > max_allowed) return false;
+            p = ones > zeros;
+        }
+        if (i == 0) {
+            first_p = p;
+        } else if (p != first_p) {
+            sig[i / 64] |= uint64_t(1) << (i % 64);
+            has_diff = true;
+        }
+    }
+    return has_diff;
+}
+
+// Collect candidate multi-bit XOR selector masks from the parent GF(2) nullspace
+// (or a RANSAC-recovered approximate nullspace when max_outlier_rate > 0). Any
+// linear XOR channel/DIMM hash that separates asymmetric geometries is constant
+// within each bank and therefore lies in the nullspace span.
+inline std::vector<uint64_t> collect_xor_selectors(const BankSets& target,
+                                                   const std::vector<uint64_t>& exact_basis,
+                                                   const SolverOptions& options) {
+    std::vector<uint64_t> basis = exact_basis;
+    size_t total_samples = 0;
+    for (const auto& s : target) total_samples += s.size();
+    const size_t max_allowed = size_t(double(total_samples) * options.max_outlier_rate);
+
+    if (options.max_outlier_rate > 0.0 && target.size() >= 2) {
+        uint64_t variation = 0;
+        const uint64_t reference = target.front().front();
+        std::vector<size_t> multi_banks;
+        for (size_t i = 0; i < target.size(); ++i) {
+            if (target[i].size() >= 2) multi_banks.push_back(i);
+            for (auto a : target[i]) variation |= a ^ reference;
+        }
+        const uint64_t window = (UINT64_MAX << options.low) & (UINT64_MAX >> (63 - options.high));
+        const uint64_t active = variation & window;
+        const size_t n_active = size_t(__builtin_popcountll(active));
+        const size_t pair_budget = std::max(options.min_samples, n_active) + 12;
+
+        if (!multi_banks.empty() && active) {
+            size_t best_count = basis.size();
+            size_t best_mism = 0;
+            uint64_t rng = 0x517cc1b727220a95ULL ^ uint64_t(target.size()) ^ (uint64_t(total_samples) << 16);
+            for (int trial = 0; trial < 32; ++trial) {
+                LinearBasis eq;
+                for (size_t p = 0; p < pair_budget; ++p) {
+                    const size_t b = multi_banks[splitmix64(rng) % multi_banks.size()];
+                    const auto& bank = target[b];
+                    const size_t i0 = splitmix64(rng) % bank.size();
+                    size_t i1 = splitmix64(rng) % (bank.size() - 1);
+                    if (i1 >= i0) ++i1;
+                    const uint64_t diff = (bank[i0] ^ bank[i1]) & active;
+                    if (diff) eq.add(diff);
+                }
+                const auto trial_basis = eq.nullspace(active);
+                if (trial_basis.empty() || trial_basis.size() > 20) continue;
+                std::vector<uint64_t> consistent;
+                size_t sum_mism = 0;
+                for (auto m : trial_basis) {
+                    size_t mism = 0;
+                    bool ok = true;
+                    for (const auto& bank : target) {
+                        size_t ones = 0;
+                        for (auto a : bank) ones += parity(a & m);
+                        const size_t zeros = bank.size() - ones;
+                        const size_t maj = ones > zeros ? ones : zeros;
+                        if (maj * 2 <= bank.size()) { ok = false; break; }
+                        mism += bank.size() - maj;
+                        if (mism > max_allowed) { ok = false; break; }
+                    }
+                    if (ok) {
+                        consistent.push_back(m);
+                        sum_mism += mism;
+                    }
+                }
+                if (consistent.size() > best_count ||
+                    (consistent.size() == best_count && consistent.size() > basis.size() && sum_mism < best_mism)) {
+                    best_count = consistent.size();
+                    best_mism = sum_mism;
+                    basis = std::move(consistent);
+                }
+            }
+        }
+    }
+
+    if (basis.empty()) return {};
+
+    std::map<std::vector<uint64_t>, uint64_t> best_by_partition;
+    auto record = [&](uint64_t mask) {
+        if (!mask) return;
+        std::vector<uint64_t> sig;
+        size_t mism = 0;
+        if (!selector_partition_signature(target, mask, options.max_outlier_rate, max_allowed, sig, mism))
+            return;
+        auto it = best_by_partition.find(sig);
+        if (it == best_by_partition.end()) {
+            best_by_partition.insert(std::make_pair(std::move(sig), mask));
+        } else {
+            const int wn = __builtin_popcountll(mask);
+            const int wo = __builtin_popcountll(it->second);
+            if (wn < wo || (wn == wo && mask < it->second)) it->second = mask;
+        }
+    };
+
+    const size_t kEnumCap = 10;
+    if (basis.size() <= kEnumCap) {
+        const size_t count = size_t(1) << basis.size();
+        std::vector<uint64_t> combos(count, 0);
+        for (size_t i = 1; i < count; ++i) {
+            combos[i] = combos[i & (i - 1)] ^ basis[__builtin_ctzll(i)];
+            record(combos[i]);
+        }
+    } else {
+        // Quotient out masks constant across all banks so high-dimensional
+        // nullspaces reduce to their bank-separating directions.
+        std::vector<size_t> piv_bit;
+        std::vector<std::vector<uint64_t>> piv_sig;
+        std::vector<uint64_t> varying_masks;
+        std::vector<uint64_t> const_masks;
+        for (auto m : basis) {
+            std::vector<uint64_t> sig;
+            size_t mism = 0;
+            if (!selector_partition_signature(target, m, options.max_outlier_rate, max_allowed, sig, mism)) {
+                const_masks.push_back(m);
+                continue;
+            }
+            uint64_t cur = m;
+            for (size_t j = 0; j < piv_bit.size(); ++j) {
+                const size_t pb = piv_bit[j];
+                if ((sig[pb / 64] >> (pb % 64)) & 1) {
+                    for (size_t w = 0; w < sig.size(); ++w) sig[w] ^= piv_sig[j][w];
+                    cur ^= varying_masks[j];
+                }
+            }
+            size_t first_set = SIZE_MAX;
+            for (size_t w = 0; w < sig.size(); ++w) {
+                if (sig[w]) {
+                    first_set = w * 64 + size_t(__builtin_ctzll(sig[w]));
+                    break;
+                }
+            }
+            if (first_set == SIZE_MAX) {
+                if (cur) const_masks.push_back(cur);
+            } else {
+                piv_bit.push_back(first_set);
+                piv_sig.push_back(std::move(sig));
+                varying_masks.push_back(cur);
+            }
+        }
+        auto simplify = [&](uint64_t mask) {
+            bool improved = true;
+            while (improved) {
+                improved = false;
+                for (auto c : const_masks) {
+                    const uint64_t cand = mask ^ c;
+                    if (__builtin_popcountll(cand) < __builtin_popcountll(mask)) {
+                        mask = cand;
+                        improved = true;
+                    }
+                }
+            }
+            return mask;
+        };
+        if (varying_masks.size() <= kEnumCap) {
+            const size_t count = size_t(1) << varying_masks.size();
+            std::vector<uint64_t> combos(count, 0);
+            for (size_t i = 1; i < count; ++i) {
+                combos[i] = combos[i & (i - 1)] ^ varying_masks[__builtin_ctzll(i)];
+                record(simplify(combos[i]));
+            }
+        } else {
+            for (size_t i = 0; i < varying_masks.size(); ++i)
+                record(simplify(varying_masks[i]));
+            for (size_t i = 0; i < varying_masks.size() && best_by_partition.size() < 256; ++i)
+                for (size_t j = i + 1; j < varying_masks.size() && best_by_partition.size() < 256; ++j)
+                    record(simplify(varying_masks[i] ^ varying_masks[j]));
+        }
+    }
+
+    std::vector<uint64_t> result;
+    for (const auto& kv : best_by_partition) {
+        if (__builtin_popcountll(kv.second) >= 2) result.push_back(kv.second);
+    }
+    std::sort(result.begin(), result.end(), [](uint64_t a, uint64_t b) {
+        const int wa = __builtin_popcountll(a), wb = __builtin_popcountll(b);
+        return wa == wb ? a < b : wa < wb;
+    });
+    if (result.size() > 256) result.resize(256);
+    return result;
+}
+
+// When max_outlier_rate > 0 and a selector cleanly partitions banks (within the
+// outlier budget), assign each bank to its majority side so single outlier
+// addresses do not create spurious colliding 1-element fragments on the opposite side.
+inline bool majority_partition_banks(const BankSets& local, const BankSets& target,
+                                     uint64_t mask, size_t max_allowed,
+                                     BankSets& left_local, BankSets& right_local) {
+    size_t mismatches = 0;
+    left_local.clear();
+    right_local.clear();
+    for (size_t i = 0; i < local.size(); ++i) {
+        size_t ones = 0;
+        for (auto a : target[i]) ones += parity(a & mask);
+        const size_t zeros = target[i].size() - ones;
+        const size_t maj = ones > zeros ? ones : zeros;
+        if (maj * 2 <= target[i].size()) return false;
+        mismatches += target[i].size() - maj;
+        if (mismatches > max_allowed) return false;
+        if (ones > zeros) right_local.push_back(local[i]);
+        else left_local.push_back(local[i]);
+    }
+    return mismatches > 0 && !left_local.empty() && !right_local.empty();
 }
 
 struct Split {
@@ -635,6 +893,8 @@ struct Split {
     double loss;
     size_t repeated;
     size_t imbalance;
+    int selector_weight = 0;
+    bool clean_partition = false;
 };
 
 inline bool discover(const BankSets& sets, const Region& region, const SolverOptions& options,
@@ -663,21 +923,55 @@ inline bool discover(const BankSets& sets, const Region& region, const SolverOpt
 
     const bool parent_has_interleave =
         !region.interleave.enabled() && region.selectors.empty() && !detect_interleave(local, options).empty();
+    size_t total_samples = 0;
+    for (const auto& s : local) total_samples += s.size();
+    const size_t max_allowed = size_t(double(total_samples) * options.max_outlier_rate);
 
     std::vector<Split> splits;
     const auto consider = [&](Region left, Region right, bool check_interleave) {
-        const auto left_sets = restrict_sets(local, left), right_sets = restrict_sets(local, right);
+        const bool is_selector_split = left.selectors.size() > region.selectors.size();
+        bool clean_partition = false;
+        BankSets left_sets, right_sets;
+        if (is_selector_split && options.max_outlier_rate > 0.0) {
+            BankSets left_maj, right_maj;
+            if (majority_partition_banks(local, target, left.selectors.back().mask,
+                                         max_allowed, left_maj, right_maj)) {
+                clean_partition = true;
+                left_sets = restrict_sets(left_maj, left);
+                right_sets = restrict_sets(right_maj, right);
+            }
+        }
+        if (!clean_partition) {
+            left_sets = restrict_sets(local, left);
+            right_sets = restrict_sets(local, right);
+        }
         const auto left_target = transform_sets(left_sets, left.interleave);
         const auto right_target = transform_sets(right_sets, right.interleave);
         const Fit a = fit(left_target, options.low, options.high, options.min_samples);
         const Fit b = fit(right_target, options.low, options.high, options.min_samples);
         if (!a.supported || !b.supported) return;
         Split split;
+        split.repeated = a.banks + b.banks - parent.banks;
+        split.selector_weight = is_selector_split ? __builtin_popcountll(left.selectors.back().mask) : 0;
+        split.clean_partition = clean_partition;
         // Normalize by labels and weight by observations. Counting colliding
         // labels directly penalizes a correct range split whenever a bank
         // spans the boundary and is consequently present in both children.
         double loss_a = double(a.samples) * a.collisions / a.banks;
         double loss_b = double(b.samples) * b.collisions / b.banks;
+        if (is_selector_split && options.max_outlier_rate > 0.0 && split.repeated == 0) {
+            std::vector<uint64_t> dummy_fn;
+            if (a.collisions > 0) {
+                const std::vector<size_t> zeros_a(left_target.size(), 0);
+                if (fit_and_compact_grouped(left_target, zeros_a, 1, options, dummy_fn))
+                    loss_a = 0.0;
+            }
+            if (b.collisions > 0) {
+                const std::vector<size_t> zeros_b(right_target.size(), 0);
+                if (fit_and_compact_grouped(right_target, zeros_b, 1, options, dummy_fn))
+                    loss_b = 0.0;
+            }
+        }
         if (check_interleave && !region.interleave.enabled() && region.selectors.empty()) {
             if (parent_has_interleave) {
                 // Channel modulo is already constant across the parent (e.g. a PCI hole
@@ -713,7 +1007,6 @@ inline bool discover(const BankSets& sets, const Region& region, const SolverOpt
         // extra bank bits just to absorb one sparse fragment across a boundary.
         if (left.last != right.last)
             split.loss += 0.1 * (63 - __builtin_ctzll(right.first));
-        split.repeated = a.banks + b.banks - parent.banks;
         split.imbalance = a.samples > b.samples ? a.samples - b.samples : b.samples - a.samples;
         split.left = std::move(left);
         split.right = std::move(right);
@@ -725,6 +1018,15 @@ inline bool discover(const BankSets& sets, const Region& region, const SolverOpt
         Region left = region, right = region;
         left.selectors.push_back(Selector{1ULL << bit, 0});
         right.selectors.push_back(Selector{1ULL << bit, 1});
+        consider(left, right, false);
+    }
+
+    // Multi-bit XOR channel/DIMM selectors (e.g. Intel Xeon hashed channel bits).
+    const auto xor_masks = collect_xor_selectors(target, parent.basis, options);
+    for (auto mask : xor_masks) {
+        Region left = region, right = region;
+        left.selectors.push_back(Selector{mask, 0});
+        right.selectors.push_back(Selector{mask, 1});
         consider(left, right, false);
     }
 
@@ -765,6 +1067,8 @@ inline bool discover(const BankSets& sets, const Region& region, const SolverOpt
         // Favor simple physical range descriptions when the evidence ties.
         if (a.left.selectors.size() != b.left.selectors.size())
             return a.left.selectors.size() < b.left.selectors.size();
+        if (a.selector_weight != b.selector_weight)
+            return a.selector_weight < b.selector_weight;
         return a.imbalance < b.imbalance;
     });
     // Bounded backtracking allows a first split whose children still need
@@ -772,9 +1076,21 @@ inline bool discover(const BankSets& sets, const Region& region, const SolverOpt
     const size_t attempts = std::min(size_t(4), splits.size());
     for (size_t i = 0; i < attempts; ++i) {
         std::vector<Region> children;
-        if (discover(local, splits[i].left, options, depth + 1, children, nodes) &&
-            discover(local, splits[i].right, options, depth + 1, children, nodes) &&
-            children.size() <= options.max_regions) {
+        const BankSets* left_src = &local;
+        const BankSets* right_src = &local;
+        BankSets left_maj, right_maj;
+        if (splits[i].clean_partition) {
+            if (!majority_partition_banks(local, target, splits[i].left.selectors.back().mask,
+                                          max_allowed, left_maj, right_maj))
+                continue;
+            left_src = &left_maj;
+            right_src = &right_maj;
+        }
+        if (discover(*left_src, splits[i].left, options, depth + 1, children, nodes) &&
+            discover(*right_src, splits[i].right, options, depth + 1, children, nodes) &&
+            children.size() <= options.max_regions &&
+            (options.max_outlier_rate == 0.0 ||
+             verify_recovered_regions(local, children, options.max_outlier_rate))) {
             result.insert(result.end(), children.begin(), children.end());
             return true;
         }
