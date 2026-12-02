@@ -54,21 +54,26 @@ void print_cache_set_indices(uint64_t address) {
 
 int main(int argc, char *argv[]) {
     bool print_cache = false;
+    bool print_bg = false;
     int option;
-    while ((option = getopt(argc, argv, "c")) != -1) {
+    while ((option = getopt(argc, argv, "cg")) != -1) {
         if (option == 'c') {
             print_cache = true;
+        } else if (option == 'g') {
+            print_bg = true;
         } else {
             std::cerr << "Usage: " << argv[0]
-                      << " [-c] <map file> <physical_address>\n"
-                      << "  -c  Include L1D, L2, and L3 set indices\n";
+                      << " [-c] [-g] <map file> <physical_address>\n"
+                      << "  -c  Include L1D, L2, and L3 set indices\n"
+                      << "  -g  Include bank-group ID (or N/A if absent in map)\n";
             return 1;
         }
     }
     if (argc - optind != 2) {
         std::cerr << "Usage: " << argv[0]
-                  << " [-c] <map file> <physical_address>\n"
-                  << "  -c  Include L1D, L2, and L3 set indices\n";
+                  << " [-c] [-g] <map file> <physical_address>\n"
+                  << "  -c  Include L1D, L2, and L3 set indices\n"
+                  << "  -g  Include bank-group ID (or N/A if absent in map)\n";
         return 1;
     }
     try {
@@ -78,6 +83,14 @@ int main(int argc, char *argv[]) {
         const auto regions = drama::read_map(input);
         const uint64_t bank_num = drama::bank_id(regions, address);
         std::cout << "0x" << std::hex << address << ' ' << std::dec << bank_num;
+        if (print_bg) {
+            uint64_t bg_num = 0;
+            if (drama::try_bank_group_id(regions, address, bg_num)) {
+                std::cout << ' ' << bg_num;
+            } else {
+                std::cout << " N/A";
+            }
+        }
         if (print_cache) print_cache_set_indices(address);
         std::cout << std::endl;
     } catch (const std::exception& error) {

@@ -3,6 +3,7 @@
 
 #include "bank_mapping.h"
 #include <array>
+#include <cmath>
 #include <map>
 #include <set>
 #include <utility>
@@ -1179,6 +1180,295 @@ inline std::vector<Region> recover(const BankSets& sets, std::vector<Region> ran
         if (result.size() > options.max_regions) throw std::runtime_error("too many mapping regions");
     }
     return result;
+}
+
+struct BankGroupOptions {
+    double min_absolute_delta = 1.0; // min ticks/cycles between in-group min and out-group median
+    double min_sigma_gap = 2.5;      // (in_min - out_max) >= min_sigma_gap * sigma_out
+    double min_relative_gap = 0.25;  // (in_min - out_max) >= min_relative_gap * (in_min - out_med)
+    double min_uniformity = 0.55;    // (in_min - out_med) >= min_uniformity * (in_max - out_med)
+    double min_pair_fraction = 0.75; // fraction of individual in-group pairs above midpoint
+};
+
+struct BankGroupResult {
+    bool found = false;
+    size_t banks_per_group = 0;
+    uint64_t bank_groups = 0;
+    double in_group_min = 0.0;
+    double in_group_median = 0.0;
+    double out_group_max = 0.0;
+    double out_group_median = 0.0;
+    double pair_separation = 0.0;
+    std::vector<uint64_t> kernel;    // nonzero local bank-code XOR diffs within a bank group
+    std::vector<uint64_t> functions; // minimal-weight XOR masks spanning V_BG <= V_bank
+};
+
+inline double median_double(std::vector<double> values) {
+    if (values.empty()) return 0.0;
+    std::sort(values.begin(), values.end());
+    const size_t n = values.size();
+    return (n & 1) ? values[n / 2] : 0.5 * (values[n / 2 - 1] + values[n / 2]);
+}
+
+// Recover bank-group XOR functions for a single already-recovered Region from an
+// inter-bank pairwise timing matrix. Because same-bank implies same-bank-group,
+// V_BG must be a GF(2) subspace of region.functions (equivalently, its kernel K
+// in local bank-code space is a linear subspace of F_2^m). Pooling normalized
+// timings by XOR difference d = code_a ^ code_b boosts SNR and rejects noise.
+inline BankGroupResult recover_region_bank_groups(
+    const BankSets& banks, const Region& region,
+    const std::vector<std::vector<double>>& timings,
+    const BankGroupOptions& options = BankGroupOptions()) {
+    BankGroupResult best;
+    const size_t m = region.functions.size();
+    if (m < 2 || banks.size() < 4 || timings.size() != banks.size()) return best;
+    for (const auto& row : timings)
+        if (row.size() != banks.size()) return best;
+
+    struct RegionBank {
+        size_t index;
+        uint64_t channel;
+        uint64_t code;
+    };
+    std::vector<RegionBank> r_banks;
+    for (size_t i = 0; i < banks.size(); ++i) {
+        std::map<std::pair<uint64_t, uint64_t>, size_t> freq;
+        size_t in_region = 0;
+        for (auto a : banks[i]) {
+            if (!region.contains(a)) continue;
+            ++in_region;
+            const uint64_t ch = (region.interleave.enabled() && !region.interleave.has_channel)
+                                    ? region.interleave.channel_of(a)
+                                    : 0;
+            const uint64_t code = eval_masks(region.interleave.transform(a), region.functions);
+            ++freq[std::make_pair(ch, code)];
+        }
+        if (in_region == 0) continue;
+        std::pair<uint64_t, uint64_t> dom(0, 0);
+        size_t dom_cnt = 0;
+        for (const auto& kv : freq) {
+            if (kv.second > dom_cnt) {
+                dom_cnt = kv.second;
+                dom = kv.first;
+            }
+        }
+        if (dom_cnt * 2 <= in_region) continue;
+        r_banks.push_back(RegionBank{i, dom.first, dom.second});
+    }
+    if (r_banks.size() < 4) return best;
+
+    auto timing_of = [&](size_t a, size_t b) -> double {
+        const double t = timings[a][b];
+        return (t > 0.0) ? t : timings[b][a];
+    };
+
+    // Per-bank median latency removes controller / NUMA channel distance skew.
+    std::vector<double> bank_med(r_banks.size(), 0.0);
+    std::vector<bool> bank_has_med(r_banks.size(), false);
+    std::vector<double> valid_meds;
+    for (size_t p = 0; p < r_banks.size(); ++p) {
+        std::vector<double> vals;
+        for (size_t q = 0; q < r_banks.size(); ++q) {
+            if (p == q) continue;
+            const double t = timing_of(r_banks[p].index, r_banks[q].index);
+            if (t > 0.0) vals.push_back(t);
+        }
+        if (!vals.empty()) {
+            bank_med[p] = median_double(vals);
+            bank_has_med[p] = true;
+            valid_meds.push_back(bank_med[p]);
+        }
+    }
+    if (valid_meds.size() < 4) return best;
+    const double gmed = median_double(valid_meds);
+
+    // Pool additively normalized latencies by intra-channel local bank-code XOR diff.
+    std::map<uint64_t, std::vector<double>> diffs;
+    for (size_t p = 0; p < r_banks.size(); ++p) {
+        if (!bank_has_med[p]) continue;
+        for (size_t q = p + 1; q < r_banks.size(); ++q) {
+            if (!bank_has_med[q]) continue;
+            if (r_banks[p].channel != r_banks[q].channel) continue;
+            const uint64_t d = r_banks[p].code ^ r_banks[q].code;
+            if (d == 0) continue;
+            const double t = timing_of(r_banks[p].index, r_banks[q].index);
+            if (t <= 0.0) continue;
+            const double delta = t - (bank_med[p] + bank_med[q] - gmed);
+            diffs[d].push_back(delta);
+        }
+    }
+    if (diffs.size() < 3) return best;
+
+    std::vector<std::pair<double, uint64_t>> ranked;
+    ranked.reserve(diffs.size());
+    for (const auto& kv : diffs)
+        ranked.push_back(std::make_pair(median_double(kv.second), kv.first));
+    std::sort(ranked.begin(), ranked.end(),
+              [](const std::pair<double, uint64_t>& a, const std::pair<double, uint64_t>& b) {
+                  return a.first == b.first ? a.second < b.second : a.first > b.first;
+              });
+
+    const size_t max_r = std::min<size_t>(4, m - 1);
+    double best_gap = -1.0;
+    size_t best_r = 0;
+    std::vector<uint64_t> best_kernel;
+
+    for (size_t r = 1; r <= max_r; ++r) {
+        const size_t k = size_t(1) << r;
+        const size_t k_nz = k - 1;
+        if (ranked.size() < k_nz + 2) break;
+
+        std::set<uint64_t> kset;
+        kset.insert(0);
+        for (size_t i = 0; i < k_nz; ++i) kset.insert(ranked[i].second);
+
+        // Check exact GF(2) subspace closure of K.
+        bool closed = true;
+        for (auto x : kset) {
+            for (auto y : kset) {
+                if (!kset.count(x ^ y)) {
+                    closed = false;
+                    break;
+                }
+            }
+            if (!closed) break;
+        }
+        if (!closed) continue;
+
+        // Require multiple measured pairs per kernel diff when enough banks exist.
+        if (r_banks.size() >= 8) {
+            bool enough_pairs = true;
+            for (size_t i = 0; i < k_nz; ++i)
+                if (diffs[ranked[i].second].size() < 2) enough_pairs = false;
+            if (!enough_pairs) continue;
+        }
+
+        std::vector<double> in_vals(k_nz), out_vals;
+        for (size_t i = 0; i < k_nz; ++i) in_vals[i] = ranked[i].first;
+        out_vals.reserve(ranked.size() - k_nz);
+        for (size_t i = k_nz; i < ranked.size(); ++i) out_vals.push_back(ranked[i].first);
+
+        const double in_max = in_vals.front();
+        const double in_min = in_vals.back();
+        const double in_med = median_double(in_vals);
+        const double out_max = out_vals.front();
+        const double out_med = median_double(out_vals);
+
+        std::vector<double> abs_dev;
+        abs_dev.reserve(out_vals.size());
+        for (double v : out_vals) abs_dev.push_back(std::fabs(v - out_med));
+        const double sigma_out = 1.4826 * median_double(abs_dev);
+
+        const double gap = in_min - out_max;
+        const double lift = in_min - out_med;
+        const double peak_lift = in_max - out_med;
+
+        if (lift < options.min_absolute_delta || gap <= 0.0) continue;
+        const double req_sigma = (k == 2) ? std::max(4.0, options.min_sigma_gap) : options.min_sigma_gap;
+        const double req_rel = (k == 2) ? std::max(0.40, options.min_relative_gap) : options.min_relative_gap;
+        if (gap < req_sigma * sigma_out) continue;
+        if (gap < req_rel * lift) continue;
+        if (peak_lift > 0.0 && lift < options.min_uniformity * peak_lift) continue;
+
+        // Per-pair consistency around the midpoint between in_min and out_max.
+        const double mid = 0.5 * (in_min + out_max);
+        size_t in_above = 0, in_total = 0;
+        size_t out_below = 0, out_total = 0;
+        for (size_t i = 0; i < ranked.size(); ++i) {
+            const auto& vec = diffs[ranked[i].second];
+            if (i < k_nz) {
+                for (double v : vec) {
+                    if (v > mid) ++in_above;
+                    ++in_total;
+                }
+            } else {
+                for (double v : vec) {
+                    if (v < mid) ++out_below;
+                    ++out_total;
+                }
+            }
+        }
+        const double in_frac = in_total ? double(in_above) / double(in_total) : 0.0;
+        const double out_frac = out_total ? double(out_below) / double(out_total) : 0.0;
+        const double req_pair = (k == 2) ? std::max(0.85, options.min_pair_fraction) : options.min_pair_fraction;
+        if (in_frac < req_pair || out_frac < 0.85) continue;
+
+        if (gap > best_gap) {
+            best_gap = gap;
+            best_r = r;
+            best.found = true;
+            best.banks_per_group = k;
+            best.bank_groups = region.bank_count() / k;
+            best.in_group_min = in_min;
+            best.in_group_median = in_med;
+            best.out_group_max = out_max;
+            best.out_group_median = out_med;
+            best.pair_separation = in_frac;
+            best_kernel.assign(kset.begin(), kset.end());
+            best_kernel.erase(best_kernel.begin()); // remove 0
+        }
+    }
+
+    if (!best.found) return best;
+
+    // Recover canonical minimal-weight basis for V_BG = K^perp <= V_bank.
+    LinearBasis k_basis;
+    for (uint64_t d : best_kernel) k_basis.add(d);
+    const uint64_t active_m = (m == 64) ? UINT64_MAX : ((1ULL << m) - 1);
+    const auto orth_codes = k_basis.nullspace(active_m);
+    const size_t bg_dim = m - best_r;
+    if (orth_codes.size() != bg_dim) return BankGroupResult();
+
+    std::vector<uint64_t> base_masks;
+    base_masks.reserve(bg_dim);
+    for (uint64_t c : orth_codes) {
+        uint64_t mask = 0;
+        for (size_t i = 0; i < m; ++i)
+            if (c & (1ULL << i)) mask ^= region.functions[i];
+        base_masks.push_back(mask);
+    }
+
+    std::vector<uint64_t> candidates = base_masks;
+    if (bg_dim <= 16) {
+        const size_t count = size_t(1) << bg_dim;
+        std::vector<uint64_t> combos(count, 0);
+        for (size_t i = 1; i < count; ++i)
+            combos[i] = combos[i & (i - 1)] ^ base_masks[__builtin_ctzll(i)];
+        candidates.assign(combos.begin() + 1, combos.end());
+    }
+    std::sort(candidates.begin(), candidates.end(), [](uint64_t a, uint64_t b) {
+        const int wa = __builtin_popcountll(a), wb = __builtin_popcountll(b);
+        return wa == wb ? a < b : wa < wb;
+    });
+
+    LinearBasis span;
+    std::vector<uint64_t> selected;
+    selected.reserve(bg_dim);
+    for (uint64_t mask : candidates) {
+        if (span.add(mask)) {
+            selected.push_back(mask);
+            if (selected.size() == bg_dim) break;
+        }
+    }
+    if (selected.size() != bg_dim) return BankGroupResult();
+
+    best.kernel = std::move(best_kernel);
+    best.functions = std::move(selected);
+    return best;
+}
+
+inline std::vector<BankGroupResult> recover_bank_groups(
+    const BankSets& banks, std::vector<Region>& regions,
+    const std::vector<std::vector<double>>& timings,
+    const BankGroupOptions& options = BankGroupOptions()) {
+    std::vector<BankGroupResult> results;
+    results.reserve(regions.size());
+    for (auto& region : regions) {
+        BankGroupResult res = recover_region_bank_groups(banks, region, timings, options);
+        if (res.found) region.bank_group_functions = res.functions;
+        results.push_back(std::move(res));
+    }
+    return results;
 }
 
 } // namespace drama

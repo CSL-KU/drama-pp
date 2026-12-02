@@ -180,6 +180,39 @@ class CliTests(unittest.TestCase):
                         color,
                     )
 
+    def test_bank_group_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = pathlib.Path(directory)
+            # Flat map with 4 bank functions (16 banks) and 2 bank_group functions (4 BGs).
+            flat = directory / "flat_bg.txt"
+            flat.write_text(
+                "6 14\n15 19\n16 20\n17 21\n"
+                "bank_group 6 14\nbank_group 15 19\n"
+            )
+            # Flipping bank-in-BG bits (16, 17) changes bank_id but preserves bank_group_id.
+            out0 = self.run_cli("bank_id", "-g", flat, "0x0").stdout.split()
+            out1 = self.run_cli("bank_id", "-g", flat, hex(1 << 16)).stdout.split()
+            out2 = self.run_cli("bank_id", "-g", flat, hex(1 << 14)).stdout.split()
+            self.assertEqual(len(out0), 3)
+            self.assertNotEqual(out0[1], out1[1])
+            self.assertEqual(out0[2], out1[2])
+            self.assertNotEqual(out0[2], out2[2])
+
+            # -g -c prints addr, bank, bg, L1, L2, L3 (6 fields).
+            out_gc = self.run_cli("bank_id", "-g", "-c", flat, "0x0").stdout.split()
+            self.assertEqual(len(out_gc), 6)
+            self.assertEqual(out_gc[2], out0[2])
+
+            # Map without bank_group lines prints N/A under -g.
+            no_bg = directory / "no_bg.txt"
+            no_bg.write_text("6 14\n15 19\n")
+            self.assertEqual(self.run_cli("bank_id", "-g", no_bg, "0x0").stdout.strip(), "0x0 0 N/A")
+
+            # Malformed bank_group map fails cleanly.
+            bad = directory / "bad_bg.txt"
+            bad.write_text("6\n7\nbank_group 6\nbank_group 7\n")
+            self.run_cli("bank_id", "-g", bad, "0x0", ok=False)
+
 
 if __name__ == "__main__":
     unittest.main()

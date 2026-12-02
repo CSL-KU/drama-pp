@@ -186,10 +186,10 @@ static inline void clflush(volatile void *p) {
 }
 
 // ----------------------------------------------
-uint64_t getTiming(pointer first, pointer second) {
-    size_t min_res = (-1ull);
+uint64_t getTimingUnscaled(pointer first, pointer second, size_t outer, size_t inner) {
+    uint64_t min_res = UINT64_MAX;
 
-    for (size_t i = 0; i < num_reads_outer; i++) {
+    for (size_t i = 0; i < outer; i++) {
         volatile size_t *f = (volatile size_t *) first;
         volatile size_t *s = (volatile size_t *) second;
 
@@ -198,9 +198,9 @@ uint64_t getTiming(pointer first, pointer second) {
         clflush(f);
         clflush(s);
 
-        size_t t0 = rdtsc();
+        uint64_t t0 = rdtsc();
 
-        for (size_t j = 0; j < num_reads_inner; j++) {
+        for (size_t j = 0; j < inner; j++) {
             *f;
             *s;
             clflush(f);
@@ -208,11 +208,14 @@ uint64_t getTiming(pointer first, pointer second) {
         }
 
         uint64_t res = (rdtsc2() - t0);
-        res = res / g_scale_factor;
         if (res < min_res)
             min_res = res;
     }
     return min_res;
+}
+
+uint64_t getTiming(pointer first, pointer second) {
+    return getTimingUnscaled(first, second, num_reads_outer, num_reads_inner) / g_scale_factor;
 }
 
 // ----------------------------------------------
@@ -223,10 +226,96 @@ void getRandomAddress(pointer *virt, pointer *phys) {
     *phys = getPhysicalAddr(*virt);
 }
 
+static bool same_l1d_set(uint64_t pa1, uint64_t pa2);
+
+// Probe inter-bank pairwise latencies on live bank sets to detect bank groups.
+// Uses a short DVFS warmup, amplified inner loops without scaling, and the
+// minimum across multiple non-L1D-colliding address pairs per bank pair to
+// suppress L2/L3 cache-set conflicts and OS jitter.
+static std::vector<std::vector<double>> probe_bank_groups(
+    const std::vector<std::vector<addrpair>>& live_sets) {
+    const size_t n = live_sets.size();
+    std::vector<std::vector<double>> timings(n, std::vector<double>(n, 0.0));
+    if (n < 4) return timings;
+
+    const size_t bg_inner = std::max<size_t>(num_reads_inner, 50);
+    const size_t bg_outer = 2;
+    const size_t pairs_per_bank = 3;
+
+    // Warm up CPU/memory clocks for ~250ms so DVFS settles before probing.
+    if (!live_sets[0].empty() && !live_sets[1].empty()) {
+        struct timespec t_start, t_now;
+        clock_gettime(CLOCK_MONOTONIC, &t_start);
+        const pointer w0 = live_sets[0][0].first;
+        const pointer w1 = live_sets[1][0].first;
+        for (size_t iter = 0; iter < 5000; ++iter) {
+            getTimingUnscaled(w0, w1, 1, 100);
+            if ((iter & 31) == 31) {
+                clock_gettime(CLOCK_MONOTONIC, &t_now);
+                const double elapsed = double(t_now.tv_sec - t_start.tv_sec) +
+                                       1e-9 * double(t_now.tv_nsec - t_start.tv_nsec);
+                if (elapsed >= 0.25) break;
+            }
+        }
+    }
+
+    auto measure_banks = [&](size_t a, size_t b) -> double {
+        const auto& sa = live_sets[a];
+        const auto& sb = live_sets[b];
+        if (sa.empty() || sb.empty()) return 0.0;
+        const size_t attempts = std::min(pairs_per_bank, std::min(sa.size(), sb.size()));
+        uint64_t best = UINT64_MAX;
+        for (size_t k = 0; k < attempts; ++k) {
+            const size_t ia = (k * sa.size()) / attempts;
+            size_t ib = (k * sb.size()) / attempts;
+            bool found_pair = false;
+            for (size_t step = 0; step < sb.size(); ++step) {
+                const size_t cand_b = (ib + step) % sb.size();
+                if (!same_l1d_set(sa[ia].second, sb[cand_b].second)) {
+                    ib = cand_b;
+                    found_pair = true;
+                    break;
+                }
+            }
+            if (!found_pair && k > 0) continue;
+            const uint64_t t = getTimingUnscaled(sa[ia].first, sb[ib].first, bg_outer, bg_inner);
+            if (t < best) best = t;
+        }
+        return (best == UINT64_MAX) ? 0.0 : double(best);
+    };
+
+    if (n <= 128) {
+        logInfo("Probing %zu x %zu inter-bank timings for bank-group detection (inner=%zu)...\n",
+                n, n, bg_inner);
+        for (size_t a = 0; a < n; ++a) {
+            for (size_t b = a + 1; b < n; ++b) {
+                const double t = measure_banks(a, b);
+                timings[a][b] = timings[b][a] = t;
+            }
+        }
+    } else {
+        // For very large bank counts, probe evenly spaced anchor banks against all banks.
+        const size_t anchors = 32;
+        logInfo("Probing %zu anchor banks against %zu banks for bank-group detection (inner=%zu)...\n",
+                anchors, n, bg_inner);
+        for (size_t k = 0; k < anchors; ++k) {
+            const size_t a = (k * n) / anchors;
+            for (size_t b = 0; b < n; ++b) {
+                if (a == b || timings[a][b] > 0.0) continue;
+                const double t = measure_banks(a, b);
+                timings[a][b] = timings[b][a] = t;
+            }
+        }
+    }
+    return timings;
+}
+
 // Solve both live timing sets and explicitly supplied offline sets through the
 // same verified solver. Do not open the output until recovery has succeeded.
 static int solve_mapping(const drama::BankSets& banks,
-                         const std::vector<drama::Region>& ranges, bool automatic) {
+                         const std::vector<drama::Region>& ranges, bool automatic,
+                         const std::vector<std::vector<addrpair>>* live_sets = nullptr,
+                         bool detect_bank_groups = false) {
     try {
         drama::SolverOptions options;
         options.low = g_start_bit;
@@ -258,6 +347,24 @@ static int solve_mapping(const drama::BankSets& banks,
             const double pct = stats.second ? (100.0 * double(stats.first) / double(stats.second)) : 0.0;
             fprintf(stderr, "Note: strict recovery failed; recovered mapping with %zu/%zu (%.2f%%) "
                             "timing outliers excluded.\n", stats.first, stats.second, pct);
+        }
+        if (detect_bank_groups && live_sets && live_sets->size() == banks.size() && banks.size() >= 4) {
+            const auto bg_timings = probe_bank_groups(*live_sets);
+            const auto bg_results = drama::recover_bank_groups(banks, recovered, bg_timings);
+            size_t bg_regions = 0;
+            for (size_t r = 0; r < bg_results.size(); ++r) {
+                if (bg_results[r].found) {
+                    ++bg_regions;
+                    printf("Region %zu: detected %llu bank groups (%zu banks/group; "
+                           "same-BG delta +%.1f vs diff-BG max +%.1f, pair sep %.1f%%)\n",
+                           r, (unsigned long long)bg_results[r].bank_groups,
+                           bg_results[r].banks_per_group, bg_results[r].in_group_median,
+                           bg_results[r].out_group_max, 100.0 * bg_results[r].pair_separation);
+                }
+            }
+            if (bg_regions == 0) {
+                printf("Bank-group timing separation not detected; writing bank mapping only.\n");
+            }
         }
         drama::write_map(std::cout, recovered, sectioned);
         const char* filename = g_output_file ? g_output_file : "map.txt";
@@ -375,6 +482,7 @@ void usage()
     printf("  -I <set_file>       Solve saved same-bank physical addresses without measuring (repeatable)\n");
     printf("  -L                  Disable same-L1D-set filtering\n");
     printf("  -V                  Disable set validation\n");
+    printf("  -G                  Disable bank-group detection\n");
 }
 
 // ----------------------------------------------
@@ -395,6 +503,7 @@ int main(int argc, char *argv[]) {
     int validation_tolerance = -1; // -1: auto (2% of threshold, min 1), >=0: cycles below threshold
     bool validate_sets = true;
     bool duplicate_check = true;
+    bool detect_bank_groups = true;
     bool automatic_regions = false;
     std::vector<drama::Region> physical_ranges;
     std::vector<std::string> input_sets;
@@ -406,7 +515,7 @@ int main(int argc, char *argv[]) {
     }
     printf("\n");
 
-    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:T:v:f:n:R:I:ALVDh")) != -1) {
+    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:T:v:f:n:R:I:ALVDGh")) != -1) {
         switch (c) {
         case 'b':
             g_start_bit = atoi(optarg);
@@ -491,6 +600,9 @@ int main(int argc, char *argv[]) {
             break;
         case 'D':
             duplicate_check = false;
+            break;
+        case 'G':
+            detect_bank_groups = false;
             break;
         case 'h':
             usage();
@@ -911,7 +1023,8 @@ int main(int argc, char *argv[]) {
         for (const auto& address : set) bank.push_back(address.second);
         banks.push_back(std::move(bank));
     }
-    const int result = solve_mapping(banks, physical_ranges, automatic_regions);
+    const int result = solve_mapping(banks, physical_ranges, automatic_regions,
+                                     &sets, detect_bank_groups);
     munmap(mapping, mapping_size);
     close(g_pagemap_fd);
     return result;

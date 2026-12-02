@@ -507,5 +507,181 @@ int main() {
         assert(median_threshold({}) == 0);
     }
 
+    // Bank-group format, lookup, and GF(2) subspace recovery tests.
+    {
+        // Format round-trip (flat and sectioned) and invalid syntax rejection.
+        std::istringstream flat_bg(
+            "6 14\n15 19\n16 20\n17 21\n"
+            "bank_group 6 14\nbank_group 15 19\n");
+        const auto parsed_bg = read_map(flat_bg);
+        assert(parsed_bg.size() == 1 && parsed_bg[0].functions.size() == 4 &&
+               parsed_bg[0].bank_group_functions.size() == 2);
+        assert(has_bank_groups(parsed_bg));
+        assert(parsed_bg[0].bank_group_count() == 4);
+        assert(bank_group_id(parsed_bg, 0) == 0);
+        assert(bank_group_id(parsed_bg, 1ULL << 16) == 0); // differs only in bank-in-BG bit
+        assert(bank_group_id(parsed_bg, 1ULL << 14) != bank_group_id(parsed_bg, 0));
+        {
+            std::ostringstream out;
+            write_map(out, parsed_bg, false);
+            std::istringstream in(out.str());
+            const auto rt = read_map(in);
+            assert(rt.size() == 1 && rt[0].functions == parsed_bg[0].functions &&
+                   rt[0].bank_group_functions == parsed_bg[0].bank_group_functions);
+        }
+
+        // Mixed multi-region map (one region with BG, one without).
+        std::istringstream mixed_bg(
+            "[0x0-0xfff]\n6\n7\n8\nbank_group 6\n"
+            "\n[0x1000-0x1fff]\n6\n7\n");
+        const auto mixed_bg_map = read_map(mixed_bg);
+        uint64_t bg_val = 99;
+        assert(try_bank_group_id(mixed_bg_map, 0x40, bg_val) && bg_val == 1);
+        assert(!try_bank_group_id(mixed_bg_map, 0x1040, bg_val));
+        must_fail([&] { bank_group_id(mixed_bg_map, 0x1040); });
+
+        for (const auto& bad_text : {
+                 "bank_group 6\n7\n8\n",
+                 "6\nbank_group 6\n7\n",
+                 "6\n7\nbank_group 6\nbank_group 7\n",
+                 "6\n7\nbank_group\n",
+                 "[0x0-0xfff]\n6\n7\nbank_group 6\nselector 0 8\n"}) {
+            must_fail([&] { std::istringstream bad(bad_text); read_map(bad); });
+        }
+
+        // Helper: verify recovered BG partition matches ground-truth BG functions.
+        auto verify_bg_partition = [](const BankSets& sets, const std::vector<Region>& truth,
+                                      const std::vector<Region>& recovered) {
+            std::map<uint64_t, uint64_t> truth_to_rec, rec_to_truth;
+            for (const auto& bank : sets) {
+                const uint64_t a = bank.front();
+                const uint64_t tb = bank_group_id(truth, a);
+                const uint64_t rb = bank_group_id(recovered, a);
+                if (truth_to_rec.count(tb)) assert(truth_to_rec[tb] == rb);
+                else truth_to_rec[tb] = rb;
+                if (rec_to_truth.count(rb)) assert(rec_to_truth[rb] == tb);
+                else rec_to_truth[rb] = tb;
+                for (auto pa : bank) assert(bank_group_id(recovered, pa) == rb);
+            }
+        };
+
+        // 1. Orin-like 128-bank system (4 channels x 2 sub-ch x 4 BGs x 4 banks) with
+        //    per-controller baseline skew (+0/+3/+9/+15), sub-channel (+5), BG (+32),
+        //    noise, and 3% cache-conflict outliers.
+        Region orin;
+        orin.last = (1ULL << 34) - 1;
+        orin.functions = {
+            bits({11, 17, 19, 25, 27, 28, 31}),
+            bits({9, 12, 22, 23, 24, 31, 33}),
+            bits({10, 17, 21, 27, 29, 32, 33}),
+            bits({10, 11, 15, 20, 21, 22, 24, 29}),
+            bits({13, 14, 16, 20, 24, 27, 30, 33}),
+            bits({9, 12, 16, 17, 20, 21, 24, 26, 27}),
+            bits({10, 14, 15, 17, 18, 24, 25, 26, 27}),
+        };
+        // True 5D BG subspace (orthogonal to kernel {0x35, 0x4a, 0x7f}).
+        orin.bank_group_functions = {
+            bits({9, 12, 15, 19, 20, 23, 25, 28, 32}),
+            bits({11, 15, 16, 21, 23, 24, 26, 31, 32}),
+            bits({9, 12, 13, 14, 17, 21, 26, 30, 33}),
+            bits({9, 10, 12, 16, 20, 24, 26, 29, 32, 33}),
+            bits({11, 14, 17, 18, 20, 21, 22, 25, 26, 27, 29}),
+        };
+        const auto orin_sets = samples({orin}, 24, 7777);
+        auto orin_rec = recover(orin_sets, {}, uniform);
+        assert(orin_rec.size() == 1 && orin_rec[0].functions.size() == 7);
+
+        std::mt19937 rng(98765);
+        std::normal_distribution<double> noise(0.0, 2.0);
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        const double ch_skew[4] = {0.0, 3.0, 9.0, 15.0};
+        const uint64_t ch_m0 = bits({10, 13, 15, 18, 21, 22, 23, 25, 27, 30, 31});
+        const uint64_t ch_m1 = bits({9, 10, 12, 13, 14, 15, 16, 17, 19, 21, 23, 24, 25, 28, 29, 30});
+        const uint64_t sub_m = bits({11, 14, 17, 18, 20, 21, 22, 25, 26, 27, 29});
+
+        const size_t B = orin_sets.size();
+        std::vector<std::vector<double>> orin_timings(B, std::vector<double>(B, 0.0));
+        for (size_t i = 0; i < B; ++i) {
+            const uint64_t ai = orin_sets[i].front();
+            const uint64_t chi = parity(ai & ch_m0) | (parity(ai & ch_m1) << 1);
+            const uint64_t subi = (chi << 1) | parity(ai & sub_m);
+            const uint64_t bgi = orin.bank_group_color(ai);
+            for (size_t j = i + 1; j < B; ++j) {
+                const uint64_t aj = orin_sets[j].front();
+                const uint64_t chj = parity(aj & ch_m0) | (parity(aj & ch_m1) << 1);
+                const uint64_t subj = (chj << 1) | parity(aj & sub_m);
+                const uint64_t bgj = orin.bank_group_color(aj);
+                double t = 624.0 + 0.5 * (ch_skew[chi] + ch_skew[chj]) + noise(rng);
+                if (bgi == bgj) t += 32.0;
+                else if (subi == subj) t += 5.0;
+                if (uni(rng) < 0.03) t += 20.0; // occasional L2/L3 collision spike
+                orin_timings[i][j] = orin_timings[j][i] = t;
+            }
+        }
+        const auto orin_bg_res = recover_bank_groups(orin_sets, orin_rec, orin_timings);
+        assert(orin_bg_res.size() == 1 && orin_bg_res[0].found);
+        assert(orin_bg_res[0].banks_per_group == 4 && orin_bg_res[0].bank_groups == 32);
+        assert(orin_rec[0].bank_group_functions.size() == 5);
+        verify_bg_partition(orin_sets, {orin}, orin_rec);
+
+        // 2. Sparse anchor-only matrix (24 anchors out of 128 banks) still recovers exact BGs.
+        auto orin_rec_sparse = recover(orin_sets, {}, uniform);
+        std::vector<std::vector<double>> sparse_timings(B, std::vector<double>(B, 0.0));
+        for (size_t k = 0; k < 24; ++k) {
+            const size_t a = (k * B) / 24;
+            for (size_t b = 0; b < B; ++b) {
+                if (a == b) continue;
+                sparse_timings[a][b] = sparse_timings[b][a] = orin_timings[a][b];
+            }
+        }
+        const auto sparse_res = recover_bank_groups(orin_sets, orin_rec_sparse, sparse_timings);
+        assert(sparse_res.size() == 1 && sparse_res[0].found && sparse_res[0].bank_groups == 32);
+        verify_bg_partition(orin_sets, {orin}, orin_rec_sparse);
+
+        // 3. 3-channel interleaved DDR4/5 region with 4 BGs/channel (12 bank groups total).
+        Region x99_bg = x99_3ch;
+        x99_bg.bank_group_functions = {bits({6, 20}), bits({17, 21})};
+        auto x99_rec_bg = recover(x99_sets, {}, uniform);
+        const size_t NB3 = x99_sets.size();
+        std::vector<std::vector<double>> t3(NB3, std::vector<double>(NB3, 0.0));
+        for (size_t i = 0; i < NB3; ++i) {
+            const uint64_t bgi = x99_bg.bank_group_color(x99_sets[i].front());
+            for (size_t j = i + 1; j < NB3; ++j) {
+                const uint64_t bgj = x99_bg.bank_group_color(x99_sets[j].front());
+                double t = 400.0 + noise(rng) + (bgi == bgj ? 18.0 : 0.0);
+                t3[i][j] = t3[j][i] = t;
+            }
+        }
+        const auto bg3_res = recover_bank_groups(x99_sets, x99_rec_bg, t3);
+        assert(bg3_res.size() == 1 && bg3_res[0].found);
+        assert(bg3_res[0].banks_per_group == 4 && bg3_res[0].bank_groups == 12);
+        assert(x99_rec_bg[0].bank_group_count() == 12);
+        verify_bg_partition(x99_sets, {x99_bg}, x99_rec_bg);
+        {
+            std::ostringstream out;
+            write_map(out, x99_rec_bg, true);
+            std::istringstream in(out.str());
+            verify_bg_partition(x99_sets, {x99_bg}, read_map(in));
+        }
+
+        // 4. Negative tests: pure noise, controller-only skew, and random spikes must not trigger.
+        auto orin_no_bg = recover(orin_sets, {}, uniform);
+        std::vector<std::vector<double>> null_timings(B, std::vector<double>(B, 0.0));
+        for (size_t i = 0; i < B; ++i) {
+            const uint64_t ai = orin_sets[i].front();
+            const uint64_t chi = parity(ai & ch_m0) | (parity(ai & ch_m1) << 1);
+            for (size_t j = i + 1; j < B; ++j) {
+                const uint64_t aj = orin_sets[j].front();
+                const uint64_t chj = parity(aj & ch_m0) | (parity(aj & ch_m1) << 1);
+                double t = 624.0 + 0.5 * (ch_skew[chi] + ch_skew[chj]) + noise(rng);
+                if (uni(rng) < 0.03) t += 20.0;
+                null_timings[i][j] = null_timings[j][i] = t;
+            }
+        }
+        const auto null_res = recover_bank_groups(orin_sets, orin_no_bg, null_timings);
+        assert(null_res.size() == 1 && !null_res[0].found);
+        assert(!has_bank_groups(orin_no_bg));
+    }
+
     std::cout << "Mapping solver and format tests passed\n";
 }

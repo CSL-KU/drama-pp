@@ -51,6 +51,7 @@ struct Region {
     Interleave interleave;
     std::vector<Selector> selectors;
     std::vector<uint64_t> functions;
+    std::vector<uint64_t> bank_group_functions;
 
     bool contains(uint64_t address) const {
         if (address < first || address > last) return false;
@@ -82,6 +83,31 @@ struct Region {
             result |= uint64_t(parity(target & functions[i])) << i;
         if (interleave.enabled() && !interleave.has_channel)
             result += interleave.channel_of(address) * (1ULL << functions.size());
+        return result;
+    }
+
+    bool has_bank_groups() const { return !bank_group_functions.empty(); }
+
+    uint64_t bank_group_count() const {
+        if (bank_group_functions.empty()) return 0;
+        const uint64_t local = 1ULL << bank_group_functions.size();
+        if (interleave.enabled() && !interleave.has_channel) {
+            if (local > UINT64_MAX / interleave.ways)
+                throw std::runtime_error("bank-group code space exceeds 64 bits");
+            return interleave.ways * local;
+        }
+        return local;
+    }
+
+    uint64_t bank_group_color(uint64_t address) const {
+        if (bank_group_functions.empty())
+            throw std::runtime_error("region has no bank-group functions");
+        const uint64_t target = interleave.transform(address);
+        uint64_t result = 0;
+        for (size_t i = 0; i < bank_group_functions.size(); ++i)
+            result |= uint64_t(parity(target & bank_group_functions[i])) << i;
+        if (interleave.enabled() && !interleave.has_channel)
+            result += interleave.channel_of(address) * (1ULL << bank_group_functions.size());
         return result;
     }
 };
@@ -186,13 +212,22 @@ inline std::vector<Region> read_map(std::istream& input) {
                     regions.back().interleave.has_channel = true;
                     regions.back().interleave.channel = ch;
                 } else if (keyword == "selector") {
-                    if (!sectioned || !regions.back().functions.empty())
+                    if (!sectioned || !regions.back().functions.empty() ||
+                        !regions.back().bank_group_functions.empty())
                         throw std::runtime_error("selectors must follow a region header and precede functions");
                     std::string value;
                     if (!(tokens >> value) || (value != "0" && value != "1"))
                         throw std::runtime_error("selector value must be 0 or 1");
                     regions.back().selectors.push_back(Selector{read_mask(tokens), unsigned(value == "1")});
+                } else if (keyword == "bank_group") {
+                    if (regions.back().functions.empty())
+                        throw std::runtime_error("bank_group functions must follow bank functions");
+                    regions.back().bank_group_functions.push_back(read_mask(tokens));
+                    if (regions.back().bank_group_functions.size() > 63)
+                        throw std::runtime_error("at most 63 bank-group functions are supported per region");
                 } else {
+                    if (!regions.back().bank_group_functions.empty())
+                        throw std::runtime_error("bank functions must precede bank_group functions");
                     std::istringstream bits(line);
                     regions.back().functions.push_back(read_mask(bits));
                     if (regions.back().functions.size() > 63)
@@ -205,8 +240,11 @@ inline std::vector<Region> read_map(std::istream& input) {
     }
     if (input.bad()) throw std::runtime_error("cannot read map");
     if (regions.empty()) throw std::runtime_error("empty bank map");
-    for (const auto& region : regions)
+    for (const auto& region : regions) {
         if (region.functions.empty()) throw std::runtime_error("region has no bank functions");
+        if (region.bank_group_functions.size() >= region.functions.size())
+            throw std::runtime_error("region has at least as many bank_group functions as bank functions");
+    }
     return regions;
 }
 
@@ -240,6 +278,10 @@ inline void write_map(std::ostream& output, const std::vector<Region>& regions, 
             }
         }
         for (auto function : region.functions) write_mask(output, function);
+        for (auto bg_function : region.bank_group_functions) {
+            output << "bank_group ";
+            write_mask(output, bg_function);
+        }
     }
 }
 
@@ -259,6 +301,45 @@ inline uint64_t bank_id(const std::vector<Region>& regions, uint64_t address) {
         offset += count;
     }
     if (!matched) throw std::runtime_error("physical address is outside the mapped regions");
+    return result;
+}
+
+inline bool has_bank_groups(const std::vector<Region>& regions) {
+    for (const auto& region : regions)
+        if (region.has_bank_groups()) return true;
+    return false;
+}
+
+// Resolve a disjoint bank-group ID across regions. Returns false if the matching
+// region has no bank-group functions; throws on unmatched or overlapping regions.
+inline bool try_bank_group_id(const std::vector<Region>& regions, uint64_t address, uint64_t& out) {
+    uint64_t offset = 0, result = 0;
+    bool matched = false;
+    bool has_bg = false;
+    for (const auto& region : regions) {
+        const uint64_t count = region.bank_group_count();
+        if (offset > UINT64_MAX - count)
+            throw std::runtime_error("bank-group code space exceeds 64 bits");
+        if (region.contains(address)) {
+            if (matched) throw std::runtime_error("physical address matches overlapping regions");
+            matched = true;
+            if (region.has_bank_groups()) {
+                has_bg = true;
+                result = offset + region.bank_group_color(address);
+            }
+        }
+        offset += count;
+    }
+    if (!matched) throw std::runtime_error("physical address is outside the mapped regions");
+    if (!has_bg) return false;
+    out = result;
+    return true;
+}
+
+inline uint64_t bank_group_id(const std::vector<Region>& regions, uint64_t address) {
+    uint64_t result = 0;
+    if (!try_bank_group_id(regions, address, result))
+        throw std::runtime_error("matching region has no bank-group functions");
     return result;
 }
 
