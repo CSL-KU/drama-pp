@@ -55,25 +55,30 @@ void print_cache_set_indices(uint64_t address) {
 int main(int argc, char *argv[]) {
     bool print_cache = false;
     bool print_bg = false;
+    bool print_hierarchy = false;
     int option;
-    while ((option = getopt(argc, argv, "cg")) != -1) {
+    while ((option = getopt(argc, argv, "cgH")) != -1) {
         if (option == 'c') {
             print_cache = true;
         } else if (option == 'g') {
             print_bg = true;
+        } else if (option == 'H') {
+            print_hierarchy = true;
         } else {
             std::cerr << "Usage: " << argv[0]
-                      << " [-c] [-g] <map file> <physical_address>\n"
+                      << " [-c] [-g] [-H] <map file> <physical_address>\n"
                       << "  -c  Include L1D, L2, and L3 set indices\n"
-                      << "  -g  Include bank-group ID (or N/A if absent in map)\n";
+                      << "  -g  Include bank-group ID (or N/A if absent in map)\n"
+                      << "  -H  Include full DRAM hierarchy IDs: bank_group subchannel channel\n";
             return 1;
         }
     }
     if (argc - optind != 2) {
         std::cerr << "Usage: " << argv[0]
-                  << " [-c] [-g] <map file> <physical_address>\n"
+                  << " [-c] [-g] [-H] <map file> <physical_address>\n"
                   << "  -c  Include L1D, L2, and L3 set indices\n"
-                  << "  -g  Include bank-group ID (or N/A if absent in map)\n";
+                  << "  -g  Include bank-group ID (or N/A if absent in map)\n"
+                  << "  -H  Include full DRAM hierarchy IDs: bank_group subchannel channel\n";
         return 1;
     }
     try {
@@ -83,7 +88,15 @@ int main(int argc, char *argv[]) {
         const auto regions = drama::read_map(input);
         const uint64_t bank_num = drama::bank_id(regions, address);
         std::cout << "0x" << std::hex << address << ' ' << std::dec << bank_num;
-        if (print_bg) {
+        if (print_hierarchy) {
+            uint64_t id = 0;
+            if (drama::try_bank_group_id(regions, address, id)) std::cout << ' ' << id;
+            else std::cout << " N/A";
+            if (drama::try_subchannel_id(regions, address, id)) std::cout << ' ' << id;
+            else std::cout << " N/A";
+            if (drama::try_channel_id(regions, address, id)) std::cout << ' ' << id;
+            else std::cout << " N/A";
+        } else if (print_bg) {
             uint64_t bg_num = 0;
             if (drama::try_bank_group_id(regions, address, bg_num)) {
                 std::cout << ' ' << bg_num;

@@ -600,7 +600,7 @@ int main() {
         std::mt19937 rng(98765);
         std::normal_distribution<double> noise(0.0, 2.0);
         std::uniform_real_distribution<double> uni(0.0, 1.0);
-        const double ch_skew[4] = {0.0, 3.0, 9.0, 15.0};
+        const double ch_skew[4] = {0.0, 3.0, 9.0, 14.0};
         const uint64_t ch_m0 = bits({10, 13, 15, 18, 21, 22, 23, 25, 27, 30, 31});
         const uint64_t ch_m1 = bits({9, 10, 12, 13, 14, 15, 16, 17, 19, 21, 23, 24, 25, 28, 29, 30});
         const uint64_t sub_m = bits({11, 14, 17, 18, 20, 21, 22, 25, 26, 27, 29});
@@ -617,7 +617,7 @@ int main() {
                 const uint64_t chj = parity(aj & ch_m0) | (parity(aj & ch_m1) << 1);
                 const uint64_t subj = (chj << 1) | parity(aj & sub_m);
                 const uint64_t bgj = orin.bank_group_color(aj);
-                double t = 624.0 + 0.5 * (ch_skew[chi] + ch_skew[chj]) + noise(rng);
+                double t = 620.0 + ch_skew[chi] + ch_skew[chj] + noise(rng);
                 if (bgi == bgj) t += 32.0;
                 else if (subi == subj) t += 5.0;
                 if (uni(rng) < 0.03) t += 20.0; // occasional L2/L3 collision spike
@@ -672,23 +672,135 @@ int main() {
             verify_bg_partition(x99_sets, {x99_bg}, read_map(in), 4);
         }
 
-        // 4. Negative tests: pure noise, controller-only skew, and random spikes must not trigger.
+        // 4. Full 4-level hierarchy recovery (128 banks -> 32 BGs -> 8 sub-channels -> 4 channels)
+        //    and round-trip of the comment-grouped nested map format.
+        auto orin_hier = recover(orin_sets, {}, uniform);
+        const auto hier_res = recover_hierarchy(orin_sets, orin_hier, orin_timings);
+        assert(hier_res.size() == 1);
+        assert(hier_res[0].bank_group.found && hier_res[0].bank_group.bank_groups == 32);
+        assert(hier_res[0].subchannel_found && hier_res[0].subchannels == 8);
+        assert(hier_res[0].channel_found && hier_res[0].channels == 4);
+        assert(orin_hier[0].functions.size() == 7 &&
+               orin_hier[0].bank_group_bits == 5 &&
+               orin_hier[0].subchannel_bits == 3 &&
+               orin_hier[0].channel_bits == 2);
+        verify_bg_partition(orin_sets, {orin}, orin_hier, 4);
+        for (const auto& bank : orin_sets) {
+            const uint64_t a = bank.front();
+            const uint64_t bid = bank_id(orin_hier, a);
+            assert(bank_group_id(orin_hier, a) == bid / 4);
+            assert(subchannel_id(orin_hier, a) == bid / 16);
+            assert(channel_id(orin_hier, a) == bid / 32);
+        }
+        {
+            std::ostringstream out;
+            write_map(out, orin_hier, false);
+            const std::string text = out.str();
+            assert(text.find("# Bank-within-BG (2 bits)") != std::string::npos);
+            assert(text.find("# BG-within-subchannel (2 bits)") != std::string::npos);
+            assert(text.find("# Subchannel-within-channel (1 bit)") != std::string::npos);
+            assert(text.find("# Channel / memory controller (2 bits)") != std::string::npos);
+            std::istringstream in(text);
+            const auto rt = read_map(in);
+            assert(rt.size() == 1 && rt[0].functions == orin_hier[0].functions &&
+                   rt[0].bank_group_bits == 5 && rt[0].subchannel_bits == 3 &&
+                   rt[0].channel_bits == 2);
+            verify_bg_partition(orin_sets, {orin}, rt, 4);
+        }
+
+        // 5. Negative tests: controller-only skew detects channels (NOT bank groups/subchannels),
+        //    and pure uniform noise detects no hierarchy levels at all.
         auto orin_no_bg = recover(orin_sets, {}, uniform);
         std::vector<std::vector<double>> null_timings(B, std::vector<double>(B, 0.0));
+        std::vector<std::vector<double>> pure_noise(B, std::vector<double>(B, 0.0));
         for (size_t i = 0; i < B; ++i) {
             const uint64_t ai = orin_sets[i].front();
             const uint64_t chi = parity(ai & ch_m0) | (parity(ai & ch_m1) << 1);
             for (size_t j = i + 1; j < B; ++j) {
                 const uint64_t aj = orin_sets[j].front();
                 const uint64_t chj = parity(aj & ch_m0) | (parity(aj & ch_m1) << 1);
-                double t = 624.0 + 0.5 * (ch_skew[chi] + ch_skew[chj]) + noise(rng);
+                double t = 620.0 + ch_skew[chi] + ch_skew[chj] + noise(rng);
                 if (uni(rng) < 0.03) t += 20.0;
                 null_timings[i][j] = null_timings[j][i] = t;
+                double pn = 624.0 + noise(rng) + (uni(rng) < 0.03 ? 20.0 : 0.0);
+                pure_noise[i][j] = pure_noise[j][i] = pn;
             }
         }
         const auto null_res = recover_bank_groups(orin_sets, orin_no_bg, null_timings);
         assert(null_res.size() == 1 && !null_res[0].found);
         assert(!has_bank_groups(orin_no_bg));
+
+        // Controller-only skew: recover_hierarchy detects 4 channels, no BG/subchannel.
+        auto orin_ch_only = recover(orin_sets, {}, uniform);
+        const auto ch_only_res = recover_hierarchy(orin_sets, orin_ch_only, null_timings);
+        assert(ch_only_res.size() == 1 && !ch_only_res[0].bank_group.found &&
+               !ch_only_res[0].subchannel_found && ch_only_res[0].channel_found &&
+               ch_only_res[0].channels == 4);
+        assert(orin_ch_only[0].channel_bits == 2 && !orin_ch_only[0].has_bank_groups());
+
+        // Pure uniform noise: recover_hierarchy detects nothing.
+        auto orin_flat = recover(orin_sets, {}, uniform);
+        const auto flat_res = recover_hierarchy(orin_sets, orin_flat, pure_noise);
+        assert(flat_res.size() == 1 && !flat_res[0].bank_group.found &&
+               !flat_res[0].subchannel_found && !flat_res[0].channel_found);
+        assert(!has_bank_groups(orin_flat) && !has_subchannels(orin_flat) && !has_channels(orin_flat));
+
+        // Explicit serialized single-address per-bank latencies resolve 4 channels even
+        // when pairwise timings have zero controller skew.
+        const double single_ch_lat[4] = {2430.0, 2447.0, 2490.0, 2526.0};
+        std::vector<double> single_lats(B, 0.0);
+        for (size_t i = 0; i < B; ++i) {
+            const uint64_t ai = orin_sets[i].front();
+            const uint64_t chi = parity(ai & ch_m0) | (parity(ai & ch_m1) << 1);
+            single_lats[i] = single_ch_lat[chi] + noise(rng);
+        }
+        auto orin_single_ch = recover(orin_sets, {}, uniform);
+        const auto single_res = recover_hierarchy(
+            orin_sets, orin_single_ch, pure_noise, BankGroupOptions(), &single_lats);
+        assert(single_res.size() == 1 && !single_res[0].bank_group.found &&
+               !single_res[0].subchannel_found && single_res[0].channel_found &&
+               single_res[0].channels == 4);
+        assert(orin_single_ch[0].channel_bits == 2);
+
+        // Paired-BL16 LPDDR4-style system (e.g. TX2: 64 banks = 4 channels x 16 banks,
+        // no bank groups, pairwise same-channel contention + 4 distinct controller
+        // latencies): pairwise tier must promote cleanly to channels (not crash with bg==ch).
+        Region tx2;
+        tx2.last = (1ULL << 33) - 1;
+        tx2.functions = {bits({10, 14}), bits({11, 15}), bits({12, 16}), bits({13, 17}),
+                         bits({18, 22}), bits({19, 23})};
+        const auto tx2_sets = samples({tx2}, 24, 424242);
+        auto tx2_rec = recover(tx2_sets, {}, uniform);
+        const size_t NB64 = tx2_sets.size();
+        std::vector<std::vector<double>> tx2_timings(NB64, std::vector<double>(NB64, 0.0));
+        std::vector<double> tx2_lats(NB64, 0.0);
+        for (size_t i = 0; i < NB64; ++i) {
+            const uint64_t ai = tx2_sets[i].front();
+            const uint64_t chi = parity(ai & bits({18, 22})) | (parity(ai & bits({19, 23})) << 1);
+            tx2_lats[i] = single_ch_lat[chi] + noise(rng);
+            for (size_t j = i + 1; j < NB64; ++j) {
+                const uint64_t aj = tx2_sets[j].front();
+                const uint64_t chj = parity(aj & bits({18, 22})) | (parity(aj & bits({19, 23})) << 1);
+                double t = 500.0 + noise(rng) + (chi == chj ? 12.0 : 0.0);
+                tx2_timings[i][j] = tx2_timings[j][i] = t;
+            }
+        }
+        const auto tx2_res = recover_hierarchy(
+            tx2_sets, tx2_rec, tx2_timings, BankGroupOptions(), &tx2_lats);
+        assert(tx2_res.size() == 1 && !tx2_res[0].bank_group.found &&
+               !tx2_res[0].subchannel_found && tx2_res[0].channel_found &&
+               tx2_res[0].channels == 4);
+        assert(tx2_rec[0].functions.size() == 6 && tx2_rec[0].channel_bits == 2 &&
+               !tx2_rec[0].has_bank_groups() && !tx2_rec[0].has_subchannels());
+        {
+            std::ostringstream out;
+            write_map(out, tx2_rec, false);
+            assert(out.str().find("# Bank-within-channel (4 bits)") != std::string::npos);
+            assert(out.str().find("# Channel / memory controller (2 bits)") != std::string::npos);
+            std::istringstream in(out.str());
+            const auto rt = read_map(in);
+            assert(rt.size() == 1 && rt[0].channel_bits == 2 && !rt[0].has_bank_groups());
+        }
     }
 
     std::cout << "Mapping solver and format tests passed\n";

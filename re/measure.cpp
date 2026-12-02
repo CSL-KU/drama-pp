@@ -218,6 +218,39 @@ uint64_t getTiming(pointer first, pointer second) {
     return getTimingUnscaled(first, second, num_reads_outer, num_reads_inner) / g_scale_factor;
 }
 
+// Serialized single-address uncached read latency (measures pure memory-controller
+// round-trip without second-address overlap masking).
+uint64_t getSingleTimingUnscaled(pointer addr, size_t outer, size_t inner) {
+    uint64_t min_res = UINT64_MAX;
+    volatile size_t *p = (volatile size_t *) addr;
+
+    for (size_t i = 0; i < outer; i++) {
+        (void)*p;
+        clflush(p);
+#if defined(__aarch64__)
+        asm volatile("dsb sy" ::: "memory");
+#else
+        asm volatile("mfence" ::: "memory");
+#endif
+        uint64_t t0 = rdtsc();
+        size_t sink = 0;
+        for (size_t j = 0; j < inner; j++) {
+            sink += *p;
+            clflush(p);
+#if defined(__aarch64__)
+            asm volatile("dsb sy" ::: "memory");
+#else
+            asm volatile("mfence" ::: "memory");
+#endif
+        }
+        uint64_t res = (rdtsc2() - t0);
+        asm volatile("" : "+r"(sink));
+        if (res < min_res)
+            min_res = res;
+    }
+    return min_res;
+}
+
 // ----------------------------------------------
 void getRandomAddress(pointer *virt, pointer *phys) {
     size_t unit_size = (1ULL << g_start_bit);
@@ -310,6 +343,32 @@ static std::vector<std::vector<double>> probe_bank_groups(
     return timings;
 }
 
+// Probe per-bank serialized single-address latencies (called right after
+// probe_bank_groups while clocks are warm) to cleanly resolve distinct
+// memory-controller / channel latency domains.
+static std::vector<double> probe_bank_latencies(
+    const std::vector<std::vector<addrpair>>& live_sets) {
+    const size_t n = live_sets.size();
+    std::vector<double> latencies(n, 0.0);
+    const size_t lat_inner = std::max<size_t>(num_reads_inner, 200);
+    const size_t lat_outer = 2;
+    const size_t samples_per_bank = 3;
+
+    for (size_t a = 0; a < n; ++a) {
+        const auto& sa = live_sets[a];
+        if (sa.empty()) continue;
+        const size_t cnt = std::min(samples_per_bank, sa.size());
+        std::vector<double> vals;
+        vals.reserve(cnt);
+        for (size_t k = 0; k < cnt; ++k) {
+            const size_t idx = (k * sa.size()) / cnt;
+            vals.push_back(double(getSingleTimingUnscaled(sa[idx].first, lat_outer, lat_inner)));
+        }
+        latencies[a] = drama::median_double(vals);
+    }
+    return latencies;
+}
+
 // Solve both live timing sets and explicitly supplied offline sets through the
 // same verified solver. Do not open the output until recovery has succeeded.
 static int solve_mapping(const drama::BankSets& banks,
@@ -350,20 +409,36 @@ static int solve_mapping(const drama::BankSets& banks,
         }
         if (detect_bank_groups && live_sets && live_sets->size() == banks.size() && banks.size() >= 4) {
             const auto bg_timings = probe_bank_groups(*live_sets);
-            const auto bg_results = drama::recover_bank_groups(banks, recovered, bg_timings);
-            size_t bg_regions = 0;
-            for (size_t r = 0; r < bg_results.size(); ++r) {
-                if (bg_results[r].found) {
-                    ++bg_regions;
+            const auto bank_lats = probe_bank_latencies(*live_sets);
+            const auto hier_results = drama::recover_hierarchy(
+                banks, recovered, bg_timings, drama::BankGroupOptions(), &bank_lats);
+            size_t hier_regions = 0;
+            for (size_t r = 0; r < hier_results.size(); ++r) {
+                const auto& h = hier_results[r];
+                if (!h.bank_group.found && !h.subchannel_found && !h.channel_found) continue;
+                ++hier_regions;
+                if (h.bank_group.found) {
                     printf("Region %zu: detected %llu bank groups (%zu banks/group; "
-                           "same-BG delta +%.1f vs diff-BG max +%.1f, pair sep %.1f%%)\n",
-                           r, (unsigned long long)bg_results[r].bank_groups,
-                           bg_results[r].banks_per_group, bg_results[r].in_group_median,
-                           bg_results[r].out_group_max, 100.0 * bg_results[r].pair_separation);
+                           "same-BG delta %+.1f vs diff-BG max %+.1f, pair sep %.1f%%)\n",
+                           r, (unsigned long long)h.bank_group.bank_groups,
+                           h.bank_group.banks_per_group, h.bank_group.in_group_median,
+                           h.bank_group.out_group_max, 100.0 * h.bank_group.pair_separation);
+                }
+                if (h.subchannel_found) {
+                    printf("Region %zu: detected %llu subchannels (%zu groups/subchannel; "
+                           "delta %+.1f vs diff max %+.1f)\n",
+                           r, (unsigned long long)h.subchannels,
+                           h.groups_per_subchannel, h.subchannel_delta, h.subchannel_out_max);
+                }
+                if (h.channel_found) {
+                    printf("Region %zu: detected %llu channels / memory controllers "
+                           "(min controller gap %.1f, within-controller spread %.1f)\n",
+                           r, (unsigned long long)h.channels,
+                           h.channel_min_gap, h.channel_within_spread);
                 }
             }
-            if (bg_regions == 0) {
-                printf("Bank-group timing separation not detected; writing bank mapping only.\n");
+            if (hier_regions == 0) {
+                printf("DRAM hierarchy timing separation not detected; writing bank mapping only.\n");
             }
         }
         drama::write_map(std::cout, recovered, sectioned);
@@ -482,7 +557,7 @@ void usage()
     printf("  -I <set_file>       Solve saved same-bank physical addresses without measuring (repeatable)\n");
     printf("  -L                  Disable same-L1D-set filtering\n");
     printf("  -V                  Disable set validation\n");
-    printf("  -G                  Disable bank-group detection\n");
+    printf("  -G                  Disable bank-group / channel hierarchy detection\n");
 }
 
 // ----------------------------------------------

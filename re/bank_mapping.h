@@ -51,11 +51,14 @@ struct Region {
     Interleave interleave;
     std::vector<Selector> selectors;
     std::vector<uint64_t> functions;
-    // Nested bank-group representation: when > 0, the last bank_group_bits
-    // entries of `functions` are the bank-group XOR functions and the first
-    // (functions.size() - bank_group_bits) entries select banks within a group,
-    // so bank_group_color(a) == color(a) >> (functions.size() - bank_group_bits).
+    // Nested DRAM hierarchy counts (each is the number of trailing functions in
+    // `functions` belonging to that level and above, or 0 when undetected):
+    //   0 <= channel_bits <= subchannel_bits <= bank_group_bits < functions.size()
+    // Ordering of `functions` (low bit to high bit):
+    //   [bank-within-BG..., BG-within-subchannel..., subchannel-within-channel..., channel...]
     size_t bank_group_bits = 0;
+    size_t subchannel_bits = 0;
+    size_t channel_bits = 0;
 
     bool contains(uint64_t address) const {
         if (address < first || address > last) return false;
@@ -90,32 +93,69 @@ struct Region {
         return result;
     }
 
-    bool has_bank_groups() const {
-        return bank_group_bits > 0 && bank_group_bits < functions.size();
-    }
-
-    uint64_t bank_group_count() const {
-        if (!has_bank_groups()) return 0;
-        const uint64_t local = 1ULL << bank_group_bits;
+    uint64_t suffix_count(size_t bits, const char* label) const {
+        const uint64_t local = 1ULL << bits;
         if (interleave.enabled() && !interleave.has_channel) {
             if (local > UINT64_MAX / interleave.ways)
-                throw std::runtime_error("bank-group code space exceeds 64 bits");
+                throw std::runtime_error(std::string(label) + " code space exceeds 64 bits");
             return interleave.ways * local;
         }
         return local;
     }
 
+    uint64_t suffix_color(uint64_t address, size_t bits) const {
+        const size_t shift = functions.size() - bits;
+        const uint64_t target = interleave.transform(address);
+        uint64_t result = 0;
+        for (size_t i = 0; i < bits; ++i)
+            result |= uint64_t(parity(target & functions[shift + i])) << i;
+        if (interleave.enabled() && !interleave.has_channel)
+            result += interleave.channel_of(address) * (1ULL << bits);
+        return result;
+    }
+
+    bool has_bank_groups() const {
+        return bank_group_bits > 0 && bank_group_bits < functions.size();
+    }
+
+    uint64_t bank_group_count() const {
+        return has_bank_groups() ? suffix_count(bank_group_bits, "bank-group") : 0;
+    }
+
     uint64_t bank_group_color(uint64_t address) const {
         if (!has_bank_groups())
             throw std::runtime_error("region has no bank-group functions");
-        const size_t within_bits = functions.size() - bank_group_bits;
-        const uint64_t target = interleave.transform(address);
-        uint64_t result = 0;
-        for (size_t i = 0; i < bank_group_bits; ++i)
-            result |= uint64_t(parity(target & functions[within_bits + i])) << i;
-        if (interleave.enabled() && !interleave.has_channel)
-            result += interleave.channel_of(address) * (1ULL << bank_group_bits);
-        return result;
+        return suffix_color(address, bank_group_bits);
+    }
+
+    bool has_subchannels() const {
+        return subchannel_bits > 0 && subchannel_bits < functions.size();
+    }
+
+    uint64_t subchannel_count() const {
+        return has_subchannels() ? suffix_count(subchannel_bits, "subchannel") : 0;
+    }
+
+    uint64_t subchannel_color(uint64_t address) const {
+        if (!has_subchannels())
+            throw std::runtime_error("region has no subchannel functions");
+        return suffix_color(address, subchannel_bits);
+    }
+
+    bool has_channels() const {
+        return (channel_bits > 0 && channel_bits < functions.size()) ||
+               (interleave.enabled() && !interleave.has_channel);
+    }
+
+    uint64_t channel_count() const {
+        if (!has_channels()) return 0;
+        return suffix_count(channel_bits, "channel");
+    }
+
+    uint64_t channel_color(uint64_t address) const {
+        if (!has_channels())
+            throw std::runtime_error("region has no channel functions");
+        return suffix_color(address, channel_bits);
     }
 };
 
@@ -160,14 +200,46 @@ inline uint64_t read_mask(std::istringstream& tokens) {
     return mask;
 }
 
+inline bool starts_with(const std::string& text, const char* prefix) {
+    const size_t len = std::char_traits<char>::length(prefix);
+    return text.size() >= len && text.compare(0, len, prefix) == 0;
+}
+
 inline std::vector<Region> read_map(std::istream& input) {
+    enum class Tier { None = 0, Bank = 1, BankGroup = 2, Subchannel = 3, Channel = 4 };
+    struct TierCounts {
+        size_t bg = 0;
+        size_t sc = 0;
+        size_t ch = 0;
+    };
+
     std::vector<Region> regions;
+    std::vector<TierCounts> counts;
+    Tier tier = Tier::None;
+    bool saw_keyword_bg = false;
     bool sectioned = false;
-    std::string line;
+    std::string raw_line;
     size_t line_number = 0;
-    while (std::getline(input, line)) {
+    while (std::getline(input, raw_line)) {
         ++line_number;
-        line = trim(line.substr(0, line.find('#')));
+        const std::string trimmed_raw = trim(raw_line);
+        if (!trimmed_raw.empty() && trimmed_raw[0] == '#') {
+            const std::string comment = trim(trimmed_raw.substr(1));
+            Tier next_tier = Tier::None;
+            if (starts_with(comment, "Bank-within-")) next_tier = Tier::Bank;
+            else if (starts_with(comment, "BG-within-") || starts_with(comment, "Bank-group"))
+                next_tier = Tier::BankGroup;
+            else if (starts_with(comment, "Subchannel")) next_tier = Tier::Subchannel;
+            else if (starts_with(comment, "Channel")) next_tier = Tier::Channel;
+            if (next_tier != Tier::None) {
+                if (int(next_tier) < int(tier))
+                    throw std::runtime_error("map line " + std::to_string(line_number) +
+                                             ": hierarchy section out of order");
+                tier = next_tier;
+            }
+            continue;
+        }
+        const std::string line = trim(raw_line.substr(0, raw_line.find('#')));
         if (line.empty()) continue;
         try {
             if (line[0] == '[' || line == "region") {
@@ -178,9 +250,15 @@ inline std::vector<Region> read_map(std::istream& input) {
                     region = range(line.substr(1, line.size() - 2), '-');
                 }
                 regions.push_back(region);
+                counts.push_back(TierCounts{});
+                tier = Tier::None;
+                saw_keyword_bg = false;
                 sectioned = true;
             } else {
-                if (regions.empty()) regions.push_back(Region());
+                if (regions.empty()) {
+                    regions.push_back(Region());
+                    counts.push_back(TierCounts{});
+                }
                 std::istringstream tokens(line);
                 std::string keyword;
                 tokens >> keyword;
@@ -228,15 +306,22 @@ inline std::vector<Region> read_map(std::istream& input) {
                 } else if (keyword == "bank_group") {
                     if (regions.back().functions.empty())
                         throw std::runtime_error("bank_group functions must follow at least one bank function");
+                    if (int(tier) > int(Tier::BankGroup))
+                        throw std::runtime_error("bank_group functions must precede higher hierarchy tiers");
                     regions.back().functions.push_back(read_mask(tokens));
-                    ++regions.back().bank_group_bits;
+                    ++counts.back().bg;
+                    tier = Tier::BankGroup;
+                    saw_keyword_bg = true;
                     if (regions.back().functions.size() > 63)
                         throw std::runtime_error("at most 63 output functions are supported per region");
                 } else {
-                    if (regions.back().bank_group_bits > 0)
+                    if (saw_keyword_bg && tier == Tier::BankGroup)
                         throw std::runtime_error("bank functions must precede bank_group functions");
                     std::istringstream bits(line);
                     regions.back().functions.push_back(read_mask(bits));
+                    if (tier == Tier::BankGroup) ++counts.back().bg;
+                    else if (tier == Tier::Subchannel) ++counts.back().sc;
+                    else if (tier == Tier::Channel) ++counts.back().ch;
                     if (regions.back().functions.size() > 63)
                         throw std::runtime_error("at most 63 output functions are supported per region");
                 }
@@ -247,10 +332,17 @@ inline std::vector<Region> read_map(std::istream& input) {
     }
     if (input.bad()) throw std::runtime_error("cannot read map");
     if (regions.empty()) throw std::runtime_error("empty bank map");
-    for (const auto& region : regions) {
+    for (size_t i = 0; i < regions.size(); ++i) {
+        auto& region = regions[i];
+        const auto& c = counts[i];
         if (region.functions.empty()) throw std::runtime_error("region has no bank functions");
-        if (region.bank_group_bits >= region.functions.size())
-            throw std::runtime_error("region has no non-bank-group bank functions");
+        region.channel_bits = c.ch;
+        region.subchannel_bits = c.sc ? (c.sc + c.ch) : 0;
+        region.bank_group_bits = c.bg ? (c.bg + c.sc + c.ch) : 0;
+        if (region.bank_group_bits >= region.functions.size() ||
+            region.subchannel_bits >= region.functions.size() ||
+            region.channel_bits >= region.functions.size())
+            throw std::runtime_error("region has no lower-level bank functions");
     }
     return regions;
 }
@@ -263,6 +355,11 @@ inline void write_mask(std::ostream& output, uint64_t mask) {
         output << bit;
         first = false;
     }
+    output << '\n';
+}
+
+inline void write_tier_header(std::ostream& output, const char* label, size_t count) {
+    output << "# " << label << " (" << count << (count == 1 ? " bit)\n" : " bits)\n");
 }
 
 inline void write_map(std::ostream& output, const std::vector<Region>& regions, bool sectioned) {
@@ -281,16 +378,59 @@ inline void write_map(std::ostream& output, const std::vector<Region>& regions, 
             for (const auto& selector : region.selectors) {
                 output << "selector " << selector.value << ' ';
                 write_mask(output, selector.mask);
-                output << '\n';
             }
         }
-        if (region.bank_group_bits >= region.functions.size() && region.bank_group_bits > 0)
-            throw std::runtime_error("invalid bank_group_bits in region");
-        const size_t within_bits = region.functions.size() - region.bank_group_bits;
-        for (size_t j = 0; j < region.functions.size(); ++j) {
-            write_mask(output, region.functions[j]);
-            if (j >= within_bits) output << " (bank_group)";
-            output << '\n';
+        const size_t m = region.functions.size();
+        const size_t bg = region.bank_group_bits;
+        const size_t sc = region.subchannel_bits;
+        const size_t ch = region.channel_bits;
+        if (bg == 0 && sc == 0 && ch == 0) {
+            for (auto function : region.functions) write_mask(output, function);
+            continue;
+        }
+        if (bg >= m || sc >= m || ch >= m ||
+            (bg && sc && sc >= bg) || (bg && ch && ch >= bg) || (sc && ch && ch >= sc))
+            throw std::runtime_error("invalid nested hierarchy bit counts in region");
+
+        struct Section { const char* label; size_t start; size_t end; };
+        std::vector<Section> sections;
+        const size_t p_bg = bg ? (m - bg) : m;
+        const size_t p_sc = sc ? (m - sc) : m;
+        const size_t p_ch = ch ? (m - ch) : m;
+
+        if (bg && sc && ch) {
+            sections.push_back({"Bank-within-BG", 0, p_bg});
+            sections.push_back({"BG-within-subchannel", p_bg, p_sc});
+            sections.push_back({"Subchannel-within-channel", p_sc, p_ch});
+            sections.push_back({"Channel / memory controller", p_ch, m});
+        } else if (bg && ch) {
+            sections.push_back({"Bank-within-BG", 0, p_bg});
+            sections.push_back({"BG-within-channel", p_bg, p_ch});
+            sections.push_back({"Channel / memory controller", p_ch, m});
+        } else if (bg && sc) {
+            sections.push_back({"Bank-within-BG", 0, p_bg});
+            sections.push_back({"BG-within-subchannel", p_bg, p_sc});
+            sections.push_back({"Subchannel", p_sc, m});
+        } else if (bg) {
+            sections.push_back({"Bank-within-BG", 0, p_bg});
+            sections.push_back({"Bank-group", p_bg, m});
+        } else if (sc && ch) {
+            sections.push_back({"Bank-within-subchannel", 0, p_sc});
+            sections.push_back({"Subchannel-within-channel", p_sc, p_ch});
+            sections.push_back({"Channel / memory controller", p_ch, m});
+        } else if (sc) {
+            sections.push_back({"Bank-within-subchannel", 0, p_sc});
+            sections.push_back({"Subchannel", p_sc, m});
+        } else {
+            sections.push_back({"Bank-within-channel", 0, p_ch});
+            sections.push_back({"Channel / memory controller", p_ch, m});
+        }
+
+        for (size_t s = 0; s < sections.size(); ++s) {
+            if (s) output << '\n';
+            write_tier_header(output, sections[s].label, sections[s].end - sections[s].start);
+            for (size_t j = sections[s].start; j < sections[s].end; ++j)
+                write_mask(output, region.functions[j]);
         }
     }
 }
@@ -317,6 +457,18 @@ inline uint64_t bank_id(const std::vector<Region>& regions, uint64_t address) {
 inline bool has_bank_groups(const std::vector<Region>& regions) {
     for (const auto& region : regions)
         if (region.has_bank_groups()) return true;
+    return false;
+}
+
+inline bool has_subchannels(const std::vector<Region>& regions) {
+    for (const auto& region : regions)
+        if (region.has_subchannels()) return true;
+    return false;
+}
+
+inline bool has_channels(const std::vector<Region>& regions) {
+    for (const auto& region : regions)
+        if (region.has_channels()) return true;
     return false;
 }
 
@@ -350,6 +502,68 @@ inline uint64_t bank_group_id(const std::vector<Region>& regions, uint64_t addre
     uint64_t result = 0;
     if (!try_bank_group_id(regions, address, result))
         throw std::runtime_error("matching region has no bank-group functions");
+    return result;
+}
+
+inline bool try_subchannel_id(const std::vector<Region>& regions, uint64_t address, uint64_t& out) {
+    uint64_t offset = 0, result = 0;
+    bool matched = false;
+    bool has_sc = false;
+    for (const auto& region : regions) {
+        const uint64_t count = region.subchannel_count();
+        if (offset > UINT64_MAX - count)
+            throw std::runtime_error("subchannel code space exceeds 64 bits");
+        if (region.contains(address)) {
+            if (matched) throw std::runtime_error("physical address matches overlapping regions");
+            matched = true;
+            if (region.has_subchannels()) {
+                has_sc = true;
+                result = offset + region.subchannel_color(address);
+            }
+        }
+        offset += count;
+    }
+    if (!matched) throw std::runtime_error("physical address is outside the mapped regions");
+    if (!has_sc) return false;
+    out = result;
+    return true;
+}
+
+inline uint64_t subchannel_id(const std::vector<Region>& regions, uint64_t address) {
+    uint64_t result = 0;
+    if (!try_subchannel_id(regions, address, result))
+        throw std::runtime_error("matching region has no subchannel functions");
+    return result;
+}
+
+inline bool try_channel_id(const std::vector<Region>& regions, uint64_t address, uint64_t& out) {
+    uint64_t offset = 0, result = 0;
+    bool matched = false;
+    bool has_ch = false;
+    for (const auto& region : regions) {
+        const uint64_t count = region.channel_count();
+        if (offset > UINT64_MAX - count)
+            throw std::runtime_error("channel code space exceeds 64 bits");
+        if (region.contains(address)) {
+            if (matched) throw std::runtime_error("physical address matches overlapping regions");
+            matched = true;
+            if (region.has_channels()) {
+                has_ch = true;
+                result = offset + region.channel_color(address);
+            }
+        }
+        offset += count;
+    }
+    if (!matched) throw std::runtime_error("physical address is outside the mapped regions");
+    if (!has_ch) return false;
+    out = result;
+    return true;
+}
+
+inline uint64_t channel_id(const std::vector<Region>& regions, uint64_t address) {
+    uint64_t result = 0;
+    if (!try_channel_id(regions, address, result))
+        throw std::runtime_error("matching region has no channel functions");
     return result;
 }
 

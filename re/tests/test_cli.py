@@ -212,6 +212,31 @@ class CliTests(unittest.TestCase):
             bad.write_text("bank_group 6\nbank_group 7\n")
             self.run_cli("bank_id", "-g", bad, "0x0", ok=False)
 
+            # Full 4-level comment-grouped hierarchy format + bank_id -H.
+            hier = directory / "hier.txt"
+            hier.write_text(
+                "# Bank-within-BG (2 bits)\n"
+                "10\n11\n\n"
+                "# BG-within-subchannel (2 bits)\n"
+                "12\n13\n\n"
+                "# Subchannel-within-channel (1 bit)\n"
+                "14\n\n"
+                "# Channel / memory controller (2 bits)\n"
+                "15\n16\n"
+            )
+            # addr = bit10 | bit12 | bit14 | bit16 -> bank = 1 + 4 + 16 + 64 = 85
+            # bg = 85 // 4 = 21, subch = 85 // 16 = 5, ch = 85 // 32 = 2
+            addr = (1 << 10) | (1 << 12) | (1 << 14) | (1 << 16)
+            out_h = self.run_cli("bank_id", "-H", hier, hex(addr)).stdout.split()
+            self.assertEqual(out_h, [hex(addr), "85", "21", "5", "2"])
+            out_g = self.run_cli("bank_id", "-g", hier, hex(addr)).stdout.split()
+            self.assertEqual(out_g, [hex(addr), "85", "21"])
+            # Map without hierarchy prints N/A N/A N/A under -H.
+            self.assertEqual(
+                self.run_cli("bank_id", "-H", no_bg, "0x0").stdout.strip(),
+                "0x0 0 N/A N/A N/A",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
