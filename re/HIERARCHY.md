@@ -96,21 +96,21 @@ where $\text{med}_a = \text{median}_{j \neq a} T(a, j)$ and $\text{gmed} = \text
 
 ### 4.2 Level 1: Bank-Group Recovery (`recover_region_bank_groups`)
 
-Implemented in [mapping_solver.h](mapping_solver.h#L1541-L1657) using the shared pairwise detector `detect_pairwise_subspace()` ([mapping_solver.h](mapping_solver.h#L1248-L1358)):
+Implemented in [mapping_solver.h](mapping_solver.h#L1541-L1657) using the shared pairwise detector `detect_pairwise_subspace()` ([mapping_solver.h](mapping_solver.h#L1248-L1358)).
 
-1. Pool $\Delta(a, b)$ over all same-channel pairs $(a, b)$ by local bank-code XOR difference $d = c_a \oplus c_b \in \mathbb{F}_2^m \setminus \lbrace 0 \rbrace$, and compute $S(d) = \text{median}(\Delta_d)$.
-2. Sort observed diffs descending by $S(d)$ and test candidate group sizes $k = 2^r \in \lbrace 2, 4, 8, 16 \rbrace$ with $r \le m - 1$:
-   * **GF(2) Closure:** Verify $K = \lbrace 0, d_0, \dots, d_{k-2} \rbrace$ is closed under XOR, and let $K^{\ast} = K \setminus \lbrace 0 \rbrace$.
-   * **Statistical Separation:** With $\mu_{\text{in}} = \min_{d \in K^{\ast}} S(d)$, $\mu_{\text{out}} = \max_{d \notin K} S(d)$, $\text{med}_{\text{out}} = \text{median}_{d \notin K} S(d)$, and $\sigma_{\text{out}} = 1.4826 \cdot \text{MAD}_{\text{out}}$, require:
+First, pool $\Delta(a, b)$ over all same-channel pairs $(a, b)$ by local bank-code XOR difference $d = c_a \oplus c_b \in \mathbb{F}_2^m \setminus \lbrace 0 \rbrace$, and compute $S(d) = \text{median}(\Delta_d)$. Sort observed diffs descending by $S(d)$ and evaluate candidate group sizes $k = 2^r \in \lbrace 2, 4, 8, 16 \rbrace$ with $r \le m - 1$:
 
-     ```math
-     \mu_{\text{in}} - \text{med}_{\text{out}} \ge 1.0, \qquad \mu_{\text{in}} - \mu_{\text{out}} \ge \max(2.5 \sigma_{\text{out}}, 0.25 (\mu_{\text{in}} - \text{med}_{\text{out}}))
-     ```
+* **GF(2) Closure:** Verify $K = \lbrace 0, d_0, \dots, d_{k-2} \rbrace$ is closed under XOR, and define $K^{\ast} = K \setminus \lbrace 0 \rbrace$.
+* **Statistical Separation:** Define $\mu_{\text{in}} = \min_{d \in K^{\ast}} S(d)$, $\mu_{\text{out}} = \max_{d \notin K} S(d)$, $\text{med}_{\text{out}} = \text{median}_{d \notin K} S(d)$, and $\sigma_{\text{out}} = 1.4826 \cdot \text{MAD}_{\text{out}}$. Every valid candidate must satisfy both separation criteria below (with stricter $4.0 \sigma_{\text{out}}$ and $0.40$ relative gap for $k = 2$, which is trivially XOR-closed):
 
-     (stricter $4.0 \sigma_{\text{out}}$ and $0.40$ relative gap for $k = 2$, which is trivially XOR-closed).
-   * **Intra-Subspace Uniformity:** Require $(\mu_{\text{in}} - \text{med}_{\text{out}}) \ge 0.55 (\max_{d \in K^{\ast}} S(d) - \text{med}_{\text{out}})$. This guarantees that a strong bank-group tier (+32 ticks) cannot be merged with a weaker sub-channel tier (+4 ticks) into a spurious larger subspace.
-   * **Per-Pair Consistency:** At midpoint $\tau = \frac{1}{2}(\mu_{\text{in}} + \mu_{\text{out}})$, require $\ge 75$% ($\ge 85$% for $k=2$) of individual in-group pairs above $\tau$ and $\ge 85$% of out-of-group pairs below $\tau$.
-3. Select the valid $k$ maximizing the gap $\mu_{\text{in}} - \mu_{\text{out}}$, and compute $V_{\text{BG}} = K_{\text{BG}}^\perp$ via `orthogonal_masks()` ([mapping_solver.h](mapping_solver.h#L1362-L1378)).
+$$
+\mu_{\text{in}} - \text{med}_{\text{out}} \ge 1.0, \qquad \mu_{\text{in}} - \mu_{\text{out}} \ge \max(2.5 \sigma_{\text{out}}, 0.25 (\mu_{\text{in}} - \text{med}_{\text{out}}))
+$$
+
+* **Intra-Subspace Uniformity:** Require $\mu_{\text{in}} - \text{med}_{\text{out}} \ge 0.55 (\max_{d \in K^{\ast}} S(d) - \text{med}_{\text{out}})$. This guarantees that a strong bank-group tier (+32 ticks) cannot be merged with a weaker sub-channel tier (+4 ticks) into a spurious larger subspace.
+* **Per-Pair Consistency:** At midpoint $\tau = \frac{1}{2}(\mu_{\text{in}} + \mu_{\text{out}})$, require at least 75% (85% for $k = 2$) of individual in-group pairs above $\tau$ and at least 85% of out-of-group pairs below $\tau$.
+
+Finally, select the valid $k$ maximizing the gap $\mu_{\text{in}} - \mu_{\text{out}}$, and compute $V_{\text{BG}} = K_{\text{BG}}^\perp$ via `orthogonal_masks()` ([mapping_solver.h](mapping_solver.h#L1362-L1378)).
 
 ### 4.3 Level 2: Sub-Channel Recovery (`recover_region_hierarchy`)
 
@@ -124,19 +124,18 @@ Implemented in [mapping_solver.h](mapping_solver.h#L1774-L1816). When bank group
 
 Implemented in [mapping_solver.h](mapping_solver.h#L1419-L1533). Skipped when `interleave` already partitions channels without `has_channel`.
 
-1. Choose the coarsest available unit space $V_{\text{unit}}$ (sub-channels if found, else bank groups, else banks) of dimension $p$, and compute each unit's median latency $L[u]$ from `bank_latencies` (falling back to pairwise `bank_med` when single-address latencies are unavailable).
-2. For every nonzero diff $d \in \mathbb{F}_2^p \setminus \lbrace 0 \rbrace$, compute the dual baseline-difference metric:
+Choose the coarsest available unit space $V_{\text{unit}}$ (sub-channels if found, else bank groups, else banks) of dimension $p$, and compute each unit's median latency $L[u]$ from `bank_latencies` (falling back to pairwise `bank_med` when single-address latencies are unavailable). For every nonzero diff $d \in \mathbb{F}_2^p \setminus \lbrace 0 \rbrace$, compute the dual baseline-difference metric:
 
-   ```math
-   D(d) = \text{median}_{u} \lvert L[u] - L[u \oplus d] \rvert
-   ```
+$$
+D(d) = \text{median}_{u} \lvert L[u] - L[u \oplus d] \rvert
+$$
 
-   Same-controller pairs satisfy $D(d) \approx 0$, whereas cross-controller pairs satisfy $D(d) \gg 0$.
-3. Rank diffs **ascending** by $D(d)$ and test kernel dimensions $s \in [s_{\min}, p - 1]$ (smallest $s$ = most channels $C = 2^{p-s}$ first, allowing $s_{\min} = 0$ only when a coarser pairwise tier already exists):
-   * Verify $K_{\text{ch}} = \lbrace 0, d_0, \dots, d_{2^s - 2} \rbrace$ is closed under XOR.
-   * Require $D_{\text{out,min}} \ge 1.5$ and $D_{\text{out,min}} - D_{\text{in,max}} \ge \max(1.5, 1.5 D_{\text{in,max}})$.
-   * **Coset Interval Separation:** Partition units into the $C$ cosets of $K_{\text{ch}}$ (trimming 10% tails when coset size $\ge 8$), let $w_{\max}$ be the maximum within-coset latency spread, sort cosets by median latency, and require strictly disjoint intervals ($\text{hi}_{i-1} < \text{lo}_i$) and median separation $\ge \max(1.5, 1.5 w_{\max})$.
-4. **Tier Promotion:** If $s = 0$ (every unit of the coarsest pairwise tier is its own distinct memory controller), promote that tier directly to `Channel / memory controller` and clear the redundant `subchannel` or `bank_group` label. This cleanly handles multi-controller LPDDR4 platforms without bank groups (e.g., Jetson TX2).
+Same-controller pairs satisfy $D(d) \approx 0$, whereas cross-controller pairs satisfy $D(d) \gg 0$. Rank diffs **ascending** by $D(d)$ and test kernel dimensions $s \in [s_{\min}, p - 1]$ (smallest $s$ = most channels $C = 2^{p-s}$ first, allowing $s_{\min} = 0$ only when a coarser pairwise tier already exists):
+
+* **GF(2) Closure:** Verify $K_{\text{ch}} = \lbrace 0, d_0, \dots, d_{2^s - 2} \rbrace$ is closed under XOR.
+* **Diff Separation:** Require $D_{\text{out,min}} \ge 1.5$ and $D_{\text{out,min}} - D_{\text{in,max}} \ge \max(1.5, 1.5 D_{\text{in,max}})$.
+* **Coset Interval Separation:** Partition units into the $C$ cosets of $K_{\text{ch}}$ (trimming 10% tails when coset size $\ge 8$), let $w_{\max}$ be the maximum within-coset latency spread, sort cosets by median latency, and require strictly disjoint intervals ($\text{hi}_{i-1} < \text{lo}_i$) and median separation $\ge \max(1.5, 1.5 w_{\max})$.
+* **Tier Promotion:** If $s = 0$ (every unit of the coarsest pairwise tier is its own distinct memory controller), promote that tier directly to `Channel / memory controller` and clear the redundant `subchannel` or `bank_group` label. This cleanly handles multi-controller LPDDR4 platforms without bank groups (e.g., Jetson TX2).
 
 ### 4.5 Top-Down Minimal-Weight Nested Basis & Map Format
 
