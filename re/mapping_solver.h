@@ -1199,8 +1199,9 @@ struct BankGroupResult {
     double out_group_max = 0.0;
     double out_group_median = 0.0;
     double pair_separation = 0.0;
-    std::vector<uint64_t> kernel;    // nonzero local bank-code XOR diffs within a bank group
-    std::vector<uint64_t> functions; // minimal-weight XOR masks spanning V_BG <= V_bank
+    std::vector<uint64_t> kernel;           // nonzero local bank-code XOR diffs within a bank group
+    std::vector<uint64_t> functions;        // minimal-weight XOR masks spanning V_BG <= V_bank
+    std::vector<uint64_t> nested_functions; // [within-BG..., BG...] nested basis spanning V_bank
 };
 
 inline double median_double(std::vector<double> values) {
@@ -1452,8 +1453,41 @@ inline BankGroupResult recover_region_bank_groups(
     }
     if (selected.size() != bg_dim) return BankGroupResult();
 
+    // Complete V_BG to a nested minimal-weight basis of V_bank ordered as
+    // [within-BG functions..., bank-group functions...] so the bank-group
+    // functions are literally the last bg_dim bank functions and each bank
+    // group forms a contiguous block of 2^r bank IDs.
+    std::vector<uint64_t> full_candidates = region.functions;
+    if (m <= 16) {
+        const size_t count = size_t(1) << m;
+        std::vector<uint64_t> combos(count, 0);
+        for (size_t i = 1; i < count; ++i)
+            combos[i] = combos[i & (i - 1)] ^ region.functions[__builtin_ctzll(i)];
+        full_candidates.assign(combos.begin() + 1, combos.end());
+    }
+    std::sort(full_candidates.begin(), full_candidates.end(), [](uint64_t a, uint64_t b) {
+        const int wa = __builtin_popcountll(a), wb = __builtin_popcountll(b);
+        return wa == wb ? a < b : wa < wb;
+    });
+
+    std::vector<uint64_t> within;
+    within.reserve(best_r);
+    for (uint64_t mask : full_candidates) {
+        if (span.add(mask)) {
+            within.push_back(mask);
+            if (within.size() == best_r) break;
+        }
+    }
+    if (within.size() != best_r) return BankGroupResult();
+
+    std::vector<uint64_t> nested;
+    nested.reserve(m);
+    nested.insert(nested.end(), within.begin(), within.end());
+    nested.insert(nested.end(), selected.begin(), selected.end());
+
     best.kernel = std::move(best_kernel);
     best.functions = std::move(selected);
+    best.nested_functions = std::move(nested);
     return best;
 }
 
@@ -1465,7 +1499,10 @@ inline std::vector<BankGroupResult> recover_bank_groups(
     results.reserve(regions.size());
     for (auto& region : regions) {
         BankGroupResult res = recover_region_bank_groups(banks, region, timings, options);
-        if (res.found) region.bank_group_functions = res.functions;
+        if (res.found) {
+            region.functions = res.nested_functions;
+            region.bank_group_bits = res.functions.size();
+        }
         results.push_back(std::move(res));
     }
     return results;

@@ -507,61 +507,73 @@ int main() {
         assert(median_threshold({}) == 0);
     }
 
-    // Bank-group format, lookup, and GF(2) subspace recovery tests.
+    // Bank-group format, lookup, and GF(2) subspace recovery tests (nested representation).
     {
         // Format round-trip (flat and sectioned) and invalid syntax rejection.
+        // 2 bank-within-BG functions + 2 bank_group functions = 4 total bank functions (16 banks, 4 BGs).
         std::istringstream flat_bg(
-            "6 14\n15 19\n16 20\n17 21\n"
+            "16 20\n17 21\n"
             "bank_group 6 14\nbank_group 15 19\n");
         const auto parsed_bg = read_map(flat_bg);
         assert(parsed_bg.size() == 1 && parsed_bg[0].functions.size() == 4 &&
-               parsed_bg[0].bank_group_functions.size() == 2);
+               parsed_bg[0].bank_group_bits == 2);
         assert(has_bank_groups(parsed_bg));
-        assert(parsed_bg[0].bank_group_count() == 4);
-        assert(bank_group_id(parsed_bg, 0) == 0);
-        assert(bank_group_id(parsed_bg, 1ULL << 16) == 0); // differs only in bank-in-BG bit
-        assert(bank_group_id(parsed_bg, 1ULL << 14) != bank_group_id(parsed_bg, 0));
+        assert(parsed_bg[0].bank_count() == 16 && parsed_bg[0].bank_group_count() == 4);
+        assert(bank_id(parsed_bg, 0) == 0 && bank_group_id(parsed_bg, 0) == 0);
+        // Flipping bank-in-BG bit 16 changes bank_id (0 -> 1) while keeping bank_group_id == bank_id >> 2.
+        assert(bank_id(parsed_bg, 1ULL << 16) == 1 && bank_group_id(parsed_bg, 1ULL << 16) == 0);
+        // Flipping BG bit 14 advances bank_id by 4 (0 -> 4) and bank_group_id by 1 (0 -> 1).
+        assert(bank_id(parsed_bg, 1ULL << 14) == 4 && bank_group_id(parsed_bg, 1ULL << 14) == 1);
         {
             std::ostringstream out;
             write_map(out, parsed_bg, false);
             std::istringstream in(out.str());
             const auto rt = read_map(in);
             assert(rt.size() == 1 && rt[0].functions == parsed_bg[0].functions &&
-                   rt[0].bank_group_functions == parsed_bg[0].bank_group_functions);
+                   rt[0].bank_group_bits == parsed_bg[0].bank_group_bits);
         }
 
         // Mixed multi-region map (one region with BG, one without).
         std::istringstream mixed_bg(
-            "[0x0-0xfff]\n6\n7\n8\nbank_group 6\n"
+            "[0x0-0xfff]\n7\n8\nbank_group 6\n"
             "\n[0x1000-0x1fff]\n6\n7\n");
         const auto mixed_bg_map = read_map(mixed_bg);
         uint64_t bg_val = 99;
+        assert(mixed_bg_map[0].functions.size() == 3 && mixed_bg_map[0].bank_group_bits == 1);
         assert(try_bank_group_id(mixed_bg_map, 0x40, bg_val) && bg_val == 1);
+        assert(bank_id(mixed_bg_map, 0x40) == 4); // BG 1 -> banks [4, 5, 6, 7]
         assert(!try_bank_group_id(mixed_bg_map, 0x1040, bg_val));
         must_fail([&] { bank_group_id(mixed_bg_map, 0x1040); });
 
         for (const auto& bad_text : {
                  "bank_group 6\n7\n8\n",
-                 "6\nbank_group 6\n7\n",
-                 "6\n7\nbank_group 6\nbank_group 7\n",
+                 "6\nbank_group 7\n8\n",
+                 "bank_group 6\nbank_group 7\n",
                  "6\n7\nbank_group\n",
-                 "[0x0-0xfff]\n6\n7\nbank_group 6\nselector 0 8\n"}) {
+                 "[0x0-0xfff]\n6\nbank_group 7\nselector 0 8\n"}) {
             must_fail([&] { std::istringstream bad(bad_text); read_map(bad); });
         }
 
-        // Helper: verify recovered BG partition matches ground-truth BG functions.
+        // Helper: verify recovered nested BG partition matches ground-truth BG functions
+        // AND bank_id / banks_per_group == bank_group_id for every bank.
         auto verify_bg_partition = [](const BankSets& sets, const std::vector<Region>& truth,
-                                      const std::vector<Region>& recovered) {
+                                      const std::vector<Region>& recovered, size_t banks_per_group) {
+            verify(sets, recovered);
             std::map<uint64_t, uint64_t> truth_to_rec, rec_to_truth;
             for (const auto& bank : sets) {
                 const uint64_t a = bank.front();
                 const uint64_t tb = bank_group_id(truth, a);
                 const uint64_t rb = bank_group_id(recovered, a);
+                const uint64_t bid = bank_id(recovered, a);
+                assert(bid / banks_per_group == rb);
                 if (truth_to_rec.count(tb)) assert(truth_to_rec[tb] == rb);
                 else truth_to_rec[tb] = rb;
                 if (rec_to_truth.count(rb)) assert(rec_to_truth[rb] == tb);
                 else rec_to_truth[rb] = tb;
-                for (auto pa : bank) assert(bank_group_id(recovered, pa) == rb);
+                for (auto pa : bank) {
+                    assert(bank_group_id(recovered, pa) == rb);
+                    assert(bank_id(recovered, pa) == bid);
+                }
             }
         };
 
@@ -570,23 +582,17 @@ int main() {
         //    noise, and 3% cache-conflict outliers.
         Region orin;
         orin.last = (1ULL << 34) - 1;
+        // Nested ground truth: 2 bank-within-BG functions followed by 5 BG functions.
         orin.functions = {
             bits({11, 17, 19, 25, 27, 28, 31}),
             bits({9, 12, 22, 23, 24, 31, 33}),
-            bits({10, 17, 21, 27, 29, 32, 33}),
-            bits({10, 11, 15, 20, 21, 22, 24, 29}),
-            bits({13, 14, 16, 20, 24, 27, 30, 33}),
-            bits({9, 12, 16, 17, 20, 21, 24, 26, 27}),
-            bits({10, 14, 15, 17, 18, 24, 25, 26, 27}),
-        };
-        // True 5D BG subspace (orthogonal to kernel {0x35, 0x4a, 0x7f}).
-        orin.bank_group_functions = {
             bits({9, 12, 15, 19, 20, 23, 25, 28, 32}),
             bits({11, 15, 16, 21, 23, 24, 26, 31, 32}),
             bits({9, 12, 13, 14, 17, 21, 26, 30, 33}),
             bits({9, 10, 12, 16, 20, 24, 26, 29, 32, 33}),
             bits({11, 14, 17, 18, 20, 21, 22, 25, 26, 27, 29}),
         };
+        orin.bank_group_bits = 5;
         const auto orin_sets = samples({orin}, 24, 7777);
         auto orin_rec = recover(orin_sets, {}, uniform);
         assert(orin_rec.size() == 1 && orin_rec[0].functions.size() == 7);
@@ -621,8 +627,8 @@ int main() {
         const auto orin_bg_res = recover_bank_groups(orin_sets, orin_rec, orin_timings);
         assert(orin_bg_res.size() == 1 && orin_bg_res[0].found);
         assert(orin_bg_res[0].banks_per_group == 4 && orin_bg_res[0].bank_groups == 32);
-        assert(orin_rec[0].bank_group_functions.size() == 5);
-        verify_bg_partition(orin_sets, {orin}, orin_rec);
+        assert(orin_rec[0].functions.size() == 7 && orin_rec[0].bank_group_bits == 5);
+        verify_bg_partition(orin_sets, {orin}, orin_rec, 4);
 
         // 2. Sparse anchor-only matrix (24 anchors out of 128 banks) still recovers exact BGs.
         auto orin_rec_sparse = recover(orin_sets, {}, uniform);
@@ -636,11 +642,12 @@ int main() {
         }
         const auto sparse_res = recover_bank_groups(orin_sets, orin_rec_sparse, sparse_timings);
         assert(sparse_res.size() == 1 && sparse_res[0].found && sparse_res[0].bank_groups == 32);
-        verify_bg_partition(orin_sets, {orin}, orin_rec_sparse);
+        verify_bg_partition(orin_sets, {orin}, orin_rec_sparse, 4);
 
         // 3. 3-channel interleaved DDR4/5 region with 4 BGs/channel (12 bank groups total).
         Region x99_bg = x99_3ch;
-        x99_bg.bank_group_functions = {bits({6, 20}), bits({17, 21})};
+        x99_bg.functions = {bits({18, 22}), bits({19, 23}), bits({6, 20}), bits({17, 21})};
+        x99_bg.bank_group_bits = 2;
         auto x99_rec_bg = recover(x99_sets, {}, uniform);
         const size_t NB3 = x99_sets.size();
         std::vector<std::vector<double>> t3(NB3, std::vector<double>(NB3, 0.0));
@@ -655,13 +662,14 @@ int main() {
         const auto bg3_res = recover_bank_groups(x99_sets, x99_rec_bg, t3);
         assert(bg3_res.size() == 1 && bg3_res[0].found);
         assert(bg3_res[0].banks_per_group == 4 && bg3_res[0].bank_groups == 12);
+        assert(x99_rec_bg[0].functions.size() == 4 && x99_rec_bg[0].bank_group_bits == 2);
         assert(x99_rec_bg[0].bank_group_count() == 12);
-        verify_bg_partition(x99_sets, {x99_bg}, x99_rec_bg);
+        verify_bg_partition(x99_sets, {x99_bg}, x99_rec_bg, 4);
         {
             std::ostringstream out;
             write_map(out, x99_rec_bg, true);
             std::istringstream in(out.str());
-            verify_bg_partition(x99_sets, {x99_bg}, read_map(in));
+            verify_bg_partition(x99_sets, {x99_bg}, read_map(in), 4);
         }
 
         // 4. Negative tests: pure noise, controller-only skew, and random spikes must not trigger.

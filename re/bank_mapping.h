@@ -51,7 +51,11 @@ struct Region {
     Interleave interleave;
     std::vector<Selector> selectors;
     std::vector<uint64_t> functions;
-    std::vector<uint64_t> bank_group_functions;
+    // Nested bank-group representation: when > 0, the last bank_group_bits
+    // entries of `functions` are the bank-group XOR functions and the first
+    // (functions.size() - bank_group_bits) entries select banks within a group,
+    // so bank_group_color(a) == color(a) >> (functions.size() - bank_group_bits).
+    size_t bank_group_bits = 0;
 
     bool contains(uint64_t address) const {
         if (address < first || address > last) return false;
@@ -86,11 +90,13 @@ struct Region {
         return result;
     }
 
-    bool has_bank_groups() const { return !bank_group_functions.empty(); }
+    bool has_bank_groups() const {
+        return bank_group_bits > 0 && bank_group_bits < functions.size();
+    }
 
     uint64_t bank_group_count() const {
-        if (bank_group_functions.empty()) return 0;
-        const uint64_t local = 1ULL << bank_group_functions.size();
+        if (!has_bank_groups()) return 0;
+        const uint64_t local = 1ULL << bank_group_bits;
         if (interleave.enabled() && !interleave.has_channel) {
             if (local > UINT64_MAX / interleave.ways)
                 throw std::runtime_error("bank-group code space exceeds 64 bits");
@@ -100,14 +106,15 @@ struct Region {
     }
 
     uint64_t bank_group_color(uint64_t address) const {
-        if (bank_group_functions.empty())
+        if (!has_bank_groups())
             throw std::runtime_error("region has no bank-group functions");
+        const size_t within_bits = functions.size() - bank_group_bits;
         const uint64_t target = interleave.transform(address);
         uint64_t result = 0;
-        for (size_t i = 0; i < bank_group_functions.size(); ++i)
-            result |= uint64_t(parity(target & bank_group_functions[i])) << i;
+        for (size_t i = 0; i < bank_group_bits; ++i)
+            result |= uint64_t(parity(target & functions[within_bits + i])) << i;
         if (interleave.enabled() && !interleave.has_channel)
-            result += interleave.channel_of(address) * (1ULL << bank_group_functions.size());
+            result += interleave.channel_of(address) * (1ULL << bank_group_bits);
         return result;
     }
 };
@@ -212,8 +219,7 @@ inline std::vector<Region> read_map(std::istream& input) {
                     regions.back().interleave.has_channel = true;
                     regions.back().interleave.channel = ch;
                 } else if (keyword == "selector") {
-                    if (!sectioned || !regions.back().functions.empty() ||
-                        !regions.back().bank_group_functions.empty())
+                    if (!sectioned || !regions.back().functions.empty())
                         throw std::runtime_error("selectors must follow a region header and precede functions");
                     std::string value;
                     if (!(tokens >> value) || (value != "0" && value != "1"))
@@ -221,12 +227,13 @@ inline std::vector<Region> read_map(std::istream& input) {
                     regions.back().selectors.push_back(Selector{read_mask(tokens), unsigned(value == "1")});
                 } else if (keyword == "bank_group") {
                     if (regions.back().functions.empty())
-                        throw std::runtime_error("bank_group functions must follow bank functions");
-                    regions.back().bank_group_functions.push_back(read_mask(tokens));
-                    if (regions.back().bank_group_functions.size() > 63)
-                        throw std::runtime_error("at most 63 bank-group functions are supported per region");
+                        throw std::runtime_error("bank_group functions must follow at least one bank function");
+                    regions.back().functions.push_back(read_mask(tokens));
+                    ++regions.back().bank_group_bits;
+                    if (regions.back().functions.size() > 63)
+                        throw std::runtime_error("at most 63 output functions are supported per region");
                 } else {
-                    if (!regions.back().bank_group_functions.empty())
+                    if (regions.back().bank_group_bits > 0)
                         throw std::runtime_error("bank functions must precede bank_group functions");
                     std::istringstream bits(line);
                     regions.back().functions.push_back(read_mask(bits));
@@ -242,8 +249,8 @@ inline std::vector<Region> read_map(std::istream& input) {
     if (regions.empty()) throw std::runtime_error("empty bank map");
     for (const auto& region : regions) {
         if (region.functions.empty()) throw std::runtime_error("region has no bank functions");
-        if (region.bank_group_functions.size() >= region.functions.size())
-            throw std::runtime_error("region has at least as many bank_group functions as bank functions");
+        if (region.bank_group_bits >= region.functions.size())
+            throw std::runtime_error("region has no non-bank-group bank functions");
     }
     return regions;
 }
@@ -256,7 +263,6 @@ inline void write_mask(std::ostream& output, uint64_t mask) {
         output << bit;
         first = false;
     }
-    output << '\n';
 }
 
 inline void write_map(std::ostream& output, const std::vector<Region>& regions, bool sectioned) {
@@ -275,12 +281,16 @@ inline void write_map(std::ostream& output, const std::vector<Region>& regions, 
             for (const auto& selector : region.selectors) {
                 output << "selector " << selector.value << ' ';
                 write_mask(output, selector.mask);
+                output << '\n';
             }
         }
-        for (auto function : region.functions) write_mask(output, function);
-        for (auto bg_function : region.bank_group_functions) {
-            output << "bank_group ";
-            write_mask(output, bg_function);
+        if (region.bank_group_bits >= region.functions.size() && region.bank_group_bits > 0)
+            throw std::runtime_error("invalid bank_group_bits in region");
+        const size_t within_bits = region.functions.size() - region.bank_group_bits;
+        for (size_t j = 0; j < region.functions.size(); ++j) {
+            write_mask(output, region.functions[j]);
+            if (j >= within_bits) output << " (bank_group)";
+            output << '\n';
         }
     }
 }
