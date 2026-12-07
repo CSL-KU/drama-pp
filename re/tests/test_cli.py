@@ -237,6 +237,21 @@ class CliTests(unittest.TestCase):
                 "0x0 0 N/A N/A N/A",
             )
 
+    def test_row_size_cli(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = pathlib.Path(directory)
+            # Help exits 0 and prints usage.
+            help_res = self.run_cli("row_size", "-h")
+            self.assertIn("row-buffer", help_res.stderr)
+            # Invalid arguments fail cleanly.
+            self.run_cli("row_size", "-t", "0", ok=False)
+            self.run_cli("row_size", "-w", "3", ok=False)
+            self.run_cli("row_size", "-l", "48", ok=False)
+            self.run_cli("row_size", "-m", directory / "missing.txt", ok=False)
+            bad_map = directory / "bad_map.txt"
+            bad_map.write_text("64\n")
+            self.run_cli("row_size", "-m", bad_map, ok=False)
+
 
 if __name__ == "__main__":
     unittest.main()
