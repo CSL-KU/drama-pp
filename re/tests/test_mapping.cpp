@@ -1081,6 +1081,55 @@ int main() {
         const auto m48 = count_mismatches(noisy_48, noisy_map_48);
         assert(m48.first == 2);
         verify_predictions(truth_48, sets_48, noisy_map_48);
+
+        // Cross-region channel detection on the 3-region 1R+2R map:
+        // Ch0 R0 and Ch0 R1 share controller latency (~2400), Ch1 R0 is separated (~2480).
+        std::mt19937_64 hrng(480048);
+        std::normal_distribution<double> hnoise(0.0, 2.0);
+        const std::vector<std::vector<double>> empty_timings(48, std::vector<double>(48, 0.0));
+        std::vector<std::vector<double>> lats_ch(48, std::vector<double>(1, 0.0));
+        std::vector<std::vector<double>> lats_eq(48, std::vector<double>(1, 0.0));
+        for (size_t i = 0; i < 48; ++i) {
+            const uint64_t a = sets_48[i].front();
+            const uint64_t ch = (a >> 8) & 1;
+            lats_ch[i][0] = (ch == 0 ? 2400.0 : 2480.0) + hnoise(hrng);
+            lats_eq[i][0] = 2400.0 + hnoise(hrng);
+        }
+        auto map_48_ch = map_48;
+        const auto h48 = recover_hierarchy(sets_48, map_48_ch, empty_timings,
+                                           BankGroupOptions(), nullptr, &lats_ch);
+        assert(h48.size() == 3);
+        for (size_t r = 0; r < 3; ++r) {
+            assert(h48[r].region_channel_found && h48[r].channel_found && h48[r].channels == 2);
+            assert(map_48_ch[r].has_region_channel);
+        }
+        // Region 0 and Region 1 share Channel 0; Region 2 is Channel 1.
+        assert(map_48_ch[0].region_channel == map_48_ch[1].region_channel);
+        assert(map_48_ch[0].region_channel != map_48_ch[2].region_channel);
+        {
+            std::ostringstream out;
+            write_map(out, map_48_ch, true);
+            const std::string text = out.str();
+            assert(text.find("# Channel / memory controller 0") != std::string::npos);
+            assert(text.find("# Channel / memory controller 1") != std::string::npos);
+            std::istringstream in(text);
+            const auto rt = read_map(in);
+            assert(rt.size() == 3);
+            assert(rt[0].has_region_channel && rt[1].has_region_channel && rt[2].has_region_channel);
+            assert(rt[0].region_channel == 0 && rt[1].region_channel == 0 && rt[2].region_channel == 1);
+            for (const auto& bank : sets_48) {
+                const uint64_t a = bank.front();
+                const uint64_t expected_ch = (a >> 8) & 1;
+                assert(channel_id(rt, a) == expected_ch);
+            }
+        }
+        // Negative test: identical latency across all 3 regions emits no channel labels.
+        auto map_48_eq = map_48;
+        const auto h48_eq = recover_hierarchy(sets_48, map_48_eq, empty_timings,
+                                              BankGroupOptions(), nullptr, &lats_eq);
+        for (size_t r = 0; r < 3; ++r) {
+            assert(!h48_eq[r].region_channel_found && !map_48_eq[r].has_region_channel);
+        }
     }
 
     std::cout << "Mapping solver and format tests passed\n";
