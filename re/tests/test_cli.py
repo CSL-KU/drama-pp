@@ -237,36 +237,6 @@ class CliTests(unittest.TestCase):
                 "0x0 0 N/A N/A N/A",
             )
 
-            # Region-level `# Channel / memory controller N` comments (e.g. 1R+2R 48-bank map).
-            reg_ch = directory / "reg_ch.txt"
-            reg_ch.write_text(
-                "[0x1000000-0x23fffffff]\n"
-                "# Channel / memory controller 0\n"
-                "selector 0 8\n14\n15\n16\n17\n\n"
-                "[0x240000000-0x42fffffff]\n"
-                "# Channel / memory controller 0\n"
-                "selector 0 8\n14\n15\n16\n17\n\n"
-                "[0x1000000-0x42fffffff]\n"
-                "# Channel / memory controller 1\n"
-                "selector 1 8\n14\n15\n16\n17\n"
-            )
-            self.assertEqual(
-                self.run_cli("bank_id", "-H", reg_ch, "0x2000000").stdout.split(),
-                ["0x2000000", "0", "N/A", "N/A", "0"],
-            )
-            self.assertEqual(
-                self.run_cli("bank_id", "-H", reg_ch, "0x240000000").stdout.split(),
-                ["0x240000000", "16", "N/A", "N/A", "0"],
-            )
-            self.assertEqual(
-                self.run_cli("bank_id", "-H", reg_ch, "0x2000100").stdout.split(),
-                ["0x2000100", "32", "N/A", "N/A", "1"],
-            )
-            self.assertEqual(
-                self.run_cli("bank_id", "-H", reg_ch, "0x240000100").stdout.split(),
-                ["0x240000100", "32", "N/A", "N/A", "1"],
-            )
-
     def test_row_size_cli(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = pathlib.Path(directory)

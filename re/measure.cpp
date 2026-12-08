@@ -615,13 +615,7 @@ static int solve_mapping(const drama::BankSets& banks,
                            r, (unsigned long long)h.subchannels,
                            h.groups_per_subchannel, h.subchannel_delta, h.subchannel_out_max);
                 }
-                if (h.region_channel_found) {
-                    printf("Region %zu: channel / memory controller %llu of %llu "
-                           "(cross-region min gap %.1f, within-channel spread %.1f)\n",
-                           r, (unsigned long long)h.region_channel_id,
-                           (unsigned long long)h.channels,
-                           h.channel_min_gap, h.channel_within_spread);
-                } else if (h.channel_found) {
+                if (h.channel_found) {
                     printf("Region %zu: detected %llu channels / memory controllers "
                            "(min controller gap %.1f, within-controller spread %.1f)\n",
                            r, (unsigned long long)h.channels,
@@ -1008,13 +1002,7 @@ int main(int argc, char *argv[]) {
                        r, (unsigned long long)h.subchannels,
                        h.groups_per_subchannel, h.subchannel_delta, h.subchannel_out_max);
             }
-            if (h.region_channel_found) {
-                printf("Region %zu: channel / memory controller %llu of %llu "
-                       "(cross-region min gap %.1f, within-channel spread %.1f)\n",
-                       r, (unsigned long long)h.region_channel_id,
-                       (unsigned long long)h.channels,
-                       h.channel_min_gap, h.channel_within_spread);
-            } else if (h.channel_found) {
+            if (h.channel_found) {
                 printf("Region %zu: detected %llu channels / memory controllers "
                        "(min controller gap %.1f, within-controller spread %.1f)\n",
                        r, (unsigned long long)h.channels,

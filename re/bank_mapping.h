@@ -59,10 +59,6 @@ struct Region {
     size_t bank_group_bits = 0;
     size_t subchannel_bits = 0;
     size_t channel_bits = 0;
-    // Cross-region channel assignment when channels are partitioned into
-    // separate selector/range regions (serialized as `# Channel / memory controller N`).
-    bool has_region_channel = false;
-    uint64_t region_channel = 0;
 
     bool contains(uint64_t address) const {
         if (address < first || address > last) return false;
@@ -148,22 +144,17 @@ struct Region {
 
     bool has_channels() const {
         return (channel_bits > 0 && channel_bits < functions.size()) ||
-               (interleave.enabled() && !interleave.has_channel) ||
-               has_region_channel;
+               (interleave.enabled() && !interleave.has_channel);
     }
 
     uint64_t channel_count() const {
         if (!has_channels()) return 0;
-        if (channel_bits == 0 && !(interleave.enabled() && !interleave.has_channel) && has_region_channel)
-            return 1;
         return suffix_count(channel_bits, "channel");
     }
 
     uint64_t channel_color(uint64_t address) const {
         if (!has_channels())
             throw std::runtime_error("region has no channel functions");
-        if (channel_bits == 0 && !(interleave.enabled() && !interleave.has_channel) && has_region_channel)
-            return region_channel;
         return suffix_color(address, channel_bits);
     }
 };
@@ -234,32 +225,6 @@ inline std::vector<Region> read_map(std::istream& input) {
         const std::string trimmed_raw = trim(raw_line);
         if (!trimmed_raw.empty() && trimmed_raw[0] == '#') {
             const std::string comment = trim(trimmed_raw.substr(1));
-            // Region-level channel annotation: `# Channel / memory controller N` or `# Channel N`
-            // (distinct from section headers like `# Channel / memory controller (1 bit)`).
-            std::string ch_suffix;
-            if (starts_with(comment, "Channel / memory controller "))
-                ch_suffix = trim(comment.substr(28));
-            else if (starts_with(comment, "Channel "))
-                ch_suffix = trim(comment.substr(8));
-            if (!ch_suffix.empty() && ch_suffix[0] >= '0' && ch_suffix[0] <= '9') {
-                size_t used = 0;
-                uint64_t ch_id = 0;
-                bool parsed = false;
-                try {
-                    ch_id = std::stoull(ch_suffix, &used, 10);
-                    parsed = (used == ch_suffix.size());
-                } catch (const std::exception&) {
-                    parsed = false;
-                }
-                if (parsed) {
-                    if (!sectioned || regions.empty())
-                        throw std::runtime_error("map line " + std::to_string(line_number) +
-                                                 ": region channel comment must follow a region header");
-                    regions.back().has_region_channel = true;
-                    regions.back().region_channel = ch_id;
-                    continue;
-                }
-            }
             Tier next_tier = Tier::None;
             if (starts_with(comment, "Bank-within-")) next_tier = Tier::Bank;
             else if (starts_with(comment, "BG-within-") || starts_with(comment, "Bank-group"))
@@ -403,10 +368,6 @@ inline void write_map(std::ostream& output, const std::vector<Region>& regions, 
         if (sectioned) {
             if (i) output << '\n';
             output << "[0x" << std::hex << region.first << "-0x" << region.last << "]\n" << std::dec;
-            if (region.has_region_channel && region.channel_bits == 0 &&
-                !(region.interleave.enabled() && !region.interleave.has_channel)) {
-                output << "# Channel / memory controller " << region.region_channel << '\n';
-            }
             if (region.interleave.enabled()) {
                 output << "interleave " << region.interleave.ways << ' '
                        << region.interleave.shift << " 0x" << std::hex
@@ -580,19 +541,13 @@ inline bool try_channel_id(const std::vector<Region>& regions, uint64_t address,
     bool matched = false;
     bool has_ch = false;
     for (const auto& region : regions) {
-        const bool is_direct_region_ch =
-            region.has_region_channel && region.channel_bits == 0 &&
-            !(region.interleave.enabled() && !region.interleave.has_channel);
-        const uint64_t count = is_direct_region_ch ? 0 : region.channel_count();
+        const uint64_t count = region.channel_count();
         if (offset > UINT64_MAX - count)
             throw std::runtime_error("channel code space exceeds 64 bits");
         if (region.contains(address)) {
             if (matched) throw std::runtime_error("physical address matches overlapping regions");
             matched = true;
-            if (is_direct_region_ch) {
-                has_ch = true;
-                result = region.region_channel;
-            } else if (region.has_channels()) {
+            if (region.has_channels()) {
                 has_ch = true;
                 result = offset + region.channel_color(address);
             }
