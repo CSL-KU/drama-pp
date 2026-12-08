@@ -895,5 +895,112 @@ int main() {
         }
     }
 
+    // AGX-Orin-scale 256-bank 4-level hierarchy test:
+    //   256 banks -> 64 BGs (4/BG) -> 16 subchannels (4 BG/SC) -> 8 MCs (2 SC/MC)
+    // Uses sparse Stage-A anchors + Stage-B dense 2-rep-per-BG pairs AND 2-cluster
+    // latency vectors where pairs of MCs are symmetric (indistinguishable) on Cluster 0
+    // alone, but cleanly separated on Cluster 1.
+    {
+        const uint64_t m_b0  = bits({11, 14, 20});
+        const uint64_t m_b1  = bits({12, 16, 24});
+        const uint64_t m_bg0 = bits({9, 13, 21});
+        const uint64_t m_bg1 = bits({10, 17, 25});
+        const uint64_t m_sc  = bits({15, 22, 26});
+        const uint64_t m_ch0 = bits({18, 27});
+        const uint64_t m_ch1 = bits({19, 28});
+        const uint64_t m_ch2 = bits({23, 29});
+
+        Region agx;
+        agx.first = 0x100000000ULL;
+        agx.last  = 0x47fffffffULL;
+        agx.functions = {m_b0, m_b1, m_bg0, m_bg1, m_sc, m_ch0, m_ch1, m_ch2};
+
+        const auto agx_sets = samples({agx}, 16, 777888);
+        SolverOptions agx_opt;
+        agx_opt.low = 6;
+        agx_opt.high = 35;
+        auto agx_rec = recover(agx_sets, {}, agx_opt);
+        assert(agx_rec.size() == 1 && agx_rec[0].functions.size() == 8);
+
+        const size_t NB = agx_sets.size();
+        assert(NB == 256);
+
+        // Model real AGX Orin 8-MC latency geometry: 3 MCs (MC1, MC4, MC7) sit in a
+        // tight equidistant cluster (~2371, ~2368) giving 25/28 disjoint coset pairs,
+        // while every out-of-kernel XOR diff has median D(d) >= 34 ticks.
+        const double mc_c0[8] = {2469.0, 2373.0, 2402.8, 2316.0, 2371.0, 2432.2, 2365.8, 2370.2};
+        const double mc_c1[8] = {2458.0, 2370.8, 2376.0, 2301.2, 2368.2, 2423.0, 2330.5, 2366.8};
+
+        std::mt19937_64 rng(888777);
+        std::normal_distribution<double> noise(0.0, 0.35);
+
+        std::vector<uint64_t> bg_id(NB), sc_id(NB), ch_id(NB);
+        std::vector<double> lats_1d(NB, 0.0);
+        std::vector<std::vector<double>> lats_2d(NB, std::vector<double>(2, 0.0));
+        std::map<uint64_t, std::vector<size_t>> by_bg;
+        for (size_t i = 0; i < NB; ++i) {
+            const uint64_t a = agx_sets[i].front();
+            ch_id[i] = parity(a & m_ch0) | (parity(a & m_ch1) << 1) | (parity(a & m_ch2) << 2);
+            sc_id[i] = (ch_id[i] << 1) | parity(a & m_sc);
+            bg_id[i] = (sc_id[i] << 2) | parity(a & m_bg0) | (parity(a & m_bg1) << 1);
+            by_bg[bg_id[i]].push_back(i);
+            lats_1d[i] = mc_c0[ch_id[i]] + noise(rng);
+            lats_2d[i][0] = lats_1d[i];
+            lats_2d[i][1] = mc_c1[ch_id[i]] + noise(rng);
+        }
+
+        // Model realistic non-additive pairwise overlap masking: max(L_i, L_j) dominates
+        // cross-controller timings, producing positive cross-MC residuals under any
+        // global additive fit — requiring MC-scoped Level-2 sub-channel detection.
+        auto sim_pair = [&](size_t i, size_t j) -> double {
+            const double li = 0.25 * (mc_c0[ch_id[i]] - 2314.0);
+            const double lj = 0.25 * (mc_c0[ch_id[j]] - 2314.0);
+            double t = 600.0 + std::max(li, lj) + 0.15 * std::min(li, lj) + noise(rng);
+            if (bg_id[i] == bg_id[j]) t += 34.0;
+            else if (sc_id[i] == sc_id[j]) t += 4.5;
+            return t;
+        };
+
+        // Stage A (32 anchors) + Stage B (2 reps/BG dense cross-BG matrix)
+        std::vector<std::vector<double>> timings(NB, std::vector<double>(NB, 0.0));
+        for (size_t k = 0; k < 32; ++k) {
+            const size_t a = (k * NB) / 32;
+            for (size_t b = 0; b < NB; ++b) {
+                if (a == b || timings[a][b] > 0.0) continue;
+                timings[a][b] = timings[b][a] = sim_pair(a, b);
+            }
+        }
+        std::vector<size_t> reps;
+        for (const auto& kv : by_bg) {
+            for (size_t r = 0; r < 2 && r < kv.second.size(); ++r) reps.push_back(kv.second[r]);
+        }
+        for (size_t i = 0; i < reps.size(); ++i) {
+            for (size_t j = i + 1; j < reps.size(); ++j) {
+                const size_t a = reps[i], b = reps[j];
+                if (bg_id[a] == bg_id[b] || timings[a][b] > 0.0) continue;
+                timings[a][b] = timings[b][a] = sim_pair(a, b);
+            }
+        }
+
+        // 1D latency (Cluster 0 alone) still sees MC1/MC4/MC6/MC7 clustered near 2370
+        // (<= 22/28 pairs disjoint) and cannot cleanly resolve all 8 MCs, whereas 2D
+        // (Cluster 0 + Cluster 1) separates MC6 (2330.5) to reach 25/28 disjoint pairs.
+        auto rec_1d = agx_rec;
+        const auto h1 = recover_hierarchy(agx_sets, rec_1d, timings, BankGroupOptions(), &lats_1d);
+        assert(h1.size() == 1 && h1[0].bank_group.found && h1[0].bank_group.bank_groups == 64);
+
+        // 2D multi-cluster latency vectors recover all 4 levels: 64 BG -> 16 SC -> 8 MC!
+        auto rec_2d = agx_rec;
+        const auto h2 = recover_hierarchy(agx_sets, rec_2d, timings, BankGroupOptions(), nullptr, &lats_2d);
+        assert(h2.size() == 1);
+        assert(h2[0].bank_group.found && h2[0].bank_group.bank_groups == 64 &&
+               h2[0].bank_group.banks_per_group == 4);
+        assert(h2[0].subchannel_found && h2[0].subchannels == 16 &&
+               h2[0].groups_per_subchannel == 4);
+        assert(h2[0].channel_found && h2[0].channels == 8);
+        assert(rec_2d[0].bank_group_bits == 6 && rec_2d[0].subchannel_bits == 4 &&
+               rec_2d[0].channel_bits == 3);
+    }
+
     std::cout << "Mapping solver and format tests passed\n";
 }

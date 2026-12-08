@@ -20,6 +20,7 @@
 #include <math.h>
 #include <dirent.h>
 #include <fstream>
+#include <sched.h>
 #include <string>
 #include "measure.h"
 #include "mapping_solver.h"
@@ -54,6 +55,9 @@ std::vector <std::vector<addrpair>> sets;
 
 int g_pagemap_fd = -1;
 void *mapping;
+cpu_set_t g_initial_affinity;
+bool g_have_initial_affinity = false;
+bool g_user_pinned_cpu = false;
 
 // ----------------------------------------------
 const char *getCPUModel() {
@@ -262,12 +266,102 @@ void getRandomAddress(pointer *virt, pointer *phys) {
 
 static bool same_l1d_set(uint64_t pa1, uint64_t pa2);
 
-// Probe inter-bank pairwise latencies on live bank sets to detect bank groups.
-// Uses a short DVFS warmup, amplified inner loops without scaling, and the
-// minimum across multiple non-L1D-colliding address pairs per bank pair to
-// suppress L2/L3 cache-set conflicts and OS jitter.
+static std::string read_trimmed_file(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) return "";
+    std::string line;
+    std::getline(in, line);
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' '))
+        line.pop_back();
+    return line;
+}
+
+// Discover one online, affinity-allowed CPU per distinct physical cluster / LLC
+// topology domain (up to max_domains) using standard Linux sysfs topology files.
+// On single-cluster CPUs this returns 1 core (identical to 1D probing); on
+// multi-cluster / multi-CCD / multi-socket platforms it returns one vantage core
+// per cluster so symmetric memory controllers at equal distance from one cluster
+// are separated by another cluster.
+static std::vector<int> discover_cluster_cpus(size_t max_domains = 4) {
+    std::vector<int> cpus;
+    if (g_user_pinned_cpu) return cpus;
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (g_have_initial_affinity) {
+        allowed = g_initial_affinity;
+    } else if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+        return cpus;
+    }
+
+    std::set<std::string> seen_domains;
+    for (int cpu = 0; cpu < CPU_SETSIZE && cpus.size() < max_domains; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed)) continue;
+        const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+        const std::string online = read_trimmed_file(base + "/online");
+        if (online == "0") continue;
+
+        const std::string pkg = read_trimmed_file(base + "/topology/physical_package_id");
+        const std::string die = read_trimmed_file(base + "/topology/die_id");
+        const std::string cluster = read_trimmed_file(base + "/topology/cluster_id");
+
+        // Find the highest-level Data/Unified cache's shared_cpu_list (LLC domain).
+        int best_level = -1;
+        std::string llc_shared;
+        DIR* cdir = opendir((base + "/cache").c_str());
+        if (cdir) {
+            struct dirent* ent;
+            while ((ent = readdir(cdir)) != nullptr) {
+                if (strncmp(ent->d_name, "index", 5) != 0) continue;
+                const std::string cpath = base + "/cache/" + ent->d_name;
+                const std::string type = read_trimmed_file(cpath + "/type");
+                if (type != "Data" && type != "Unified") continue;
+                const std::string lvl_s = read_trimmed_file(cpath + "/level");
+                const int lvl = lvl_s.empty() ? -1 : atoi(lvl_s.c_str());
+                if (lvl > best_level) {
+                    const std::string sh = read_trimmed_file(cpath + "/shared_cpu_list");
+                    if (!sh.empty()) {
+                        best_level = lvl;
+                        llc_shared = sh;
+                    }
+                }
+            }
+            closedir(cdir);
+        }
+
+        const std::string key = pkg + "|" + die + "|" + cluster + "|" + llc_shared;
+        if (seen_domains.insert(key).second) {
+            cpus.push_back(cpu);
+        }
+    }
+    return cpus;
+}
+
+static void warmup_clocks(const std::vector<std::vector<addrpair>>& live_sets, double seconds) {
+    if (live_sets.size() < 2 || live_sets[0].empty() || live_sets[1].empty()) return;
+    struct timespec t_start, t_now;
+    clock_gettime(CLOCK_MONOTONIC, &t_start);
+    const pointer w0 = live_sets[0][0].first;
+    const pointer w1 = live_sets[1][0].first;
+    for (size_t iter = 0; iter < 5000; ++iter) {
+        getTimingUnscaled(w0, w1, 1, 100);
+        if ((iter & 31) == 31) {
+            clock_gettime(CLOCK_MONOTONIC, &t_now);
+            const double elapsed = double(t_now.tv_sec - t_start.tv_sec) +
+                                   1e-9 * double(t_now.tv_nsec - t_start.tv_nsec);
+            if (elapsed >= seconds) break;
+        }
+    }
+}
+
+// Probe inter-bank pairwise latencies on live bank sets to detect bank groups
+// and sub-channels. Probing is performed per region (avoiding wasted cross-region
+// pairs): dense all-pairs for regions with <= 128 banks, or 32 anchors per region
+// for larger regions followed by a dense Stage-B BG-representative pass when bank
+// groups are detected so Level-2 sub-channel probing has full BG-pair SNR.
 static std::vector<std::vector<double>> probe_bank_groups(
-    const std::vector<std::vector<addrpair>>& live_sets) {
+    const std::vector<std::vector<addrpair>>& live_sets,
+    const drama::BankSets& banks,
+    const std::vector<drama::Region>& regions) {
     const size_t n = live_sets.size();
     std::vector<std::vector<double>> timings(n, std::vector<double>(n, 0.0));
     if (n < 4) return timings;
@@ -277,21 +371,7 @@ static std::vector<std::vector<double>> probe_bank_groups(
     const size_t pairs_per_bank = 3;
 
     // Warm up CPU/memory clocks for ~250ms so DVFS settles before probing.
-    if (!live_sets[0].empty() && !live_sets[1].empty()) {
-        struct timespec t_start, t_now;
-        clock_gettime(CLOCK_MONOTONIC, &t_start);
-        const pointer w0 = live_sets[0][0].first;
-        const pointer w1 = live_sets[1][0].first;
-        for (size_t iter = 0; iter < 5000; ++iter) {
-            getTimingUnscaled(w0, w1, 1, 100);
-            if ((iter & 31) == 31) {
-                clock_gettime(CLOCK_MONOTONIC, &t_now);
-                const double elapsed = double(t_now.tv_sec - t_start.tv_sec) +
-                                       1e-9 * double(t_now.tv_nsec - t_start.tv_nsec);
-                if (elapsed >= 0.25) break;
-            }
-        }
-    }
+    warmup_clocks(live_sets, 0.25);
 
     auto measure_banks = [&](size_t a, size_t b) -> double {
         const auto& sa = live_sets[a];
@@ -318,56 +398,157 @@ static std::vector<std::vector<double>> probe_bank_groups(
         return (best == UINT64_MAX) ? 0.0 : double(best);
     };
 
-    if (n <= 128) {
-        logInfo("Probing %zu x %zu inter-bank timings for bank-group detection (inner=%zu)...\n",
-                n, n, bg_inner);
-        for (size_t a = 0; a < n; ++a) {
-            for (size_t b = a + 1; b < n; ++b) {
-                const double t = measure_banks(a, b);
-                timings[a][b] = timings[b][a] = t;
+    // Group bank indices by recovered region so we never waste probes across regions.
+    std::vector<std::vector<size_t>> region_banks(regions.size());
+    for (size_t r = 0; r < regions.size(); ++r) {
+        for (size_t i = 0; i < banks.size(); ++i) {
+            size_t hits = 0;
+            for (auto a : banks[i]) if (regions[r].contains(a)) ++hits;
+            if (hits * 2 > banks[i].size()) region_banks[r].push_back(i);
+        }
+    }
+
+    // Stage A: Per-region pairwise probe (dense for <= 128 banks, 32 anchors/region for > 128).
+    std::vector<bool> sparse_region(regions.size(), false);
+    for (size_t r = 0; r < regions.size(); ++r) {
+        const auto& rb = region_banks[r];
+        const size_t nr = rb.size();
+        if (nr < 4) continue;
+        if (nr <= 128) {
+            logInfo("Region %zu: probing %zu x %zu inter-bank timings (inner=%zu)...\n",
+                    r, nr, nr, bg_inner);
+            for (size_t a = 0; a < nr; ++a) {
+                for (size_t b = a + 1; b < nr; ++b) {
+                    const size_t ia = rb[a], ib = rb[b];
+                    if (timings[ia][ib] > 0.0) continue;
+                    const double t = measure_banks(ia, ib);
+                    timings[ia][ib] = timings[ib][ia] = t;
+                }
+            }
+        } else {
+            sparse_region[r] = true;
+            const size_t anchors = 32;
+            logInfo("Region %zu: probing %zu anchor banks against %zu banks (inner=%zu)...\n",
+                    r, anchors, nr, bg_inner);
+            for (size_t k = 0; k < anchors; ++k) {
+                const size_t ia = rb[(k * nr) / anchors];
+                for (size_t b = 0; b < nr; ++b) {
+                    const size_t ib = rb[b];
+                    if (ia == ib || timings[ia][ib] > 0.0) continue;
+                    const double t = measure_banks(ia, ib);
+                    timings[ia][ib] = timings[ib][ia] = t;
+                }
             }
         }
-    } else {
-        // For very large bank counts, probe evenly spaced anchor banks against all banks.
-        const size_t anchors = 32;
-        logInfo("Probing %zu anchor banks against %zu banks for bank-group detection (inner=%zu)...\n",
-                anchors, n, bg_inner);
-        for (size_t k = 0; k < anchors; ++k) {
-            const size_t a = (k * n) / anchors;
-            for (size_t b = 0; b < n; ++b) {
-                if (a == b || timings[a][b] > 0.0) continue;
-                const double t = measure_banks(a, b);
-                timings[a][b] = timings[b][a] = t;
+    }
+
+    // Stage B: For large (> 128 bank) sparse regions where Stage A recovered bank
+    // groups, run a fast dense BG-representative pass (2 banks per BG across all
+    // cross-BG pairs) so Level-2 sub-channel detection has full SNR and unbiased
+    // per-bank baselines.
+    bool any_sparse = false;
+    for (bool s : sparse_region) if (s) any_sparse = true;
+    if (any_sparse) {
+        auto stage1_regions = regions;
+        const auto bg_res = drama::recover_bank_groups(banks, stage1_regions, timings);
+        for (size_t r = 0; r < regions.size(); ++r) {
+            if (!sparse_region[r] || !bg_res[r].found) continue;
+            const auto& reg = stage1_regions[r];
+            const size_t m = reg.functions.size();
+            const size_t within_bits = m - reg.bank_group_bits;
+            const size_t reps_per_bg = (bg_res[r].bank_groups <= 64) ? 2 : 1;
+
+            // Collect up to reps_per_bg representative banks per (channel, bg_code).
+            std::map<std::pair<uint64_t, uint64_t>, std::vector<size_t>> by_bg;
+            for (size_t idx : region_banks[r]) {
+                uint64_t pa = 0;
+                for (auto a : banks[idx]) if (reg.contains(a)) { pa = a; break; }
+                const uint64_t ch = (reg.interleave.enabled() && !reg.interleave.has_channel)
+                                        ? reg.interleave.channel_of(pa) : 0;
+                const uint64_t target = reg.interleave.transform(pa);
+                const uint64_t local_code = drama::eval_masks(target, reg.functions);
+                const uint64_t bg_code = local_code >> within_bits;
+                auto& vec = by_bg[std::make_pair(ch, bg_code)];
+                if (vec.size() < reps_per_bg) vec.push_back(idx);
+            }
+
+            if (by_bg.size() < 4 || by_bg.size() > 128) continue;
+            std::vector<std::pair<std::pair<uint64_t, uint64_t>, size_t>> reps;
+            for (const auto& kv : by_bg)
+                for (size_t idx : kv.second) reps.push_back(std::make_pair(kv.first, idx));
+
+            logInfo("Region %zu: dense sub-channel probe (%zu reps across %zu bank groups, inner=%zu)...\n",
+                    r, reps.size(), by_bg.size(), bg_inner);
+            for (size_t a = 0; a < reps.size(); ++a) {
+                for (size_t b = a + 1; b < reps.size(); ++b) {
+                    if (reps[a].first.first != reps[b].first.first) continue; // same interleave ch
+                    if (reps[a].first.second == reps[b].first.second) continue; // skip same BG
+                    const size_t ia = reps[a].second, ib = reps[b].second;
+                    if (timings[ia][ib] > 0.0) continue;
+                    const double t = measure_banks(ia, ib);
+                    timings[ia][ib] = timings[ib][ia] = t;
+                }
             }
         }
     }
     return timings;
 }
 
-// Probe per-bank serialized single-address latencies (called right after
-// probe_bank_groups while clocks are warm) to cleanly resolve distinct
-// memory-controller / channel latency domains.
-static std::vector<double> probe_bank_latencies(
+// Probe per-bank serialized single-address latencies across one representative
+// CPU per distinct topology cluster/LLC domain (automatically falls back to a
+// single-core 1D vector on single-cluster systems, and restores original affinity).
+static std::vector<std::vector<double>> probe_bank_latencies_multi(
     const std::vector<std::vector<addrpair>>& live_sets) {
     const size_t n = live_sets.size();
-    std::vector<double> latencies(n, 0.0);
     const size_t lat_inner = std::max<size_t>(num_reads_inner, 200);
     const size_t lat_outer = 2;
     const size_t samples_per_bank = 3;
 
-    for (size_t a = 0; a < n; ++a) {
-        const auto& sa = live_sets[a];
-        if (sa.empty()) continue;
-        const size_t cnt = std::min(samples_per_bank, sa.size());
-        std::vector<double> vals;
-        vals.reserve(cnt);
-        for (size_t k = 0; k < cnt; ++k) {
-            const size_t idx = (k * sa.size()) / cnt;
-            vals.push_back(double(getSingleTimingUnscaled(sa[idx].first, lat_outer, lat_inner)));
+    auto measure_current_cpu = [&]() -> std::vector<double> {
+        std::vector<double> latencies(n, 0.0);
+        for (size_t a = 0; a < n; ++a) {
+            const auto& sa = live_sets[a];
+            if (sa.empty()) continue;
+            const size_t cnt = std::min(samples_per_bank, sa.size());
+            std::vector<double> vals;
+            vals.reserve(cnt);
+            for (size_t k = 0; k < cnt; ++k) {
+                const size_t idx = (k * sa.size()) / cnt;
+                vals.push_back(double(getSingleTimingUnscaled(sa[idx].first, lat_outer, lat_inner)));
+            }
+            latencies[a] = drama::median_double(vals);
         }
-        latencies[a] = drama::median_double(vals);
+        return latencies;
+    };
+
+    const auto cpus = discover_cluster_cpus(4);
+    std::vector<std::vector<double>> per_cluster;
+
+    if (cpus.size() <= 1) {
+        per_cluster.push_back(measure_current_cpu());
+    } else {
+        cpu_set_t orig_mask;
+        CPU_ZERO(&orig_mask);
+        const bool have_orig = (sched_getaffinity(0, sizeof(orig_mask), &orig_mask) == 0);
+        logInfo("Probing per-bank latencies across %zu CPU clusters/LLC domains...\n", cpus.size());
+        for (size_t ci = 0; ci < cpus.size(); ++ci) {
+            cpu_set_t pin;
+            CPU_ZERO(&pin);
+            CPU_SET(cpus[ci], &pin);
+            if (sched_setaffinity(0, sizeof(pin), &pin) != 0) continue;
+            if (ci > 0) warmup_clocks(live_sets, 0.05);
+            per_cluster.push_back(measure_current_cpu());
+        }
+        if (have_orig) sched_setaffinity(0, sizeof(orig_mask), &orig_mask);
+        if (per_cluster.empty()) per_cluster.push_back(measure_current_cpu());
     }
-    return latencies;
+
+    const size_t dims = per_cluster.size();
+    std::vector<std::vector<double>> bank_vecs(n, std::vector<double>(dims, 0.0));
+    for (size_t a = 0; a < n; ++a)
+        for (size_t c = 0; c < dims; ++c)
+            bank_vecs[a][c] = per_cluster[c][a];
+    return bank_vecs;
 }
 
 // Solve both live timing sets and explicitly supplied offline sets through the
@@ -409,13 +590,16 @@ static int solve_mapping(const drama::BankSets& banks,
                             "timing outliers excluded.\n", stats.first, stats.second, pct);
         }
         if (detect_bank_groups && live_sets && live_sets->size() == banks.size() && banks.size() >= 4) {
-            const auto bg_timings = probe_bank_groups(*live_sets);
-            const auto bank_lats = probe_bank_latencies(*live_sets);
+            const auto bg_timings = probe_bank_groups(*live_sets, banks, recovered);
+            const auto bank_lat_vecs = probe_bank_latencies_multi(*live_sets);
             const auto hier_results = drama::recover_hierarchy(
-                banks, recovered, bg_timings, drama::BankGroupOptions(), &bank_lats);
+                banks, recovered, bg_timings, drama::BankGroupOptions(), nullptr, &bank_lat_vecs);
             size_t hier_regions = 0;
             for (size_t r = 0; r < hier_results.size(); ++r) {
                 const auto& h = hier_results[r];
+                if (!h.diag.empty()) {
+                    logInfo("Region %zu hierarchy diag:\n%s", r, h.diag.c_str());
+                }
                 if (!h.bank_group.found && !h.subchannel_found && !h.channel_found) continue;
                 ++hier_regions;
                 if (h.bank_group.found) {
@@ -559,6 +743,7 @@ void usage()
     printf("  -L                  Disable same-L1D-set filtering\n");
     printf("  -V                  Disable set validation\n");
     printf("  -G                  Disable bank-group / channel hierarchy detection\n");
+    printf("  -P <map_file>       Probe DRAM hierarchy directly using an existing map file\n");
 }
 
 // ----------------------------------------------
@@ -583,6 +768,7 @@ int main(int argc, char *argv[]) {
     bool automatic_regions = false;
     std::vector<drama::Region> physical_ranges;
     std::vector<std::string> input_sets;
+    std::string probe_map_file;
 
     // print the commandline used
     printf("Command:");
@@ -591,7 +777,7 @@ int main(int argc, char *argv[]) {
     }
     printf("\n");
 
-    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:T:v:f:n:R:I:ALVDGh")) != -1) {
+    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:T:v:f:n:R:I:P:ALVDGh")) != -1) {
         switch (c) {
         case 'b':
             g_start_bit = atoi(optarg);
@@ -668,6 +854,9 @@ int main(int argc, char *argv[]) {
         case 'I':
             input_sets.push_back(optarg);
             break;
+        case 'P':
+            probe_map_file = optarg;
+            break;
         case 'L':
             enable_l1d_filter = false;
             break;
@@ -726,6 +915,12 @@ int main(int argc, char *argv[]) {
     logDebug("Number of reads: %lu x %lu\n", num_reads_outer, num_reads_inner);
     logDebug("Expected sets: %lu\n", expected_sets);
 
+    // Save initial CPU affinity mask before pinning to a single core so
+    // multi-cluster hierarchy probing can still discover sibling CPU clusters.
+    CPU_ZERO(&g_initial_affinity);
+    g_have_initial_affinity = (sched_getaffinity(0, sizeof(g_initial_affinity), &g_initial_affinity) == 0);
+    g_user_pinned_cpu = (cpu_affinity >= 0);
+
     // affinity to core cpu_affinity
     if (cpu_affinity < 0) {
         cpu_affinity = 0;
@@ -747,6 +942,80 @@ int main(int argc, char *argv[]) {
     if (setpriority(PRIO_PROCESS, 0, prio) != 0) {
         perror("setpriority");
         exit(1);
+    }
+
+    // Fast hierarchy-only probe mode (-P <map_file>): bin live addresses from the
+    // allocated mapping by their known bank_id in <map_file> and run hierarchy
+    // recovery directly without re-discovering same-bank sets.
+    if (!probe_map_file.empty()) {
+        std::vector<drama::Region> loaded;
+        try {
+            std::ifstream in(probe_map_file);
+            if (!in) throw std::runtime_error("cannot open map file: " + probe_map_file);
+            loaded = drama::read_map(in);
+        } catch (const std::exception& error) {
+            fprintf(stderr, "Cannot load map file: %s\n", error.what());
+            munmap(mapping, mapping_size);
+            return 1;
+        }
+        std::map<uint64_t, std::vector<addrpair>> by_bank;
+        const size_t step = 64;
+        const size_t max_per_bank = 16;
+        for (size_t off = 0; off < mapping_size; off += step) {
+            const pointer va = reinterpret_cast<pointer>(mapping) + off;
+            const pointer pa = getPhysicalAddr(va);
+            uint64_t bid = 0;
+            try { bid = drama::bank_id(loaded, pa); }
+            catch (const std::exception&) { continue; }
+            auto& vec = by_bank[bid];
+            if (vec.size() < max_per_bank) vec.push_back(addrpair(va, pa));
+        }
+        drama::BankSets pbanks;
+        std::vector<std::vector<addrpair>> plive;
+        for (auto& kv : by_bank) {
+            if (kv.second.empty()) continue;
+            std::vector<uint64_t> phys;
+            phys.reserve(kv.second.size());
+            for (const auto& ap : kv.second) phys.push_back(ap.second);
+            pbanks.push_back(std::move(phys));
+            plive.push_back(std::move(kv.second));
+        }
+        logInfo("Loaded %zu banks from %s across %zu MB mapping\n",
+                pbanks.size(), probe_map_file.c_str(), mapping_size / 1024 / 1024);
+        const auto bg_timings = probe_bank_groups(plive, pbanks, loaded);
+        const auto bank_lat_vecs = probe_bank_latencies_multi(plive);
+        const auto hier_results = drama::recover_hierarchy(
+            pbanks, loaded, bg_timings, drama::BankGroupOptions(), nullptr, &bank_lat_vecs);
+        for (size_t r = 0; r < hier_results.size(); ++r) {
+            const auto& h = hier_results[r];
+            if (!h.diag.empty()) logInfo("Region %zu hierarchy diag:\n%s", r, h.diag.c_str());
+            if (h.bank_group.found) {
+                printf("Region %zu: detected %llu bank groups (%zu banks/group; "
+                       "same-BG delta %+.1f vs diff-BG max %+.1f, pair sep %.1f%%)\n",
+                       r, (unsigned long long)h.bank_group.bank_groups,
+                       h.bank_group.banks_per_group, h.bank_group.in_group_median,
+                       h.bank_group.out_group_max, 100.0 * h.bank_group.pair_separation);
+            }
+            if (h.subchannel_found) {
+                printf("Region %zu: detected %llu subchannels (%zu groups/subchannel; "
+                       "delta %+.1f vs diff max %+.1f)\n",
+                       r, (unsigned long long)h.subchannels,
+                       h.groups_per_subchannel, h.subchannel_delta, h.subchannel_out_max);
+            }
+            if (h.channel_found) {
+                printf("Region %zu: detected %llu channels / memory controllers "
+                       "(min controller gap %.1f, within-controller spread %.1f)\n",
+                       r, (unsigned long long)h.channels,
+                       h.channel_min_gap, h.channel_within_spread);
+            }
+        }
+        bool sectioned = loaded.size() > 1;
+        for (const auto& reg : loaded)
+            if (reg.first != 0 || reg.last != UINT64_MAX || reg.interleave.enabled() || !reg.selectors.empty())
+                sectioned = true;
+        drama::write_map(std::cout, loaded, sectioned);
+        munmap(mapping, mapping_size);
+        return 0;
     }
 
     pointer first, second;
