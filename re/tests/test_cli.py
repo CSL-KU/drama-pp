@@ -252,6 +252,68 @@ class CliTests(unittest.TestCase):
             bad_map.write_text("64\n")
             self.run_cli("row_size", "-m", bad_map, ok=False)
 
+    def test_pci_hole_offset_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = pathlib.Path(directory)
+            rng = random.Random(9900)
+            hole_first = 0x80000000
+            hole_thresh = 0x100000000
+            hole_size = hole_thresh - hole_first
+            masks = [
+                (1 << 8),
+                (1 << 11) | (1 << 20) | (1 << 25) | (1 << 30) | (1 << 35),
+                (1 << 12) | (1 << 21) | (1 << 26) | (1 << 31),
+                (1 << 9) | (1 << 22) | (1 << 27) | (1 << 32),
+            ]
+            banks = [[] for _ in range(16)]
+            while any(len(bank) < 40 for bank in banks):
+                if rng.randrange(10) == 0:
+                    pa = rng.randrange(0x1000000, hole_first) & ~63
+                else:
+                    pa = rng.randrange(hole_thresh, 0x1000000000) & ~63
+                da = pa - hole_size if pa >= hole_thresh else pa
+                color = 0
+                for i, m in enumerate(masks):
+                    if bin(da & m).count("1") & 1:
+                        color |= 1 << i
+                if len(banks[color]) < 40:
+                    banks[color].append(pa)
+
+            args = []
+            for i, bank in enumerate(banks):
+                path = directory / f"set{i}.txt"
+                path.write_text("\n".join(hex(a) for a in bank) + "\n")
+                args += ["-I", path]
+            output = directory / "map_hole.txt"
+            # Directory mode: `-I <dir>` loads all set*.txt automatically.
+            self.run_cli("measure", "-n", "0", "-I", directory, "-f", output)
+            text = output.read_text()
+            self.assertIn("hole 0x80000000-0xffffffff", text)
+
+            # Glob / trailing positional args mode: `-I set0.txt set1.txt ...`.
+            output_glob = directory / "map_hole_glob.txt"
+            set_files = sorted(directory.glob("set*.txt"))
+            self.run_cli("measure", "-n", "0", "-f", output_glob, "-I", *set_files)
+            self.assertEqual(output_glob.read_text(), text)
+
+            # Empty directory under -I fails cleanly.
+            empty_dir = directory / "empty"
+            empty_dir.mkdir()
+            self.run_cli("measure", "-I", empty_dir, ok=False)
+
+            # Addresses inside the hole are rejected; addresses below and above agree per bank.
+            self.run_cli("bank_id", output, "0x80000000", ok=False)
+            self.run_cli("bank_id", output, "0xffffffff", ok=False)
+            colors = set()
+            for bank in banks:
+                color = self.run_cli("bank_id", output, hex(bank[0])).stdout.split()[1]
+                self.assertNotIn(color, colors)
+                colors.add(color)
+                low_sample = next(a for a in bank if a < hole_first)
+                high_sample = next(a for a in bank if a >= hole_thresh)
+                self.assertEqual(self.run_cli("bank_id", output, hex(low_sample)).stdout.split()[1], color)
+                self.assertEqual(self.run_cli("bank_id", output, hex(high_sample)).stdout.split()[1], color)
+
 
 if __name__ == "__main__":
     unittest.main()

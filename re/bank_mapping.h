@@ -45,9 +45,35 @@ struct Interleave {
     }
 };
 
+struct AddressOffset {
+    uint64_t subtract = 0;  // Bytes subtracted (0 = disabled).
+    uint64_t threshold = 0; // 0 = unconditional (offset); >0 = subtract when address >= threshold (hole).
+
+    AddressOffset() = default;
+    AddressOffset(uint64_t sub, uint64_t thresh = 0) : subtract(sub), threshold(thresh) {}
+
+    bool enabled() const { return subtract > 0; }
+    bool is_hole() const { return subtract > 0 && threshold > 0; }
+    uint64_t hole_first() const { return threshold - subtract; }
+    uint64_t hole_last() const { return threshold - 1; }
+
+    bool valid_address(uint64_t address) const {
+        if (!enabled()) return true;
+        if (threshold == 0) return address >= subtract;
+        return address < hole_first() || address >= threshold;
+    }
+
+    uint64_t apply(uint64_t address) const {
+        if (!enabled()) return address;
+        if (threshold == 0) return address - subtract;
+        return address >= threshold ? (address - subtract) : address;
+    }
+};
+
 struct Region {
     uint64_t first = 0;
     uint64_t last = UINT64_MAX; // Inclusive physical addresses, never allocation offsets.
+    AddressOffset addr_offset;
     Interleave interleave;
     std::vector<Selector> selectors;
     std::vector<uint64_t> functions;
@@ -60,14 +86,20 @@ struct Region {
     size_t subchannel_bits = 0;
     size_t channel_bits = 0;
 
+    uint64_t transform(uint64_t address) const {
+        return interleave.transform(addr_offset.apply(address));
+    }
+
     bool contains(uint64_t address) const {
         if (address < first || address > last) return false;
+        if (!addr_offset.valid_address(address)) return false;
+        const uint64_t adjusted = addr_offset.apply(address);
         if (interleave.enabled()) {
-            if (address < interleave.offset) return false;
-            if (interleave.has_channel && interleave.channel_of(address) != interleave.channel)
+            if (adjusted < interleave.offset) return false;
+            if (interleave.has_channel && interleave.channel_of(adjusted) != interleave.channel)
                 return false;
         }
-        const uint64_t target = interleave.transform(address);
+        const uint64_t target = interleave.transform(adjusted);
         for (const auto& selector : selectors)
             if (parity(target & selector.mask) != selector.value) return false;
         return true;
@@ -84,12 +116,13 @@ struct Region {
     }
 
     uint64_t color(uint64_t address) const {
-        const uint64_t target = interleave.transform(address);
+        const uint64_t adjusted = addr_offset.apply(address);
+        const uint64_t target = interleave.transform(adjusted);
         uint64_t result = 0;
         for (size_t i = 0; i < functions.size(); ++i)
             result |= uint64_t(parity(target & functions[i])) << i;
         if (interleave.enabled() && !interleave.has_channel)
-            result += interleave.channel_of(address) * (1ULL << functions.size());
+            result += interleave.channel_of(adjusted) * (1ULL << functions.size());
         return result;
     }
 
@@ -105,12 +138,13 @@ struct Region {
 
     uint64_t suffix_color(uint64_t address, size_t bits) const {
         const size_t shift = functions.size() - bits;
-        const uint64_t target = interleave.transform(address);
+        const uint64_t adjusted = addr_offset.apply(address);
+        const uint64_t target = interleave.transform(adjusted);
         uint64_t result = 0;
         for (size_t i = 0; i < bits; ++i)
             result |= uint64_t(parity(target & functions[shift + i])) << i;
         if (interleave.enabled() && !interleave.has_channel)
-            result += interleave.channel_of(address) * (1ULL << bits);
+            result += interleave.channel_of(adjusted) * (1ULL << bits);
         return result;
     }
 
@@ -262,7 +296,32 @@ inline std::vector<Region> read_map(std::istream& input) {
                 std::istringstream tokens(line);
                 std::string keyword;
                 tokens >> keyword;
-                if (keyword == "interleave") {
+                if (keyword == "offset") {
+                    if (!sectioned || !regions.back().functions.empty() || !regions.back().selectors.empty() ||
+                        regions.back().interleave.enabled() || regions.back().addr_offset.enabled())
+                        throw std::runtime_error("offset must follow a region header and precede interleave/selectors/functions");
+                    std::string sub_tok, extra;
+                    if (!(tokens >> sub_tok) || (tokens >> extra))
+                        throw std::runtime_error("offset requires a single byte offset");
+                    const uint64_t sub = number(sub_tok);
+                    if (sub == 0) throw std::runtime_error("offset must be non-zero");
+                    if (sub > regions.back().last)
+                        throw std::runtime_error("offset exceeds region end");
+                    regions.back().addr_offset = AddressOffset(sub, 0);
+                } else if (keyword == "hole") {
+                    if (!sectioned || !regions.back().functions.empty() || !regions.back().selectors.empty() ||
+                        regions.back().interleave.enabled() || regions.back().addr_offset.enabled())
+                        throw std::runtime_error("hole must follow a region header and precede interleave/selectors/functions");
+                    std::string range_tok, extra;
+                    if (!(tokens >> range_tok) || (tokens >> extra))
+                        throw std::runtime_error("hole requires START-END");
+                    const Region h = range(range_tok, '-');
+                    if (h.last == UINT64_MAX)
+                        throw std::runtime_error("hole end must be less than 0xffffffffffffffff");
+                    const uint64_t threshold = h.last + 1;
+                    const uint64_t sub = (h.last - h.first) + 1;
+                    regions.back().addr_offset = AddressOffset(sub, threshold);
+                } else if (keyword == "interleave") {
                     if (!sectioned || !regions.back().functions.empty() || !regions.back().selectors.empty() ||
                         regions.back().interleave.enabled())
                         throw std::runtime_error("interleave must follow a region header and precede selectors/functions");
@@ -368,6 +427,12 @@ inline void write_map(std::ostream& output, const std::vector<Region>& regions, 
         if (sectioned) {
             if (i) output << '\n';
             output << "[0x" << std::hex << region.first << "-0x" << region.last << "]\n" << std::dec;
+            if (region.addr_offset.is_hole()) {
+                output << "hole 0x" << std::hex << region.addr_offset.hole_first()
+                       << "-0x" << region.addr_offset.hole_last() << std::dec << '\n';
+            } else if (region.addr_offset.enabled()) {
+                output << "offset 0x" << std::hex << region.addr_offset.subtract << std::dec << '\n';
+            }
             if (region.interleave.enabled()) {
                 output << "interleave " << region.interleave.ways << ' '
                        << region.interleave.shift << " 0x" << std::hex

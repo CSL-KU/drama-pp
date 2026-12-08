@@ -1083,5 +1083,186 @@ int main() {
         verify_predictions(truth_48, sets_48, noisy_map_48);
     }
 
+    // Power-of-two linear region with 2 GiB PCI/MMIO hole (0x80000000-0xffffffff),
+    // modeling Ryzen Zen 5 DDR5 (256 banks, XOR functions using bits 30..35).
+    {
+        Region truth;
+        truth.first = 0;
+        truth.last = 0x107fffffffULL;
+        truth.addr_offset = AddressOffset(0x80000000ULL, 0x100000000ULL);
+        truth.functions = {
+            bits({8}),
+            bits({19}),
+            bits({11, 20, 25, 30, 35}),
+            bits({12, 21, 26, 31}),
+            bits({9, 22, 27, 32}),
+            bits({10, 23, 28, 33}),
+            bits({13, 24, 29, 34}),
+            bits({6, 9, 10, 11, 12, 13}),
+        };
+
+        // 1. Mixed low (< 2 GiB) and high (>= 4 GiB) addresses straddling the 2 GiB hole.
+        std::mt19937_64 rng(99005ULL);
+        std::map<uint64_t, std::vector<uint64_t>> by_bank;
+        for (size_t i = 0; i < 40000; ++i) {
+            uint64_t pa = 0;
+            if (i % 15 == 0) {
+                pa = (rng() % 0x78000000ULL) & ~63ULL; // < 2 GiB
+            } else {
+                pa = (0x100000000ULL + (rng() % 0xf00000000ULL)) & ~63ULL; // 4..64 GiB
+            }
+            assert(truth.contains(pa));
+            auto& bucket = by_bank[truth.color(pa)];
+            if (bucket.size() < 40) bucket.push_back(pa);
+        }
+        BankSets zen5_sets;
+        for (const auto& kv : by_bank) zen5_sets.push_back(kv.second);
+        assert(zen5_sets.size() == 256);
+
+        // Must recover a single unified 256-bank region WITHOUT -A.
+        SolverOptions flat_opts;
+        flat_opts.automatic = false;
+        const auto rec = recover(zen5_sets, {}, flat_opts);
+        assert(rec.size() == 1);
+        assert(rec[0].bank_count() == 256);
+        assert(rec[0].addr_offset.is_hole());
+        assert(rec[0].addr_offset.hole_first() == 0x80000000ULL);
+        assert(rec[0].addr_offset.hole_last() == 0xffffffffULL);
+        verify(zen5_sets, rec);
+        verify_predictions({truth}, zen5_sets, rec);
+
+        // Verify map serialization round-trip and hole rejection.
+        std::ostringstream out;
+        write_map(out, rec, true);
+        const std::string text = out.str();
+        assert(text.find("hole 0x80000000-0xffffffff") != std::string::npos);
+        std::istringstream in(text);
+        const auto rt = read_map(in);
+        assert(rt.size() == 1 && rt[0].addr_offset.is_hole());
+        assert(rt[0].addr_offset.hole_first() == 0x80000000ULL);
+        assert(rt[0].addr_offset.hole_last() == 0xffffffffULL);
+        must_fail([&] { bank_id(rt, 0x80000000ULL); });
+        must_fail([&] { bank_id(rt, 0xffffffffULL); });
+        // Low and high addresses in the same DRAM bank must map to the exact same bank_id.
+        for (const auto& bank : zen5_sets) {
+            const uint64_t bid = bank_id(rt, bank.front());
+            for (auto a : bank) assert(bank_id(rt, a) == bid);
+        }
+
+        // Tolerant recovery with timing outliers on the hole-straddling dataset.
+        auto noisy_zen5 = zen5_sets;
+        noisy_zen5[0].push_back(zen5_sets[17].front());
+        noisy_zen5[42].push_back(zen5_sets[99].front());
+        SolverOptions flat_tol = flat_opts;
+        flat_tol.max_outlier_rate = 0.01;
+        must_fail([&] { recover(noisy_zen5, {}, flat_opts); });
+        const auto rec_tol = recover(noisy_zen5, {}, flat_tol);
+        assert(rec_tol.size() == 1 && rec_tol[0].addr_offset.is_hole());
+        assert(rec_tol[0].addr_offset.hole_first() == 0x80000000ULL);
+        assert(rec_tol[0].addr_offset.hole_last() == 0xffffffffULL);
+        assert(count_mismatches(noisy_zen5, rec_tol).first == 2);
+
+        // 2. All sampled addresses >= 4 GiB -> recovers unconditional `offset 0x80000000`.
+        BankSets high_only;
+        for (const auto& bank : zen5_sets) {
+            std::vector<uint64_t> hi;
+            for (auto a : bank) if (a >= 0x100000000ULL) hi.push_back(a);
+            high_only.push_back(std::move(hi));
+        }
+        const auto rec_off = recover(high_only, {}, flat_opts);
+        assert(rec_off.size() == 1);
+        assert(rec_off[0].bank_count() == 256);
+        assert(rec_off[0].addr_offset.enabled() && !rec_off[0].addr_offset.is_hole());
+        assert(rec_off[0].addr_offset.subtract == 0x80000000ULL);
+        assert(rec_off[0].first == 0x100000000ULL);
+        verify(high_only, rec_off);
+        std::ostringstream out_off;
+        write_map(out_off, rec_off, true);
+        assert(out_off.str().find("offset 0x80000000") != std::string::npos);
+        std::istringstream in_off(out_off.str());
+        const auto rt_off = read_map(in_off);
+        assert(rt_off.size() == 1 && rt_off[0].addr_offset.subtract == 0x80000000ULL);
+        must_fail([&] { bank_id(rt_off, 0x1000000ULL); });
+
+        // 3. Hierarchy recovery (bank groups) works cleanly on a hole-adjusted region.
+        std::mt19937_64 hrng(9900501ULL);
+        std::normal_distribution<double> hnoise(0.0, 0.4);
+        std::vector<uint64_t> bg_code(256, 0);
+        for (size_t i = 0; i < 256; ++i) {
+            const uint64_t da = truth.addr_offset.apply(zen5_sets[i].front());
+            // Upper 6 functions are BG+SC+CH (4 banks per BG = 64 BGs).
+            uint64_t g = 0;
+            for (size_t k = 2; k < 8; ++k) g |= uint64_t(parity(da & truth.functions[k])) << (k - 2);
+            bg_code[i] = g;
+        }
+        std::vector<std::vector<double>> timings(256, std::vector<double>(256, 0.0));
+        for (size_t k = 0; k < 32; ++k) {
+            const size_t a = (k * 256) / 32;
+            for (size_t b = 0; b < 256; ++b) {
+                if (a == b || timings[a][b] > 0.0) continue;
+                const double t = 400.0 + (bg_code[a] == bg_code[b] ? 30.0 : 0.0) + hnoise(hrng);
+                timings[a][b] = timings[b][a] = t;
+            }
+        }
+        auto rec_h = rec;
+        const auto hres = recover_hierarchy(zen5_sets, rec_h, timings, BankGroupOptions());
+        assert(hres.size() == 1 && hres[0].bank_group.found);
+        assert(hres[0].bank_group.bank_groups == 64 && hres[0].bank_group.banks_per_group == 4);
+        assert(rec_h[0].bank_group_bits == 6);
+    }
+
+    // Non-power-of-two 1.5 GiB PCI hole (0xa0000000-0xffffffff, TOLUD = 2.5 GiB).
+    {
+        Region truth;
+        truth.first = 0;
+        truth.last = 0x8ffffffffULL;
+        truth.addr_offset = AddressOffset(0x60000000ULL, 0x100000000ULL);
+        truth.functions = {
+            bits({8}),
+            bits({14, 22, 31}),
+            bits({15, 23, 32}),
+            bits({16, 24, 33}),
+        };
+        std::mt19937_64 rng(151515ULL);
+        std::map<uint64_t, std::vector<uint64_t>> by_bank;
+        for (size_t i = 0; i < 6000; ++i) {
+            const uint64_t pa = (i % 5 == 0)
+                                    ? ((rng() % 0x98000000ULL) & ~63ULL)
+                                    : ((0x100000000ULL + (rng() % 0x700000000ULL)) & ~63ULL);
+            auto& bucket = by_bank[truth.color(pa)];
+            if (bucket.size() < 40) bucket.push_back(pa);
+        }
+        BankSets s15;
+        for (const auto& kv : by_bank) s15.push_back(kv.second);
+        assert(s15.size() == 16);
+        SolverOptions flat_opts;
+        flat_opts.automatic = false;
+        const auto rec15 = recover(s15, {}, flat_opts);
+        assert(rec15.size() == 1 && rec15[0].addr_offset.is_hole());
+        assert(rec15[0].addr_offset.hole_first() == 0xa0000000ULL);
+        assert(rec15[0].addr_offset.hole_last() == 0xffffffffULL);
+        verify(s15, rec15);
+        verify_predictions({truth}, s15, rec15);
+    }
+
+    // Malformed offset / hole directives must fail cleanly.
+    {
+        auto bad_parse = [](const std::string& text) {
+            must_fail([&] {
+                std::istringstream in(text);
+                read_map(in);
+            });
+        };
+        bad_parse("offset 0x80000000\n6\n");                                      // missing region header
+        bad_parse("[0x0-0xffffffff]\noffset 0\n6\n");                              // zero offset
+        bad_parse("[0x0-0x1000]\noffset 0x2000\n6\n");                             // offset > region.last
+        bad_parse("[0x0-0xffffffff]\noffset 0x100\noffset 0x200\n6\n");            // duplicate offset
+        bad_parse("[0x0-0xffffffff]\n6\noffset 0x100\n");                          // offset after function
+        bad_parse("hole 0x80000000-0xffffffff\n6\n");                              // missing region header
+        bad_parse("[0x0-0xffffffffffffffff]\nhole 0x1000-0x500\n6\n");             // start > end
+        bad_parse("[0x0-0xffffffffffffffff]\nhole 0x80000000-0xffffffffffffffff\n6\n"); // end == UINT64_MAX
+        bad_parse("[0x0-0xffffffffffffffff]\nhole 0x100-0x1ff\noffset 0x100\n6\n");     // hole + offset
+    }
+
     std::cout << "Mapping solver and format tests passed\n";
 }

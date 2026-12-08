@@ -64,6 +64,32 @@ inline BankSets transform_sets(const BankSets& sets, const Interleave& interleav
     return result;
 }
 
+inline BankSets transform_sets(const BankSets& sets, const AddressOffset& addr_offset) {
+    if (!addr_offset.enabled()) return sets;
+    BankSets result;
+    result.reserve(sets.size());
+    for (const auto& set : sets) {
+        std::vector<uint64_t> local;
+        local.reserve(set.size());
+        for (auto address : set) local.push_back(addr_offset.apply(address));
+        result.push_back(std::move(local));
+    }
+    return result;
+}
+
+inline BankSets transform_sets(const BankSets& sets, const Region& region) {
+    if (!region.addr_offset.enabled() && !region.interleave.enabled()) return sets;
+    BankSets result;
+    result.reserve(sets.size());
+    for (const auto& set : sets) {
+        std::vector<uint64_t> local;
+        local.reserve(set.size());
+        for (auto address : set) local.push_back(region.transform(address));
+        result.push_back(std::move(local));
+    }
+    return result;
+}
+
 inline uint64_t eval_masks(uint64_t address, const std::vector<uint64_t>& masks) {
     uint64_t code = 0;
     for (size_t i = 0; i < masks.size(); ++i)
@@ -688,6 +714,149 @@ inline bool try_interleave(const BankSets& local, const Region& region, const So
     return false;
 }
 
+inline bool try_address_offset(const BankSets& local, const Region& region,
+                               const SolverOptions& options, std::vector<Region>& result) {
+    if (region.addr_offset.enabled() || region.interleave.enabled() || local.size() < 2)
+        return false;
+
+    std::vector<uint64_t> addresses;
+    for (const auto& s : local)
+        addresses.insert(addresses.end(), s.begin(), s.end());
+    if (addresses.size() < 2) return false;
+    std::sort(addresses.begin(), addresses.end());
+    addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+    if (addresses.size() < 2) return false;
+
+    const uint64_t min_addr = addresses.front();
+    const uint64_t max_addr = addresses.back();
+    const uint64_t four_gib = uint64_t(1) << 32;
+
+    std::vector<AddressOffset> candidates;
+    std::set<std::pair<uint64_t, uint64_t>> seen;
+    auto push_cand = [&](uint64_t sub, uint64_t thresh) {
+        if (sub == 0) return;
+        if (thresh > 0 && sub > thresh) return;
+        if (thresh == 0 && sub > min_addr) return;
+        if (seen.insert(std::make_pair(thresh, sub)).second)
+            candidates.push_back(AddressOffset(sub, thresh));
+    };
+
+    // 1. PCI/MMIO hole candidates (addresses observed on both sides of an empty physical gap).
+    struct Gap { uint64_t prev, next, span; };
+    std::vector<Gap> gaps;
+    const uint64_t min_gap = uint64_t(16) << 20;
+    for (size_t i = 1; i < addresses.size(); ++i) {
+        const uint64_t span = addresses[i] - addresses[i - 1];
+        if (span >= min_gap) gaps.push_back(Gap{addresses[i - 1], addresses[i], span});
+    }
+    std::sort(gaps.begin(), gaps.end(), [&](const Gap& a, const Gap& b) {
+        const bool a4 = (a.prev < four_gib && four_gib <= a.next);
+        const bool b4 = (b.prev < four_gib && four_gib <= b.next);
+        if (a4 != b4) return a4;
+        return a.span > b.span;
+    });
+    const size_t max_gaps = std::min(size_t(4), gaps.size());
+    for (size_t gi = 0; gi < max_gaps; ++gi) {
+        const uint64_t prev = gaps[gi].prev;
+        const uint64_t next = gaps[gi].next;
+        std::vector<uint64_t> thresholds;
+        auto push_thresh = [&](uint64_t t) {
+            if (t <= prev || t > next) return;
+            if (std::find(thresholds.begin(), thresholds.end(), t) == thresholds.end())
+                thresholds.push_back(t);
+        };
+        if (prev < four_gib && four_gib <= next) push_thresh(four_gib);
+        const uint64_t diff = prev ^ next;
+        if (diff) {
+            const int bit = 63 - __builtin_clzll(diff);
+            push_thresh(next & (UINT64_MAX << bit));
+        }
+        push_thresh(next & ~((uint64_t(1) << 28) - 1));
+
+        for (uint64_t thresh : thresholds) {
+            const uint64_t max_sub = thresh - prev - 1;
+            const uint64_t step = (max_sub >= (uint64_t(64) << 20))
+                                      ? (uint64_t(64) << 20)
+                                      : (uint64_t(16) << 20);
+            const uint64_t cap = std::min(max_sub, four_gib);
+            std::vector<uint64_t> subs;
+            for (uint64_t sub = step; sub <= cap; sub += step) subs.push_back(sub);
+            for (unsigned b = 33; b <= 40; ++b) {
+                const uint64_t sub = uint64_t(1) << b;
+                if (sub > cap && sub <= max_sub) subs.push_back(sub);
+            }
+            std::stable_sort(subs.begin(), subs.end(), [](uint64_t a, uint64_t b) {
+                const int ca = std::min(__builtin_ctzll(a), 31);
+                const int cb = std::min(__builtin_ctzll(b), 31);
+                return ca == cb ? a < b : ca > cb;
+            });
+            for (uint64_t sub : subs) push_cand(sub, thresh);
+        }
+    }
+
+    // 2. Unconditional base/TAD offset candidates (all observed addresses lie above the hole/base).
+    if (min_addr >= (uint64_t(16) << 20)) {
+        const uint64_t step = (min_addr >= (uint64_t(64) << 20))
+                                  ? (uint64_t(64) << 20)
+                                  : (uint64_t(16) << 20);
+        const uint64_t cap = std::min(min_addr, four_gib);
+        std::vector<uint64_t> subs;
+        for (uint64_t sub = step; sub <= cap; sub += step) subs.push_back(sub);
+        std::stable_sort(subs.begin(), subs.end(), [](uint64_t a, uint64_t b) {
+            const int ca = std::min(__builtin_ctzll(a), 31);
+            const int cb = std::min(__builtin_ctzll(b), 31);
+            return ca == cb ? a < b : ca > cb;
+        });
+        for (uint64_t sub : subs) push_cand(sub, 0);
+        for (unsigned b = 40; b >= 20; --b) {
+            const uint64_t base = min_addr & ~((uint64_t(1) << b) - 1);
+            if (base > 0) push_cand(base, 0);
+        }
+    }
+
+    if (candidates.empty()) return false;
+
+    const std::vector<size_t> single_group(local.size(), 0);
+    auto try_pass = [&](double outlier_rate) -> bool {
+        SolverOptions trial_opts = options;
+        trial_opts.max_outlier_rate = outlier_rate;
+        for (const auto& ao : candidates) {
+            bool all_valid = true;
+            for (const auto& s : local) {
+                for (auto a : s) {
+                    if (!ao.valid_address(a)) { all_valid = false; break; }
+                }
+                if (!all_valid) break;
+            }
+            if (!all_valid) continue;
+
+            const BankSets shifted = transform_sets(local, ao);
+            std::vector<uint64_t> functions;
+            if (!fit_and_compact_grouped(shifted, single_group, 1, trial_opts, functions))
+                continue;
+
+            Region recovered = region;
+            recovered.addr_offset = ao;
+            recovered.functions = std::move(functions);
+            if (!ao.is_hole()) {
+                if (recovered.first < ao.subtract) recovered.first = ao.subtract;
+                if (min_addr >= four_gib && recovered.first < four_gib)
+                    recovered.first = four_gib;
+            }
+            if (!verify_recovered_region(local, recovered, outlier_rate))
+                continue;
+
+            result.push_back(std::move(recovered));
+            return true;
+        }
+        return false;
+    };
+
+    if (try_pass(0.0)) return true;
+    if (options.max_outlier_rate > 0.0 && try_pass(options.max_outlier_rate)) return true;
+    return false;
+}
+
 inline bool selector_partition_signature(const BankSets& target, uint64_t mask,
                                          double max_outlier_rate, size_t max_allowed,
                                          std::vector<uint64_t>& sig, size_t& out_mismatches) {
@@ -980,7 +1149,7 @@ inline bool discover(const BankSets& sets, const Region& region, const SolverOpt
     if (nodes >= options.max_nodes) return false;
     ++nodes;
     const BankSets local = restrict_sets(sets, region);
-    const BankSets target = transform_sets(local, region.interleave);
+    const BankSets target = transform_sets(local, region);
     const Fit parent = fit(target, options.low, options.high, options.min_samples);
     const std::vector<size_t> single_group(target.size(), 0);
     std::vector<uint64_t> recovered_functions;
@@ -995,6 +1164,10 @@ inline bool discover(const BankSets& sets, const Region& region, const SolverOpt
 
     // Try non-power-of-two N-way channel interleaving (e.g. 3-channel X99, 6-channel Xeon).
     if (parent.supported && try_interleave(local, region, options, depth, result, nodes))
+        return true;
+
+    // Try PCI/MMIO hole or TAD base-address subtraction for power-of-two linear regions.
+    if (parent.supported && try_address_offset(local, region, options, result))
         return true;
 
     if (!options.automatic || depth >= options.max_depth || !parent.supported) return false;
@@ -1030,8 +1203,8 @@ inline bool discover(const BankSets& sets, const Region& region, const SolverOpt
             left_sets = restrict_sets(local, left);
             right_sets = restrict_sets(local, right);
         }
-        const auto left_target = transform_sets(left_sets, left.interleave);
-        const auto right_target = transform_sets(right_sets, right.interleave);
+        const auto left_target = transform_sets(left_sets, left);
+        const auto right_target = transform_sets(right_sets, right);
         const Fit a = fit(left_target, options.low, options.high, options.min_samples);
         const Fit b = fit(right_target, options.low, options.high, options.min_samples);
         if (!a.supported || !b.supported) return;
@@ -1340,7 +1513,7 @@ inline void align_region_bases(const BankSets& sets, std::vector<Region>& region
     std::vector<uint64_t> active(n, 0);
     std::vector<size_t> bank_counts(n, 0);
     for (size_t i = 0; i < n; ++i) {
-        const BankSets local = transform_sets(restrict_sets(sets, regions[i]), regions[i].interleave);
+        const BankSets local = transform_sets(restrict_sets(sets, regions[i]), regions[i]);
         bank_counts[i] = local.size();
         if (!local.empty()) {
             const uint64_t ref = local.front().front();
@@ -1924,10 +2097,11 @@ inline BankGroupResult recover_region_bank_groups(
         for (auto a : banks[i]) {
             if (!region.contains(a)) continue;
             ++in_region;
+            const uint64_t adj = region.addr_offset.apply(a);
             const uint64_t ch = (region.interleave.enabled() && !region.interleave.has_channel)
-                                    ? region.interleave.channel_of(a)
+                                    ? region.interleave.channel_of(adj)
                                     : 0;
-            const uint64_t code = eval_masks(region.interleave.transform(a), region.functions);
+            const uint64_t code = eval_masks(region.interleave.transform(adj), region.functions);
             ++freq[std::make_pair(ch, code)];
         }
         if (in_region == 0) continue;
@@ -2089,10 +2263,11 @@ inline HierarchyResult recover_region_hierarchy(
         for (auto a : banks[i]) {
             if (!work.contains(a)) continue;
             ++in_region;
+            const uint64_t adj = work.addr_offset.apply(a);
             const uint64_t ch = (work.interleave.enabled() && !work.interleave.has_channel)
-                                    ? work.interleave.channel_of(a)
+                                    ? work.interleave.channel_of(adj)
                                     : 0;
-            const uint64_t code = eval_masks(work.interleave.transform(a), work.functions);
+            const uint64_t code = eval_masks(work.interleave.transform(adj), work.functions);
             ++freq[std::make_pair(ch, code)];
         }
         if (in_region == 0) continue;
@@ -2178,7 +2353,7 @@ inline HierarchyResult recover_region_hierarchy(
             for (auto a : banks[r_banks[p].index]) {
                 if (work.contains(a)) { pa = a; break; }
             }
-            const uint64_t u = eval_masks(work.interleave.transform(pa), unit_basis);
+            const uint64_t u = eval_masks(work.transform(pa), unit_basis);
             unit_samples[u].push_back(std::move(lat_vec));
         }
         std::map<uint64_t, std::vector<double>> unit_lat;
@@ -2281,7 +2456,7 @@ inline HierarchyResult recover_region_hierarchy(
                 for (auto a : banks[r_banks[p].index]) {
                     if (work.contains(a)) { pa = a; break; }
                 }
-                bank_mc[p] = eval_masks(work.interleave.transform(pa), ch_basis);
+                bank_mc[p] = eval_masks(work.transform(pa), ch_basis);
             }
         }
 

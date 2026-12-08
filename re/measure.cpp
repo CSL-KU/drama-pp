@@ -19,6 +19,7 @@
 #include <iterator>
 #include <math.h>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <fstream>
 #include <sched.h>
 #include <string>
@@ -463,9 +464,10 @@ static std::vector<std::vector<double>> probe_bank_groups(
             for (size_t idx : region_banks[r]) {
                 uint64_t pa = 0;
                 for (auto a : banks[idx]) if (reg.contains(a)) { pa = a; break; }
+                const uint64_t adj = reg.addr_offset.apply(pa);
                 const uint64_t ch = (reg.interleave.enabled() && !reg.interleave.has_channel)
-                                        ? reg.interleave.channel_of(pa) : 0;
-                const uint64_t target = reg.interleave.transform(pa);
+                                        ? reg.interleave.channel_of(adj) : 0;
+                const uint64_t target = reg.interleave.transform(adj);
                 const uint64_t local_code = drama::eval_masks(target, reg.functions);
                 const uint64_t bg_code = local_code >> within_bits;
                 auto& vec = by_bg[std::make_pair(ch, bg_code)];
@@ -577,8 +579,8 @@ static int solve_mapping(const drama::BankSets& banks,
         }
         bool sectioned = automatic || !ranges.empty();
         for (const auto& region : recovered) {
-            if (region.interleave.enabled() || !region.selectors.empty() ||
-                region.first != 0 || region.last != UINT64_MAX) {
+            if (region.addr_offset.enabled() || region.interleave.enabled() ||
+                !region.selectors.empty() || region.first != 0 || region.last != UINT64_MAX) {
                 sectioned = true;
                 break;
             }
@@ -642,7 +644,55 @@ static int solve_mapping(const drama::BankSets& banks,
     }
 }
 
-static drama::BankSets read_sets(const std::vector<std::string>& filenames) {
+static bool parse_set_filename_num(const std::string& name, uint64_t& num_out) {
+    if (name.size() < 8 || name.compare(0, 3, "set") != 0 ||
+        name.compare(name.size() - 4, 4, ".txt") != 0)
+        return false;
+    const std::string digits = name.substr(3, name.size() - 7);
+    if (digits.empty()) return false;
+    for (char ch : digits)
+        if (ch < '0' || ch > '9') return false;
+    try {
+        size_t used = 0;
+        num_out = std::stoull(digits, &used, 10);
+        return used == digits.size();
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+static std::vector<std::string> expand_set_inputs(const std::vector<std::string>& inputs) {
+    std::vector<std::string> files;
+    for (const auto& path : inputs) {
+        struct stat st;
+        if (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            DIR* dir = opendir(path.c_str());
+            if (!dir) throw std::runtime_error("cannot open directory: " + path);
+            std::vector<std::pair<uint64_t, std::string>> entries;
+            struct dirent* ent;
+            while ((ent = readdir(dir)) != nullptr) {
+                uint64_t num = 0;
+                const std::string name(ent->d_name);
+                if (!parse_set_filename_num(name, num)) continue;
+                std::string full = path;
+                if (!full.empty() && full.back() != '/') full += '/';
+                full += name;
+                entries.push_back(std::make_pair(num, std::move(full)));
+            }
+            closedir(dir);
+            if (entries.empty())
+                throw std::runtime_error("no set*.txt files found in directory: " + path);
+            std::sort(entries.begin(), entries.end());
+            for (auto& kv : entries) files.push_back(std::move(kv.second));
+        } else {
+            files.push_back(path);
+        }
+    }
+    return files;
+}
+
+static drama::BankSets read_sets(const std::vector<std::string>& inputs) {
+    const std::vector<std::string> filenames = expand_set_inputs(inputs);
     drama::BankSets banks;
     for (const auto& filename : filenames) {
         std::ifstream input(filename);
@@ -739,7 +789,7 @@ void usage()
     printf("  -n <max_noise_pct>  Max %% of timing outlier addresses to tolerate on fallback (0=strict, default: 1.0)\n");
     printf("  -A                  Automatically discover range/bit-selected mapping regions\n");
     printf("  -R <start:end>      Restrict to an inclusive physical range (repeatable, hex or decimal)\n");
-    printf("  -I <set_file>       Solve saved same-bank physical addresses without measuring (repeatable)\n");
+    printf("  -I <file|dir>       Solve saved same-bank set files or a directory of set*.txt without measuring (repeatable; accepts trailing files/globs)\n");
     printf("  -L                  Disable same-L1D-set filtering\n");
     printf("  -V                  Disable set validation\n");
     printf("  -G                  Disable bank-group / channel hierarchy detection\n");
@@ -880,6 +930,12 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    if (!input_sets.empty()) {
+        while (optind < argc) {
+            input_sets.push_back(argv[optind++]);
+        }
+    }
+
     if (optind != argc || g_start_bit < 0 || g_end_bit > 63 || g_start_bit > g_end_bit ||
         expected_sets < 2 || expected_sets > 1048576 || target_n < 8 || g_scale_factor <= 0 ||
         num_reads_outer == 0 || num_reads_inner == 0 ||
@@ -1011,7 +1067,8 @@ int main(int argc, char *argv[]) {
         }
         bool sectioned = loaded.size() > 1;
         for (const auto& reg : loaded)
-            if (reg.first != 0 || reg.last != UINT64_MAX || reg.interleave.enabled() || !reg.selectors.empty())
+            if (reg.first != 0 || reg.last != UINT64_MAX || reg.addr_offset.enabled() ||
+                reg.interleave.enabled() || !reg.selectors.empty())
                 sectioned = true;
         drama::write_map(std::cout, loaded, sectioned);
         munmap(mapping, mapping_size);
