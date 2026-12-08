@@ -803,5 +803,97 @@ int main() {
         }
     }
 
+    // Cross-region basis alignment: two ranks split at a non-power-of-two boundary
+    // (0x4_8000_0000 = 2 GiB + 16 GiB) sharing the same GF(2) bank subspace where
+    // bits 33 and 34 vary in Region 0 but are constant in Region 1. Dropping bits
+    // 33 and 34 flips the minimum-weight basis winner in Region 1 unless aligned.
+    {
+        // f0 = {10, 14, 18, 22, 33, 34} (weight 6 in R0, 4 in R1)
+        // f1 = {11, 15, 19, 23, 33}     (weight 5 in R0, 4 in R1)
+        // f2 = {10, 12, 14, 16, 18, 20, 22} (weight 7 in R0, 7 in R1)
+        // Notice f0 ^ f2 = {12, 16, 20, 33, 34}: weight 5 in R0, 3 in R1!
+        // And f0 ^ f1 ^ f2 = {11, 12, 15, 16, 19, 20, 23, 34}: weight 8 in R0, 7 in R1.
+        // Engineer a pair A (weight 6 in R0 & R1) vs B = A ^ g (weight 7 in R0, 5 in R1):
+        const uint64_t g0 = bits({10, 14, 33, 34});
+        const uint64_t g1 = bits({11, 15, 33});
+        const uint64_t g2 = bits({10, 12, 14, 16, 20, 24}); // weight 6; g0^g2 = {12,16,20,24,33,34} wt 6 in R0, wt 4 in R1
+        const uint64_t b0 = bits({13, 17, 21, 33});         // bank-within-BG
+
+        Region r0;
+        r0.first = 0x100000000ULL;
+        r0.last  = 0x47fffffffULL; // bits 33 & 34 both vary
+        r0.functions = {b0, g0, g1, g2};
+
+        Region r1;
+        r1.first = 0x480000000ULL;
+        r1.last  = 0x5ffffffffULL; // bit 33 == 0, bit 34 == 1 (constant); bits 31,32 cover {01,10,11}
+        r1.functions = {b0, g0, g1, g2};
+
+        const auto rank_sets = samples({r0, r1}, 32, 918273);
+        SolverOptions auto_opt;
+        auto_opt.automatic = true;
+        auto_opt.low = 6;
+        auto_opt.high = 35;
+        auto aligned = recover(rank_sets, {}, auto_opt);
+        assert(aligned.size() == 2);
+        assert(aligned[0].functions.size() == 4 && aligned[1].functions.size() == 4);
+        const uint64_t low33 = (1ULL << 33) - 1;
+        for (size_t k = 0; k < 4; ++k) {
+            assert(aligned[1].functions[k] == (aligned[0].functions[k] & low33));
+        }
+
+        // Also test hierarchy alignment: Region 0 detects BG (3 bits = 8 BGs, 2 banks/BG),
+        // Region 1 has uniform noise (0 BG bits) -> Region 1 still aligns its basis order
+        // to Region 0's projected nested basis without fabricating BG metadata on Region 1.
+        const size_t N = rank_sets.size();
+        std::vector<std::vector<double>> timings(N, std::vector<double>(N, 0.0));
+        std::mt19937_64 rng(314159);
+        std::normal_distribution<double> noise(0.0, 0.4);
+        for (size_t i = 0; i < N; ++i) {
+            const uint64_t ai = rank_sets[i].front();
+            const bool in_r0_i = aligned[0].contains(ai);
+            const uint64_t bgi = parity(ai & g0) | (parity(ai & g1) << 1) | (parity(ai & g2) << 2);
+            for (size_t j = i + 1; j < N; ++j) {
+                const uint64_t aj = rank_sets[j].front();
+                const bool in_r0_j = aligned[0].contains(aj);
+                const uint64_t bgj = parity(aj & g0) | (parity(aj & g1) << 1) | (parity(aj & g2) << 2);
+                double t = 500.0 + noise(rng);
+                if (in_r0_i && in_r0_j && bgi == bgj) t += 25.0;
+                timings[i][j] = timings[j][i] = t;
+            }
+        }
+        auto aligned_h = aligned;
+        const auto hres = recover_hierarchy(rank_sets, aligned_h, timings);
+        assert(hres.size() == 2 && aligned_h[0].bank_group_bits == 3 && aligned_h[1].bank_group_bits == 0);
+        for (size_t k = 0; k < 4; ++k) {
+            assert(aligned_h[1].functions[k] == (aligned_h[0].functions[k] & low33));
+        }
+
+        // When BOTH regions detect the same BG hierarchy, both keep bank_group_bits == 3
+        // and display identical projected masks line-for-line.
+        for (size_t i = 0; i < N; ++i) {
+            const uint64_t ai = rank_sets[i].front();
+            const bool in_r1_i = aligned[1].contains(ai);
+            const uint64_t bgi = parity(ai & g0) | (parity(ai & g1) << 1) | (parity(ai & g2) << 2);
+            for (size_t j = i + 1; j < N; ++j) {
+                const uint64_t aj = rank_sets[j].front();
+                const bool in_r1_j = aligned[1].contains(aj);
+                const uint64_t bgj = parity(aj & g0) | (parity(aj & g1) << 1) | (parity(aj & g2) << 2);
+                if (in_r1_i && in_r1_j && bgi == bgj) {
+                    timings[i][j] += 25.0;
+                    timings[j][i] += 25.0;
+                }
+            }
+        }
+        auto aligned_both = aligned;
+        const auto hres_both = recover_hierarchy(rank_sets, aligned_both, timings);
+        assert(hres_both.size() == 2 && aligned_both[0].bank_group_bits == 3 &&
+               aligned_both[1].bank_group_bits == 3);
+        for (size_t k = 0; k < 4; ++k) {
+            assert(aligned_both[1].functions[k] == (aligned_both[0].functions[k] & low33));
+            assert(hres_both[1].nested_functions[k] == aligned_both[1].functions[k]);
+        }
+    }
+
     std::cout << "Mapping solver and format tests passed\n";
 }

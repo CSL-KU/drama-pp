@@ -1136,6 +1136,98 @@ inline std::pair<size_t, size_t> count_mismatches(const BankSets& sets, const st
     return std::make_pair(mismatches, total);
 }
 
+inline bool same_gf2_span(const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) {
+    if (a.size() != b.size()) return false;
+    LinearBasis ba;
+    for (uint64_t m : a)
+        if (!ba.add(m)) return false;
+    LinearBasis bb;
+    for (uint64_t m : b)
+        if (!bb.add(m)) return false;
+    for (uint64_t m : b)
+        if (ba.add(m)) return false;
+    return true;
+}
+
+// When multiple regions share the exact same GF(2) bank subspace once projected
+// onto a region's observed varying bits (e.g., two ranks split at a non-power-of-two
+// boundary where upper address bits are constant in the smaller region), reuse the
+// richer region's projected basis so both regions display matching XOR functions.
+inline void align_region_bases(const BankSets& sets, std::vector<Region>& regions) {
+    const size_t n = regions.size();
+    if (n < 2) return;
+
+    std::vector<uint64_t> active(n, 0);
+    std::vector<size_t> bank_counts(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        const BankSets local = transform_sets(restrict_sets(sets, regions[i]), regions[i].interleave);
+        bank_counts[i] = local.size();
+        if (!local.empty()) {
+            const uint64_t ref = local.front().front();
+            uint64_t var = 0;
+            for (const auto& bank : local)
+                for (uint64_t addr : bank) var |= addr ^ ref;
+            active[i] = var;
+        }
+        for (uint64_t m : regions[i].functions) active[i] |= m;
+    }
+
+    auto hier_score = [](const Region& r) -> size_t {
+        return (r.channel_bits > 0 ? 4 : 0) +
+               (r.subchannel_bits > 0 ? 2 : 0) +
+               (r.bank_group_bits > 0 ? 1 : 0);
+    };
+
+    std::vector<size_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const size_t ha = hier_score(regions[a]), hb = hier_score(regions[b]);
+        if (ha != hb) return ha > hb;
+        const int pa = __builtin_popcountll(active[a]), pb = __builtin_popcountll(active[b]);
+        if (pa != pb) return pa > pb;
+        if (bank_counts[a] != bank_counts[b]) return bank_counts[a] > bank_counts[b];
+        return a < b;
+    });
+
+    auto tail_vec = [](const std::vector<uint64_t>& v, size_t k) {
+        return std::vector<uint64_t>(v.end() - static_cast<std::ptrdiff_t>(k), v.end());
+    };
+
+    for (size_t ti = 1; ti < n; ++ti) {
+        const size_t t = order[ti];
+        Region& target = regions[t];
+        const size_t m = target.functions.size();
+        if (m == 0) continue;
+
+        for (size_t ri = 0; ri < ti; ++ri) {
+            const size_t r = order[ri];
+            const Region& ref = regions[r];
+            if (ref.functions.size() != m) continue;
+            if (ref.interleave.ways != target.interleave.ways ||
+                ref.interleave.shift != target.interleave.shift) continue;
+            if ((target.bank_group_bits > 0 && ref.bank_group_bits != target.bank_group_bits) ||
+                (target.subchannel_bits > 0 && ref.subchannel_bits != target.subchannel_bits) ||
+                (target.channel_bits > 0 && ref.channel_bits != target.channel_bits)) continue;
+
+            std::vector<uint64_t> proj(m);
+            for (size_t k = 0; k < m; ++k) proj[k] = ref.functions[k] & active[t];
+            if (!same_gf2_span(proj, target.functions)) continue;
+            if (target.bank_group_bits > 0 &&
+                !same_gf2_span(tail_vec(proj, target.bank_group_bits),
+                               tail_vec(target.functions, target.bank_group_bits))) continue;
+            if (target.subchannel_bits > 0 &&
+                !same_gf2_span(tail_vec(proj, target.subchannel_bits),
+                               tail_vec(target.functions, target.subchannel_bits))) continue;
+            if (target.channel_bits > 0 &&
+                !same_gf2_span(tail_vec(proj, target.channel_bits),
+                               tail_vec(target.functions, target.channel_bits))) continue;
+
+            target.functions = std::move(proj);
+            break;
+        }
+    }
+}
+
 inline std::vector<Region> recover(const BankSets& sets, std::vector<Region> ranges,
                                   const SolverOptions& options) {
     if (options.low < 0 || options.high > 63 || options.low > options.high)
@@ -1179,6 +1271,7 @@ inline std::vector<Region> recover(const BankSets& sets, std::vector<Region> ran
         }
         if (result.size() > options.max_regions) throw std::runtime_error("too many mapping regions");
     }
+    align_region_bases(sets, result);
     return result;
 }
 
@@ -1670,6 +1763,16 @@ inline std::vector<BankGroupResult> recover_bank_groups(
         }
         results.push_back(std::move(res));
     }
+    align_region_bases(banks, regions);
+    for (size_t i = 0; i < regions.size(); ++i) {
+        if (results[i].found && !results[i].nested_functions.empty()) {
+            results[i].nested_functions = regions[i].functions;
+            const size_t bg_bits = regions[i].bank_group_bits;
+            results[i].functions.assign(
+                regions[i].functions.end() - static_cast<std::ptrdiff_t>(bg_bits),
+                regions[i].functions.end());
+        }
+    }
     return results;
 }
 
@@ -1933,6 +2036,12 @@ inline std::vector<HierarchyResult> recover_hierarchy(
             region.channel_bits = res.channel_bits;
         }
         results.push_back(std::move(res));
+    }
+    align_region_bases(banks, regions);
+    for (size_t i = 0; i < regions.size(); ++i) {
+        if (!results[i].nested_functions.empty()) {
+            results[i].nested_functions = regions[i].functions;
+        }
     }
     return results;
 }
