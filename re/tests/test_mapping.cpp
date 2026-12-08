@@ -505,6 +505,31 @@ int main() {
         // 8. median_threshold stays unaffected by high-threshold outliers.
         assert(median_threshold({355, 360, 358, 410, 356}) == 358);
         assert(median_threshold({}) == 0);
+
+        // 9. Quantized timer histograms (e.g. AMD Zen 3 36-cycle RDTSC ticks):
+        //    adjacent ticks 324 and 360 have 35 empty bins between them (0 missing ticks),
+        //    which must NOT be mistaken for a valley before the true 360..468 gap.
+        {
+            std::vector<size_t> zen_bad1(2000, 0);
+            zen_bad1[324] = 5216; zen_bad1[360] = 463; zen_bad1[468] = 103; zen_bad1[504] = 13;
+            km = run_th(zen_bad1);
+            assert(km.threshold >= 370 && km.threshold <= 460);
+
+            std::vector<size_t> zen_bad2(2000, 0);
+            zen_bad2[324] = 2515; zen_bad2[360] = 110; zen_bad2[468] = 206; zen_bad2[504] = 31;
+            km = run_th(zen_bad2);
+            assert(km.threshold >= 370 && km.threshold <= 460);
+
+            std::vector<size_t> zen_396(2000, 0);
+            zen_396[324] = 4095; zen_396[360] = 901; zen_396[396] = 1; zen_396[468] = 93; zen_396[504] = 94;
+            km = run_th(zen_396);
+            assert(km.threshold >= 400 && km.threshold <= 460);
+
+            std::vector<size_t> zen_last(2000, 0);
+            zen_last[324] = 1; zen_last[468] = 60; zen_last[504] = 30;
+            km = run_th(zen_last);
+            assert(km.threshold >= 360 && km.threshold <= 460);
+        }
     }
 
     // Bank-group format, lookup, and GF(2) subspace recovery tests (nested representation).
@@ -1000,6 +1025,62 @@ int main() {
         assert(h2[0].channel_found && h2[0].channels == 8);
         assert(rec_2d[0].bank_group_bits == 6 && rec_2d[0].subchannel_bits == 4 &&
                rec_2d[0].channel_bits == 3);
+    }
+
+    // Asymmetric 1R + 2R dual-channel (48 banks): Ch0 (bit 8 == 0) has 2 ranks split
+    // at non-power-of-two 0x240000000 (1GiB PCI hole + 8GiB), while Ch1 (bit 8 == 1)
+    // has 1 rank (16 banks) spanning the entire physical range. Solver must split by
+    // selector bit 8 first (3 regions = 48 banks, zero bank fragmentation), rather than
+    // tearing Ch1's 16 banks in half across 0x240000000 (2 regions = 64 banks).
+    {
+        const uint64_t split_boundary = 0x240000000ULL;
+        const std::vector<uint64_t> bank_fns = {bits({14}), bits({15}), bits({16}), bits({17})};
+        Region ch0_r0, ch0_r1, ch1_r0;
+        ch0_r0.first = 0x1000000ULL;
+        ch0_r0.last = split_boundary - 1;
+        ch0_r0.selectors = {Selector{bits({8}), 0}};
+        ch0_r0.functions = bank_fns;
+
+        ch0_r1.first = split_boundary;
+        ch0_r1.last = 0x42fffffffULL;
+        ch0_r1.selectors = {Selector{bits({8}), 0}};
+        ch0_r1.functions = bank_fns;
+
+        ch1_r0.first = 0x1000000ULL;
+        ch1_r0.last = 0x42fffffffULL;
+        ch1_r0.selectors = {Selector{bits({8}), 1}};
+        ch1_r0.functions = bank_fns;
+
+        const std::vector<Region> truth_48 = {ch0_r0, ch0_r1, ch1_r0};
+        const auto sets_48 = samples(truth_48, 60, 4848);
+        assert(sets_48.size() == 48);
+
+        const auto map_48 = recover(sets_48, {}, automatic);
+        assert(map_48.size() == 3);
+        uint64_t total_banks = 0;
+        for (const auto& r : map_48) total_banks += r.bank_count();
+        assert(total_banks == 48);
+        verify(sets_48, map_48);
+        verify_predictions(truth_48, sets_48, map_48);
+        // Every physical bank (including all 16 Ch1 banks spanning 0x240000000) must
+        // receive a single consistent global bank_id across all of its addresses.
+        std::set<uint64_t> ids_48;
+        for (const auto& bank : sets_48) {
+            const uint64_t bid = bank_id(map_48, bank.front());
+            assert(ids_48.insert(bid).second);
+            for (auto a : bank) assert(bank_id(map_48, a) == bid);
+        }
+
+        // Cross-range and inter-channel outliers under tolerant recovery (-n 1.0).
+        auto noisy_48 = sets_48;
+        noisy_48[0].push_back(sets_48[20].front());  // Ch0 R0 bank gets 1 Ch0 R1 outlier
+        noisy_48[35].push_back(sets_48[5].front());  // Ch1 bank gets 1 Ch0 R0 outlier
+        must_fail([&] { recover(noisy_48, {}, automatic); });
+        const auto noisy_map_48 = recover(noisy_48, {}, tolerant);
+        assert(noisy_map_48.size() == 3);
+        const auto m48 = count_mismatches(noisy_48, noisy_map_48);
+        assert(m48.first == 2);
+        verify_predictions(truth_48, sets_48, noisy_map_48);
     }
 
     std::cout << "Mapping solver and format tests passed\n";

@@ -427,63 +427,94 @@ inline bool verify_recovered_region(const BankSets& local, const Region& region,
     return true;
 }
 
+inline std::vector<uint64_t> range_cut_points(const std::vector<Region>& regions) {
+    std::vector<uint64_t> cuts;
+    cuts.reserve(regions.size() * 2);
+    for (const auto& r : regions) {
+        cuts.push_back(r.first);
+        if (r.last < UINT64_MAX) cuts.push_back(r.last + 1);
+    }
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    return cuts;
+}
+
 inline bool verify_recovered_regions(const BankSets& local, const std::vector<Region>& regions,
                                      double max_outlier_rate) {
     if (regions.empty()) return false;
-    std::map<std::pair<uint64_t, uint64_t>, std::vector<size_t>> by_range;
-    for (size_t i = 0; i < regions.size(); ++i)
-        by_range[std::make_pair(regions[i].first, regions[i].last)].push_back(i);
+    std::vector<uint64_t> offsets(regions.size(), 0);
+    uint64_t code_off = 0;
+    for (size_t i = 0; i < regions.size(); ++i) {
+        offsets[i] = code_off;
+        const uint64_t cnt = regions[i].bank_count();
+        if (code_off > UINT64_MAX - cnt) return false;
+        code_off += cnt;
+    }
 
     size_t total_samples = 0;
     for (const auto& s : local) total_samples += s.size();
     const size_t max_allowed = size_t(double(total_samples) * max_outlier_rate);
 
-    // Every address in local must match exactly one recovered region.
-    for (const auto& s : local) {
-        for (auto a : s) {
-            size_t matches = 0;
-            for (const auto& r : regions)
-                if (r.contains(a)) ++matches;
-            if (matches != 1) return false;
-        }
-    }
+    // Partition physical space into elementary range intervals defined by all
+    // region boundaries so nested selector + range trees (e.g. asymmetric 1R+2R
+    // channels where only one channel splits at a rank boundary) verify cleanly.
+    const auto cuts = range_cut_points(regions);
+    const size_t num_intervals = cuts.size() + 1;
+    std::vector<std::set<uint64_t>> interval_codes(num_intervals);
 
     size_t mismatches = 0;
-    for (const auto& kv : by_range) {
-        std::set<uint64_t> range_codes;
-        for (const auto& s : local) {
-            std::map<uint64_t, size_t> freq;
-            size_t count = 0;
-            for (auto a : s) {
-                if (a < kv.first.first || a > kv.first.second) continue;
-                uint64_t id = 0;
-                uint64_t code_off = 0;
-                bool matched = false;
-                for (size_t idx : kv.second) {
-                    const uint64_t cnt = regions[idx].bank_count();
-                    if (regions[idx].contains(a)) {
-                        if (matched) return false;
-                        matched = true;
-                        id = code_off + regions[idx].color(a);
-                    }
-                    code_off += cnt;
+    for (const auto& s : local) {
+        std::map<uint64_t, size_t> global_freq;
+        std::map<size_t, std::map<uint64_t, size_t>> by_interval;
+        for (auto a : s) {
+            size_t matches = 0;
+            uint64_t gid = 0;
+            for (size_t r = 0; r < regions.size(); ++r) {
+                if (regions[r].contains(a)) {
+                    ++matches;
+                    gid = offsets[r] + regions[r].color(a);
                 }
-                if (!matched) return false;
-                ++count;
-                ++freq[id];
             }
-            if (count == 0) continue;
+            if (matches != 1) return false;
+            const size_t iv = size_t(std::upper_bound(cuts.begin(), cuts.end(), a) - cuts.begin());
+            ++global_freq[gid];
+            ++by_interval[iv][gid];
+        }
+        uint64_t global_best_id = 0;
+        size_t global_best_cnt = 0;
+        for (const auto& f : global_freq) {
+            if (f.second > global_best_cnt) {
+                global_best_cnt = f.second;
+                global_best_id = f.first;
+            }
+        }
+        const size_t global_mism = s.size() - global_best_cnt;
+        const bool has_global_dom =
+            (max_outlier_rate > 0.0 && global_best_cnt * 2 > s.size() && global_mism <= max_allowed);
+
+        for (const auto& ikv : by_interval) {
+            size_t count = 0;
             uint64_t best_id = 0;
             size_t best_cnt = 0;
-            for (const auto& f : freq) {
+            for (const auto& f : ikv.second) {
+                count += f.second;
                 if (f.second > best_cnt) {
                     best_cnt = f.second;
                     best_id = f.first;
                 }
             }
+            if (has_global_dom && best_id != global_best_id && count <= global_mism) {
+                // Tiny cross-range outlier fragment of a bank whose majority lives
+                // in another range: charge all of its addresses as outliers instead
+                // of treating them as a colliding bank in this interval.
+                mismatches += count;
+                if (mismatches > max_allowed) return false;
+                continue;
+            }
             if (best_cnt * 2 <= count) return false;
             mismatches += count - best_cnt;
-            if (mismatches > max_allowed || !range_codes.insert(best_id).second) return false;
+            if (mismatches > max_allowed || !interval_codes[ikv.first].insert(best_id).second)
+                return false;
         }
     }
     return true;
@@ -890,6 +921,50 @@ inline bool majority_partition_banks(const BankSets& local, const BankSets& targ
     return mismatches > 0 && !left_local.empty() && !right_local.empty();
 }
 
+// Analogous to majority_partition_banks for physical range splits when
+// max_outlier_rate > 0: if every bank lies overwhelmingly on one side of
+// `boundary` within the outlier budget, assign each bank to its majority side
+// so single cross-range outliers do not create spurious colliding 1-element
+// fragments on the opposite side.
+inline bool majority_partition_range(const BankSets& local, uint64_t boundary,
+                                     size_t max_allowed,
+                                     BankSets& left_local, BankSets& right_local) {
+    size_t mismatches = 0;
+    left_local.clear();
+    right_local.clear();
+    for (size_t i = 0; i < local.size(); ++i) {
+        size_t right_cnt = 0;
+        for (auto a : local[i])
+            if (a >= boundary) ++right_cnt;
+        const size_t left_cnt = local[i].size() - right_cnt;
+        const size_t maj = right_cnt > left_cnt ? right_cnt : left_cnt;
+        if (maj * 2 <= local[i].size()) return false;
+        mismatches += local[i].size() - maj;
+        if (mismatches > max_allowed) return false;
+        if (right_cnt > left_cnt) right_local.push_back(local[i]);
+        else left_local.push_back(local[i]);
+    }
+    return mismatches > 0 && !left_local.empty() && !right_local.empty();
+}
+
+inline size_t count_region_fragmentation(const BankSets& local, const std::vector<Region>& regions,
+                                         double max_outlier_rate) {
+    size_t total_fragments = 0;
+    for (const auto& bank : local) {
+        size_t regions_hit = 0;
+        for (const auto& r : regions) {
+            size_t hits = 0;
+            for (auto a : bank)
+                if (r.contains(a)) ++hits;
+            if (hits == 0) continue;
+            if (max_outlier_rate > 0.0 && hits * 20 < bank.size()) continue;
+            ++regions_hit;
+        }
+        if (regions_hit > 1) total_fragments += regions_hit - 1;
+    }
+    return total_fragments;
+}
+
 struct Split {
     Region left, right;
     double loss;
@@ -897,6 +972,7 @@ struct Split {
     size_t imbalance;
     int selector_weight = 0;
     bool clean_partition = false;
+    bool solves_one_side = false;
 };
 
 inline bool discover(const BankSets& sets, const Region& region, const SolverOptions& options,
@@ -932,12 +1008,19 @@ inline bool discover(const BankSets& sets, const Region& region, const SolverOpt
     std::vector<Split> splits;
     const auto consider = [&](Region left, Region right, bool check_interleave) {
         const bool is_selector_split = left.selectors.size() > region.selectors.size();
+        const bool is_range_split = left.last != right.last;
         bool clean_partition = false;
         BankSets left_sets, right_sets;
-        if (is_selector_split && options.max_outlier_rate > 0.0) {
+        if (options.max_outlier_rate > 0.0) {
             BankSets left_maj, right_maj;
-            if (majority_partition_banks(local, target, left.selectors.back().mask,
+            if (is_selector_split &&
+                majority_partition_banks(local, target, left.selectors.back().mask,
                                          max_allowed, left_maj, right_maj)) {
+                clean_partition = true;
+                left_sets = restrict_sets(left_maj, left);
+                right_sets = restrict_sets(right_maj, right);
+            } else if (!is_selector_split && is_range_split &&
+                       majority_partition_range(local, right.first, max_allowed, left_maj, right_maj)) {
                 clean_partition = true;
                 left_sets = restrict_sets(left_maj, left);
                 right_sets = restrict_sets(right_maj, right);
@@ -961,7 +1044,7 @@ inline bool discover(const BankSets& sets, const Region& region, const SolverOpt
         // spans the boundary and is consequently present in both children.
         double loss_a = double(a.samples) * a.collisions / a.banks;
         double loss_b = double(b.samples) * b.collisions / b.banks;
-        if (is_selector_split && options.max_outlier_rate > 0.0 && split.repeated == 0) {
+        if ((is_selector_split || clean_partition) && options.max_outlier_rate > 0.0 && split.repeated == 0) {
             std::vector<uint64_t> dummy_fn;
             if (a.collisions > 0) {
                 const std::vector<size_t> zeros_a(left_target.size(), 0);
@@ -1003,11 +1086,12 @@ inline bool discover(const BankSets& sets, const Region& region, const SolverOpt
                 }
             }
         }
+        split.solves_one_side = (loss_a == 0.0 || loss_b == 0.0);
         split.loss = loss_a + loss_b;
         // Slightly prefer strongly aligned controller boundaries when nearby
         // cuts explain almost the same observations. This avoids introducing
         // extra bank bits just to absorb one sparse fragment across a boundary.
-        if (left.last != right.last)
+        if (is_range_split)
             split.loss += 0.1 * (63 - __builtin_ctzll(right.first));
         split.imbalance = a.samples > b.samples ? a.samples - b.samples : b.samples - a.samples;
         split.left = std::move(left);
@@ -1075,63 +1159,158 @@ inline bool discover(const BankSets& sets, const Region& region, const SolverOpt
     });
     // Bounded backtracking allows a first split whose children still need
     // different mappings, without partitioning indefinitely to fit noise.
-    const size_t attempts = std::min(size_t(4), splits.size());
-    for (size_t i = 0; i < attempts; ++i) {
-        std::vector<Region> children;
+    // When the lowest-loss split fragments physical banks across a boundary
+    // (repeated > 0, e.g. asymmetric 1R+2R dual-channel where only one channel
+    // splits at a rank boundary), also consider lossless (repeated == 0) splits
+    // so intact channels are separated before splitting the multi-rank channel.
+    std::vector<size_t> trial_indices;
+    auto push_unique = [&](size_t idx) {
+        if (std::find(trial_indices.begin(), trial_indices.end(), idx) == trial_indices.end())
+            trial_indices.push_back(idx);
+    };
+    if (!splits.empty() && splits[0].repeated > 0) {
+        size_t added_solved = 0;
+        for (size_t i = 0; i < splits.size() && added_solved < 2; ++i) {
+            if (splits[i].repeated == 0 && splits[i].solves_one_side) {
+                push_unique(i);
+                ++added_solved;
+            }
+        }
+    }
+    const size_t base_attempts = std::min(size_t(4), splits.size());
+    for (size_t i = 0; i < base_attempts; ++i) push_unique(i);
+
+    std::vector<size_t> extra_lossless;
+    if (!splits.empty() && splits[0].repeated > 0) {
+        for (size_t i = 0; i < splits.size() && extra_lossless.size() < 2; ++i) {
+            if (splits[i].repeated == 0 &&
+                std::find(trial_indices.begin(), trial_indices.end(), i) == trial_indices.end()) {
+                extra_lossless.push_back(i);
+            }
+        }
+    }
+
+    auto try_split = [&](size_t idx, std::vector<Region>& children) -> bool {
+        const auto& sp = splits[idx];
         const BankSets* left_src = &local;
         const BankSets* right_src = &local;
         BankSets left_maj, right_maj;
-        if (splits[i].clean_partition) {
-            if (!majority_partition_banks(local, target, splits[i].left.selectors.back().mask,
-                                          max_allowed, left_maj, right_maj))
-                continue;
+        if (sp.clean_partition) {
+            const bool is_sel = sp.left.selectors.size() > region.selectors.size();
+            const bool ok = is_sel
+                ? majority_partition_banks(local, target, sp.left.selectors.back().mask,
+                                           max_allowed, left_maj, right_maj)
+                : majority_partition_range(local, sp.right.first, max_allowed, left_maj, right_maj);
+            if (!ok) return false;
             left_src = &left_maj;
             right_src = &right_maj;
         }
-        if (discover(*left_src, splits[i].left, options, depth + 1, children, nodes) &&
-            discover(*right_src, splits[i].right, options, depth + 1, children, nodes) &&
-            children.size() <= options.max_regions &&
-            (options.max_outlier_rate == 0.0 ||
-             verify_recovered_regions(local, children, options.max_outlier_rate))) {
-            result.insert(result.end(), children.begin(), children.end());
-            return true;
+        return discover(*left_src, sp.left, options, depth + 1, children, nodes) &&
+               discover(*right_src, sp.right, options, depth + 1, children, nodes) &&
+               children.size() <= options.max_regions &&
+               (options.max_outlier_rate == 0.0 ||
+                verify_recovered_regions(local, children, options.max_outlier_rate));
+    };
+
+    bool have_best = false;
+    size_t best_frag = SIZE_MAX;
+    std::vector<Region> best_children;
+
+    for (size_t idx : trial_indices) {
+        if (have_best && splits[idx].repeated >= best_frag) continue;
+        std::vector<Region> children;
+        if (!try_split(idx, children)) continue;
+        const size_t frag = count_region_fragmentation(local, children, options.max_outlier_rate);
+        if (!have_best || frag < best_frag ||
+            (frag == best_frag && children.size() < best_children.size())) {
+            have_best = true;
+            best_frag = frag;
+            best_children = std::move(children);
+            if (best_frag == 0) break;
         }
+    }
+    if (have_best && best_frag > 0) {
+        for (size_t idx : extra_lossless) {
+            if (nodes >= options.max_nodes) break;
+            std::vector<Region> children;
+            if (!try_split(idx, children)) continue;
+            const size_t frag = count_region_fragmentation(local, children, options.max_outlier_rate);
+            if (frag < best_frag || (frag == best_frag && children.size() < best_children.size())) {
+                best_frag = frag;
+                best_children = std::move(children);
+                if (best_frag == 0) break;
+            }
+        }
+    }
+    if (have_best) {
+        result.insert(result.end(), best_children.begin(), best_children.end());
+        return true;
     }
     return false;
 }
 
-// Count addresses that disagree with their bank set's dominant code within each physical range.
+// Count addresses that disagree with their bank set's dominant code within each
+// elementary physical range interval (matching verify_recovered_regions).
 inline std::pair<size_t, size_t> count_mismatches(const BankSets& sets, const std::vector<Region>& regions) {
-    std::map<std::pair<uint64_t, uint64_t>, std::vector<size_t>> by_range;
-    for (size_t i = 0; i < regions.size(); ++i)
-        by_range[std::make_pair(regions[i].first, regions[i].last)].push_back(i);
+    if (regions.empty()) return std::make_pair(size_t(0), size_t(0));
+    std::vector<uint64_t> offsets(regions.size(), 0);
+    uint64_t code_off = 0;
+    for (size_t i = 0; i < regions.size(); ++i) {
+        offsets[i] = code_off;
+        code_off += regions[i].bank_count();
+    }
+    const auto cuts = range_cut_points(regions);
     size_t mismatches = 0, total = 0;
-    for (const auto& kv : by_range) {
-        for (const auto& set : sets) {
-            std::map<uint64_t, size_t> freq;
-            size_t count = 0;
-            for (auto a : set) {
-                if (a < kv.first.first || a > kv.first.second) continue;
-                uint64_t id = 0;
-                bool matched = false;
-                uint64_t off = 0;
-                for (size_t idx : kv.second) {
-                    const uint64_t cnt = regions[idx].bank_count();
-                    if (regions[idx].contains(a)) {
-                        matched = true;
-                        id = off + regions[idx].color(a);
-                        break;
-                    }
-                    off += cnt;
+    for (const auto& set : sets) {
+        std::map<uint64_t, size_t> global_freq;
+        std::map<size_t, std::map<uint64_t, size_t>> by_interval;
+        std::map<size_t, size_t> iv_counts;
+        for (auto a : set) {
+            uint64_t gid = 0;
+            bool matched = false;
+            for (size_t r = 0; r < regions.size(); ++r) {
+                if (regions[r].contains(a)) {
+                    matched = true;
+                    gid = offsets[r] + regions[r].color(a);
+                    break;
                 }
-                ++count;
-                if (matched) ++freq[id];
             }
-            if (count == 0) continue;
-            size_t best = 0;
-            for (const auto& f : freq) best = std::max(best, f.second);
-            mismatches += count - best;
-            total += count;
+            const size_t iv = size_t(std::upper_bound(cuts.begin(), cuts.end(), a) - cuts.begin());
+            ++iv_counts[iv];
+            ++total;
+            if (matched) {
+                ++global_freq[gid];
+                ++by_interval[iv][gid];
+            }
+        }
+        uint64_t global_best_id = 0;
+        size_t global_best_cnt = 0;
+        for (const auto& f : global_freq) {
+            if (f.second > global_best_cnt) {
+                global_best_cnt = f.second;
+                global_best_id = f.first;
+            }
+        }
+        const size_t global_mism = set.size() - global_best_cnt;
+        const bool has_global_dom = (global_best_cnt * 2 > set.size());
+        for (const auto& ic : iv_counts) {
+            const size_t count = ic.second;
+            uint64_t best_id = 0;
+            size_t best_cnt = 0;
+            auto it = by_interval.find(ic.first);
+            if (it != by_interval.end()) {
+                for (const auto& f : it->second) {
+                    if (f.second > best_cnt) {
+                        best_cnt = f.second;
+                        best_id = f.first;
+                    }
+                }
+            }
+            if (has_global_dom && best_id != global_best_id && count <= global_mism) {
+                mismatches += count;
+            } else {
+                mismatches += count - best_cnt;
+            }
         }
     }
     return std::make_pair(mismatches, total);

@@ -160,6 +160,51 @@ inline KMeansThreshold find_kmeans_threshold(const size_t *hist, int min_bin, in
     const double span = c2 - c1;
     if (span < 2.0) return res;
 
+    // Detect quantized timer step (e.g. AMD Zen 3 RDTSC ticking in 36-cycle
+    // increments): adjacent timer ticks have (tick_step - 1) empty bins between
+    // them that are impossible timer readings rather than real valleys.
+    auto gcd_int = [](int a, int b) {
+        while (b != 0) {
+            const int t = a % b;
+            a = b;
+            b = t;
+        }
+        return a;
+    };
+    const size_t sig_min = std::max<size_t>(2, total / 1000);
+    int first_sig = -1;
+    int tick_step = 0;
+    size_t sig_bins = 0;
+    for (int b = min_bin; b <= hi; ++b) {
+        if (hist[b] < sig_min) continue;
+        if (first_sig < 0) first_sig = b;
+        else tick_step = gcd_int(tick_step, b - first_sig);
+        ++sig_bins;
+    }
+    if (sig_bins < 2) {
+        first_sig = -1;
+        tick_step = 0;
+        for (int b = min_bin; b <= hi; ++b) {
+            if (hist[b] == 0) continue;
+            if (first_sig < 0) first_sig = b;
+            else tick_step = gcd_int(tick_step, b - first_sig);
+        }
+    }
+    if (tick_step > 1) {
+        size_t on_grid = 0;
+        size_t sub_total = 0;
+        for (int b = min_bin; b <= hi; ++b) {
+            if (hist[b] == 0) continue;
+            sub_total += hist[b];
+            if ((b - first_sig) % tick_step == 0) on_grid += hist[b];
+        }
+        if (on_grid * 100 < sub_total * 99 || double(tick_step) * 2.0 > span) {
+            tick_step = 1;
+        }
+    } else {
+        tick_step = 1;
+    }
+
     int w_lo = std::max(min_bin + 1, (int)std::floor(c1 + 0.20 * span));
     int w_hi = std::min(hi, (int)std::ceil(c2 - 0.15 * span));
     if (w_lo > w_hi) {
@@ -168,17 +213,27 @@ inline KMeansThreshold find_kmeans_threshold(const size_t *hist, int min_bin, in
 
     struct EmptyRun { int start; int end; int len; };
     std::vector<EmptyRun> runs;
+    auto push_run = [&](int start, int end) {
+        int gs = start;
+        while (gs > min_bin && hist[gs - 1] == 0) --gs;
+        int ge = end;
+        while (ge < hi && hist[ge + 1] == 0) ++ge;
+        // On a quantized timer, a gap of (tick_step - 1) bins between adjacent
+        // ticks contains zero missing ticks and is not a valley.
+        if (tick_step > 1 && (ge - gs + 1) < tick_step) return;
+        runs.push_back(EmptyRun{start, end, end - start + 1});
+    };
     int cur_start = -1;
     for (int b = w_lo; b <= w_hi; ++b) {
         if (hist[b] == 0) {
             if (cur_start < 0) cur_start = b;
         } else if (cur_start >= 0) {
-            runs.push_back(EmptyRun{cur_start, b - 1, b - cur_start});
+            push_run(cur_start, b - 1);
             cur_start = -1;
         }
     }
     if (cur_start >= 0) {
-        runs.push_back(EmptyRun{cur_start, w_hi, w_hi - cur_start + 1});
+        push_run(cur_start, w_hi);
     }
 
     int found = 0;
@@ -192,12 +247,14 @@ inline KMeansThreshold find_kmeans_threshold(const size_t *hist, int min_bin, in
         int chosen = best_idx;
         // If an earlier significant empty valley (>= 5 bins) is separated from
         // the widest valley by a real sub-peak (>= 8 samples), prefer the earlier
-        // valley so multi-modal same-bank clusters are not cut in half.
+        // valley so multi-modal same-bank clusters are not cut in half — unless
+        // the intervening mass is a large different-bank lobe (e.g. cross-rank
+        // tRTRS on a dual-rank DIMM).
         for (int i = 0; i < best_idx; ++i) {
-            if (runs[i].len < 5) continue;
+            if (runs[i].len < std::max(5, tick_step)) continue;
             size_t between = 0;
             for (int b = runs[i].end + 1; b < runs[best_idx].start; ++b) between += hist[b];
-            if (between >= 8) {
+            if (between >= 8 && !(between > (size_t)cnt2 * 2 && between * 20 >= total)) {
                 chosen = i;
                 break;
             }
