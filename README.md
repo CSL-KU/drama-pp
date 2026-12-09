@@ -9,10 +9,14 @@ This code is based on [DRAMA](https://github.com/isec-tugraz/drama) and includes
 - Improved timing measurements.
 - Added recovery of separate XOR mappings for asymmetric physical ranges and
   single-bit or multi-bit XOR-selected regions (e.g., hashed multi-channel
-  controllers with mixed single-rank and dual-rank DIMMs).
+  controllers with mixed single-rank and dual-rank DIMMs), with
+  zero-fragmentation splitting and cross-region basis alignment.
 - Added recovery of non-power-of-two N-way channel interleaving (e.g., 3-channel
-  X99/Haswell-E and 6-channel Xeon) with automatic PCI-hole offset discovery and
+  X99/Haswell-E and 6-channel Xeon) and automatic PCI/MMIO hole / base-offset
+  normalization (`hole` / `offset`) for power-of-two linear regions, with
   optional timing-outlier tolerance.
+- Added multi-level DRAM hierarchy recovery (bank groups, sub-channels, and
+  memory controllers) and a `row_size` detector.
 - Additional changes for improved functionality, usability, reliability, and portability.
 
 To see all changes, run:
@@ -37,17 +41,17 @@ cd re
 make
 ```
 
-This produces the `measure` and `bank_id` binaries in `re/`. Run `make test`
-to exercise the solver and command-line tools with synthetic physical addresses;
-these tests do not require root or access to DRAM timing measurements.
+This produces the `measure`, `bank_id`, and `row_size` binaries in `re/`. Run
+`make test` to exercise the solver and command-line tools with synthetic
+physical addresses; these tests do not require root or access to DRAM timing
+measurements.
 
 ### Run
 
 Measure DRAM bank functions and save them to `map.txt`:
 
 ```
-./measure [-A] [-R <physical start:end>] [-I <set file>] [-b <start bit>] [-e <end bit>] [-c <cpu core>] [-r <scale factor>] [-m <memory size in MB>] [-g <memory size in GB>] [-i <outer loops>] [-j <inner loops>] [-s <expected sets>] [-q <sets for early quit>] [-t <threshold cycles>] [-T <val tolerance>] [-v <verbosity>] [-f <output file>] [-n <max noise pct>] [-L] [-V]
-
+./measure [-A] [-R <physical start:end>] [-I <file|dir>] [-P <map file>] [-b <start bit>] [-e <end bit>] [-c <cpu core>] [-r <scale factor>] [-m <memory size in MB>] [-g <memory size in GB>] [-i <outer loops>] [-j <inner loops>] [-s <expected sets>] [-q <sets for early quit>] [-t <threshold cycles>] [-T <val tolerance>] [-v <verbosity>] [-f <output file>] [-n <max noise pct>] [-L] [-V] [-D] [-G]
 ```
 
 Notes:
@@ -74,12 +78,18 @@ Notes:
   repeat for multiple non-overlapping ranges. Addresses accept hexadecimal or
   decimal values. Each range gets its own mapping. Combine with `-A` to discover
   additional partitions within these ranges.
-- `-I`: read a saved same-bank address set instead of measuring. Repeat once per
-  input set. This bypasses memory allocation, pagemap access, and CPU/priority
-  changes; each file contains one physical address per line, with optional `#`
-  comments. Only files explicitly passed to `-I` are read.
+- `-I`: solve saved same-bank address sets instead of measuring. Accepts one or
+  more set files (repeatable or via trailing positional args / shell globs such
+  as `-I set*.txt`) or a directory (e.g., `-I .`, automatically loading all
+  numerically sorted `set<N>.txt` files inside it). This bypasses memory
+  allocation, pagemap access, and CPU/priority changes; each file contains one
+  physical address per line, with optional `#` comments.
+- `-P`: probe DRAM hierarchy directly using an existing `map.txt` without
+  re-discovering same-bank sets.
 - `-L`: disable same-L1D-set filtering (enabled by default).
 - `-V`: disable validation of discovered set members (enabled by default).
+- `-D`: disable duplicate base-address checking across found sets.
+- `-G`: disable bank-group / sub-channel / channel hierarchy detection.
 
 When enabled, the same-L1D-set filter derives its address mask from the
 selected CPU's L1 data (or unified) cache line size and number of sets in Linux
@@ -194,35 +204,68 @@ interleave 3 6 0x40000000
 assigns `WAYS × 2^(number of functions)` disjoint bank IDs to a symmetric
 interleaved region (or `2^(number of functions)` per channel-specialized region).
 
-To solve existing timing sets without repeating measurements, explicitly list
-the files from **one measurement run**:
+### PCI/MMIO holes and base offsets
+
+On systems with a PCI/MMIO hole (e.g., a 2 GiB hole at `0x80000000-0xffffffff`
+on AMD Zen 5 DDR5), memory controllers subtract the hole size from physical
+addresses above 4 GiB before applying XOR bank hashes. When sampled addresses
+span multiple GiB regions, `measure` automatically detects this normalization
+(without needing `-A`) and emits either `hole START-END` (when samples sit on
+both sides of the hole) or `offset BYTES` (when all samples lie above it):
+
+```text
+[0x0-0xffffffffffffffff]
+hole 0x80000000-0xffffffff
+8
+19
+12 21 26 31
+9 22 27 32
+10 23 28 33
+13 24 29 34
+11 20 25 30 35
+6 9 10 11 12 13
+```
+
+See [re/PCI_HOLE_ADDRESSING.md](re/PCI_HOLE_ADDRESSING.md) for details on the
+`PA -> DA -> bank_id` conversion.
+
+### Offline solving and `bank_id`
+
+To solve existing timing sets from **one measurement run** without repeating
+measurements, pass a directory or shell glob to `-I`:
 
 ```sh
-args=()
-for n in {1..32}; do args+=(-I "set${n}.txt"); done
-./measure -A "${args[@]}" -f asymmetric-map.txt
+./measure -A -I . -f asymmetric-map.txt
+./measure -A -I set*.txt -f asymmetric-map.txt
 ```
 
 Do not combine stale `setN.txt` files from different runs. Recovery verifies
-that every sampled address within each region has its set's local bank code,
-and that distinct sets in that region have distinct codes. Recovery failure
-returns a nonzero status and leaves the existing map file untouched. Small bank
-fragments, including single addresses, are allowed when the region as a whole
-provides enough equations: at least eight nonzero same-bank differences and at
-least as many as there are varying address bits in the search window. All
-fragments still have to satisfy the recovered functions and have distinct codes.
+that every sampled address within each region has its set's local bank code
+(within any `-n` outlier budget), and that distinct sets in that region have
+distinct codes. Recovery failure returns a nonzero status and leaves the
+existing map file untouched. Small bank fragments, including single addresses,
+are allowed when the region as a whole provides enough equations: at least
+eight nonzero same-bank differences and at least as many as there are varying
+address bits in the search window. All fragments still have to satisfy the
+recovered functions and have distinct codes.
+
 Region discovery searches single address-bit selectors, multi-bit linear XOR
 selectors derived from the parent GF(2) nullspace (for hashed channel/DIMM
 interleaving), and physical boundaries inferred from gaps between sampled
-addresses (up to 512 boundary candidates per node), preferring strongly aligned
-boundaries and lower-weight selectors when the evidence is similar.
-The search allows eight splits along each path, 16 output regions, and up to
-256 search nodes per input range. Use `-R` for known boundaries. Without
-`-R`, automatic output covers the sampled address envelope rounded to 4KiB;
-it does not establish the mapping of unsampled RAM or locate reserved holes.
-Recovered boundaries are hypotheses supported by samples; measurements close
-to a boundary or explicit `-R` ranges are needed to establish its exact location.
-Capture both output streams to include recovery errors in a log:
+addresses (up to 512 boundary candidates per node), preferring zero-fragmentation
+partitions (separating intact channels before splitting a multi-rank channel),
+strongly aligned boundaries, and lower-weight selectors when the evidence is
+similar. Under `-n` outlier tolerance, majority partitioning keeps isolated
+timing outliers from creating spurious fragments across split boundaries, and
+equivalent GF(2) bases are aligned across regions after recovery. The search
+allows eight splits along each path, 16 output regions, and up to 256 search
+nodes per input range. Use `-R` for known boundaries. Without `-R`, automatic
+output covers the sampled address envelope rounded to 4KiB; it does not
+establish the mapping of unsampled RAM (aside from PCI/MMIO holes inferred via
+`hole`/`offset`). Recovered boundaries are hypotheses supported by samples;
+measurements close to a boundary or explicit `-R` ranges are needed to establish
+its exact location. Capture both output streams to include recovery errors in a
+log:
 
 ```sh
 sudo ./measure -A -s 32 -g 4 -v 2 -f asymmetric-map.txt > log.txt 2>&1
@@ -232,16 +275,27 @@ Look up an address using either a legacy flat map or a region map:
 
 ```sh
 ./bank_id asymmetric-map.txt 0x123456780
-./bank_id -c asymmetric-map.txt 0x123456780  # Also print cache set indices
+./bank_id -g asymmetric-map.txt 0x123456780  # Also print bank-group ID
+./bank_id -H asymmetric-map.txt 0x123456780  # Also print BG, sub-channel, channel IDs
+./bank_id -c asymmetric-map.txt 0x123456780  # Also print L1D/L2/L3 cache set indices
 ```
 
-`bank_id` selects the matching region and applies its functions to the original
-physical address. It gives regions disjoint bank-code spaces using cumulative
-offsets of `2^(number of functions)`. Bank codes are inferred labels, not
-controller bank numbers; their ordering can change between recoveries. Regions
-are labeled independently, including when a physical bank spans two ranges.
-Unmatched or ambiguously matched addresses are errors. The older `region` /
-`selector` file format is also accepted.
+`bank_id` selects the matching region, applies any `hole`/`offset` and
+`interleave` transforms to obtain the normalized DRAM address, and evaluates
+the region's XOR functions. It gives regions disjoint bank-code spaces using
+cumulative offsets of each region's `bank_count()` (`2^(number of functions)`,
+or `WAYS × 2^(number of functions)` for symmetric interleaved regions). Bank
+codes are inferred labels, not controller bank numbers; their ordering can
+change between recoveries. Regions are labeled independently, including when a
+physical bank spans two ranges. Unmatched, in-hole, or ambiguously matched
+addresses are errors. The older `region` / `selector` file format is also
+accepted.
+
+### Design Documentation
+
+- [re/ASYMMETRIC_DIMMS.md](re/ASYMMETRIC_DIMMS.md): Multi-region modeling, automatic partitioning, and asymmetric DIMM recovery.
+- [re/PCI_HOLE_ADDRESSING.md](re/PCI_HOLE_ADDRESSING.md): `PA -> DA -> bank_id` translation with PCI/MMIO holes and base offsets.
+- [re/HIERARCHY.md](re/HIERARCHY.md): Automatic bank-group, sub-channel, and memory-controller hierarchy recovery.
 
 ## DRAM Bank Map Database
 See: [Found-DRAM-BankMap.md](./Found-DRAM-BankMap.md) for examples of discovered DRAM bank-mapping functions.
@@ -258,8 +312,9 @@ See: [Found-DRAM-BankMap.md](./Found-DRAM-BankMap.md) for examples of discovered
 
 ## Limitations
 Each recovered region must have a linear or affine XOR mapping over the selected
-physical address bits (or after N-way channel de-interleaving). Automatic
-partitioning supports contiguous ranges, N-way modulo channel interleaving, and
+physical address bits (after optional `hole`/`offset` normalization and/or N-way
+channel de-interleaving). Automatic partitioning supports contiguous ranges,
+PCI/MMIO holes and base offsets, N-way modulo channel interleaving, and
 single-bit or multi-bit linear XOR selectors; arbitrary nonlinear selectors and
 excessively noisy or mislabeled timing sets may prevent recovery. The map is
 validated against supplied samples, so sufficient address diversity and coverage
