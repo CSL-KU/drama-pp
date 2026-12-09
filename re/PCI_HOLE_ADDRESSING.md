@@ -56,24 +56,43 @@ flowchart LR
 ### Step 1 — Range & Hole Check
 Verify `PA` falls within the region `[first, last]` and is **not** inside the MMIO hole:
 * Reject if $H_{\text{start}} \le \text{PA} \le H_{\text{end}}$ (in-hole address; not DRAM).
-* For an unconditional base/TAD offset (`offset S`, used when only memory above a hole or TAD base is mapped), reject if $\text{PA} < S$.
+* For an unconditional base/TAD offset (`offset S`, used when only memory above a hole or TAD base is mapped), reject if $\text{PA} \lt S$.
 
 ### Step 2 — Normalize `PA` to `DA`
 Remove the hole shift before any bit extraction or XORing:
 
-$$\text{DA} = \begin{cases} \text{PA} & \text{if } \text{PA} < H_{\text{start}} \\ \text{PA} - H_{\text{size}} & \text{if } \text{PA} \ge T \end{cases}$$
+$$
+\text{DA} = \begin{cases}
+\text{PA} & \text{if } \text{PA} < H_{\text{start}} \\
+\text{PA} - H_{\text{size}} & \text{if } \text{PA} \ge T
+\end{cases}
+$$
 
 *(On systems with multiple disjoint MMIO holes or multiple TAD windows, subtract the cumulative size of all holes below `PA`, i.e., apply the TAD region's base offset.)*
 
 ### Step 3 — Evaluate Interleave (if any) and XOR Functions on `DA`
 1. **Optional non-power-of-two channel interleave** (e.g., 3-channel or 6-channel platforms with ways $W$ and granularity shift $s$):
-   $$\text{ch} = (\text{DA} \gg s) \bmod W, \qquad \text{DA}' = \Bigl(\bigl((\text{DA} \gg s) / W\bigr) \ll s\Bigr) \mid \bigl(\text{DA} \mathbin{\&} ((1 \ll s) - 1)\bigr)$$
+
+   $$
+   \text{ch} = \left\lfloor \frac{\text{DA}}{2^s} \right\rfloor \bmod W, \qquad
+   \text{DA}' = \left\lfloor \frac{\lfloor \text{DA} / 2^s \rfloor}{W} \right\rfloor \cdot 2^s + (\text{DA} \bmod 2^s)
+   $$
+
    *(For standard power-of-two systems, $\text{DA}' = \text{DA}$.)*
+
 2. **XOR bank hash evaluation:** Given $k$ linearly independent bit masks $M_0, \dots, M_{k-1}$:
-   $$b_i = \text{parity}(\text{DA}' \mathbin{\&} M_i) = \bigoplus_{j \in M_i} \bigl((\text{DA}' \gg j) \mathbin{\&} 1\bigr)$$
+
+   $$
+   b_i = \bigoplus_{j \in M_i} \left(\left\lfloor \frac{\text{DA}'}{2^j} \right\rfloor \bmod 2\right)
+   $$
+
 3. **Pack into a bank index:**
-   $$\text{bank\_id} = \sum_{i=0}^{k-1} b_i \cdot 2^i \in [0, 2^k - 1]$$
-   *(With non-power-of-two interleaving: $\text{bank\_id} = \text{ch} \cdot 2^k + \sum_{i=0}^{k-1} b_i \cdot 2^i$.)*
+
+   $$
+   \text{bank} = \sum_{i=0}^{k-1} b_i \cdot 2^i \in [0, 2^k - 1]
+   $$
+
+   *(With non-power-of-two interleaving: $\text{bank} = \text{ch} \cdot 2^k + \sum_{i=0}^{k-1} b_i \cdot 2^i$.)*
 
 > **Note on bank numbering:** Software timing side-channels recover the $k$-dimensional GF(2) subspace $V_{\text{bank}}$ up to an invertible linear transformation over $\mathbb{F}_2$. Whether two addresses map to the **same physical bank** (row-buffer conflict equivalence class) is basis-invariant; the integer label `0 .. 2^k - 1` depends on the chosen basis in `map.txt`.
 
@@ -85,7 +104,9 @@ $$\text{DA} = \begin{cases} \text{PA} & \text{if } \text{PA} < H_{\text{start}} 
 
 Unlike DDR4 (one 64-bit channel per DIMM), **each DDR5 DIMM is split into two independent 32-bit sub-channels** (Channel A and Channel B) with independent command/address buses and bank state machines:
 
-$$2\text{ DIMMs} \times 2\text{ sub-channels/DIMM} \times 2\text{ ranks/DIMM} \times 32\text{ banks/rank} = 256\text{ independent banks}\;(2^8)$$
+$$
+2\text{ DIMMs} \times 2\text{ sub-channels/DIMM} \times 2\text{ ranks/DIMM} \times 32\text{ banks/rank} = 256\text{ independent banks}\;(2^8)
+$$
 
 ### 3.2 Recovered Mapping (`map.txt`)
 
@@ -107,7 +128,14 @@ hole 0x80000000-0xffffffff
 Explicitly, for any DRAM address `PA` (`PA < 0x80000000` or `PA >= 0x100000000`):
 
 1. **Normalize:**
-   $$\text{DA} = (\text{PA} \ge \text{0x100000000})\ ?\ (\text{PA} - \text{0x80000000}) : \text{PA}$$
+
+   $$
+   \text{DA} = \begin{cases}
+   \text{PA} & \text{if } \text{PA} < \text{0x80000000} \\
+   \text{PA} - \text{0x80000000} & \text{if } \text{PA} \ge \text{0x100000000}
+   \end{cases}
+   $$
+
 2. **Compute the 8 bits of `bank_id` (LSB0 bit numbering):**
 
 | `bank_id` bit | XOR equation on `DA` | Hex mask |

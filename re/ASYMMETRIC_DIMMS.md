@@ -40,7 +40,7 @@ In [bank_mapping.h](bank_mapping.h#L505-L520), `bank_id(regions, address)` assig
 
 * Each region contributes `region.bank_count()` IDs (`2^m`, or `WAYS * 2^m` for a symmetric unspecialized `interleave` region).
 * An address must match **exactly one** region (`region.contains(address)`). Matching zero regions (unmapped / in-hole) or more than one region (overlapping map) raises an error.
-* If region $r$ matches, its global ID is $\bigl(\sum_{i < r} \text{bank\_count}(i)\bigr) + \text{region}[r].\text{color}(\text{address})$.
+* If region $r$ matches, its global ID is $\sum_{i \lt r} N_i + c_r$, where $N_i$ is `regions[i].bank_count()` and $c_r$ is `regions[r].color(address)`.
 
 ### Example Map Formats
 
@@ -171,9 +171,9 @@ flowchart TD
 
 ### 4.1 Non-Power-of-Two Asymmetric Interleaving (`try_interleave`, Mode 2)
 
-In [mapping_solver.h](mapping_solver.h#L616-L714), `detect_interleave()` tests $W \in \{3, 6, 5, 7, 12\}$ and shift $s \in [\text{low}, \min(\text{high}, 20)]$. If every bank set has a consistent channel residue $(\text{PA} \gg s) \bmod W$:
+In [mapping_solver.h](mapping_solver.h#L616-L714), `detect_interleave()` tests $W \in \lbrace 3, 6, 5, 7, 12 \rbrace$ and shift $s \in [\text{low}, \min(\text{high}, 20)]$. If every bank set has a consistent channel residue $(\text{PA} \gg s) \bmod W$:
 * **Mode 1 (symmetric)** attempts a single shared XOR basis across all $W$ channels after trying candidate PCI-hole/TAD offsets.
-* **Mode 2 (asymmetric, `-A`)** activates when channels host different DIMM geometries: it ranks candidate offsets by how many channels fit cleanly, partitions bank sets by their dominant channel $c \in \{0, \dots, W-1\}$, attaches `channel c` to each child `Region`, and recurses with `discover()`—allowing each channel to recover its own XOR functions, bank count, or even further rank/range sub-splits.
+* **Mode 2 (asymmetric, `-A`)** activates when channels host different DIMM geometries: it ranks candidate offsets by how many channels fit cleanly, partitions bank sets by their dominant channel $c \in \lbrace 0, \dots, W-1 \rbrace$, attaches `channel c` to each child `Region`, and recurses with `discover()`—allowing each channel to recover its own XOR functions, bank count, or even further rank/range sub-splits.
 
 ### 4.2 Multi-Bit XOR Channel/DIMM Selectors (`collect_xor_selectors`)
 
@@ -186,8 +186,12 @@ Modern multi-channel controllers (such as Intel Xeon Haswell-EP / Skylake-SP) ha
 ### 4.3 Data-Driven Physical Range Boundaries
 
 Rather than scanning a fixed coarse grid (such as multiples of 256 MiB), `discover()` ([mapping_solver.h](mapping_solver.h#L1292-L1322)) derives candidate range cuts directly from the sorted observed physical addresses:
-* Between every pair of consecutive addresses $(a_{i-1}, a_i)$, it computes the **most aligned power-of-two boundary** separating them:
-  $$b = 63 - \text{clz}(a_{i-1} \oplus a_i), \qquad \text{boundary} = a_i \mathbin{\&} (\sim 0\text{ULL} \ll b)$$
+* Between every pair of consecutive addresses $(a_{i-1}, a_i)$, it computes the **most aligned power-of-two boundary** separating them (`b = 63 - clz(a_{i-1} ^ a_i)`, `boundary = a_i & (~0ULL << b)`):
+
+  $$
+  b = 63 - \operatorname{clz}(a_{i-1} \oplus a_i), \qquad \text{boundary} = \left\lfloor \frac{a_i}{2^b} \right\rfloor \cdot 2^b
+  $$
+
 * Candidates are prioritized by trailing-zero alignment (`ctz`), capped at 512 per node, and refine locally as ranges shrink.
 * This automatically captures **arbitrary non-power-of-two boundaries** (e.g., 3 GiB Flex-Mode splits, `0x240000000` rank splits above a 1 GiB PCI hole, and 32 MiB remapped tails with as few as 3–8 addresses per bank).
 
