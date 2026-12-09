@@ -63,7 +63,7 @@ Remove the hole shift before any bit extraction or XORing:
 
 $$
 \text{DA} = \begin{cases}
-\text{PA} & \text{if } \text{PA} < H_{\text{start}} \\
+\text{PA} & \text{if } \text{PA} \lt H_{\text{start}} \\
 \text{PA} - H_{\text{size}} & \text{if } \text{PA} \ge T
 \end{cases}
 $$
@@ -71,28 +71,29 @@ $$
 *(On systems with multiple disjoint MMIO holes or multiple TAD windows, subtract the cumulative size of all holes below `PA`, i.e., apply the TAD region's base offset.)*
 
 ### Step 3 — Evaluate Interleave (if any) and XOR Functions on `DA`
-1. **Optional non-power-of-two channel interleave** (e.g., 3-channel or 6-channel platforms with ways $W$ and granularity shift $s$):
 
-   $$
-   \text{ch} = \left\lfloor \frac{\text{DA}}{2^s} \right\rfloor \bmod W, \qquad
-   \text{DA}' = \left\lfloor \frac{\lfloor \text{DA} / 2^s \rfloor}{W} \right\rfloor \cdot 2^s + (\text{DA} \bmod 2^s)
-   $$
+**1. Optional non-power-of-two channel interleave** (e.g., 3-channel or 6-channel platforms with ways $W$ and granularity shift $s$):
 
-   *(For standard power-of-two systems, $\text{DA}' = \text{DA}$.)*
+$$
+\text{ch} = \left\lfloor \frac{\text{DA}}{2^s} \right\rfloor \bmod W, \qquad
+\text{DA}' = \left\lfloor \frac{\lfloor \text{DA} / 2^s \rfloor}{W} \right\rfloor \cdot 2^s + (\text{DA} \bmod 2^s)
+$$
 
-2. **XOR bank hash evaluation:** Given $k$ linearly independent bit masks $M_0, \dots, M_{k-1}$:
+*(For standard power-of-two systems, $\text{DA}' = \text{DA}$.)*
 
-   $$
-   b_i = \bigoplus_{j \in M_i} \left(\left\lfloor \frac{\text{DA}'}{2^j} \right\rfloor \bmod 2\right)
-   $$
+**2. XOR bank hash evaluation:** Given $k$ linearly independent bit masks $M_0, \dots, M_{k-1}$:
 
-3. **Pack into a bank index:**
+$$
+b_i = \bigoplus_{j \in M_i} \left(\left\lfloor \frac{\text{DA}'}{2^j} \right\rfloor \bmod 2\right)
+$$
 
-   $$
-   \text{bank} = \sum_{i=0}^{k-1} b_i \cdot 2^i \in [0, 2^k - 1]
-   $$
+**3. Pack into a bank index:**
 
-   *(With non-power-of-two interleaving: $\text{bank} = \text{ch} \cdot 2^k + \sum_{i=0}^{k-1} b_i \cdot 2^i$.)*
+$$
+\text{bank} = \sum_{i=0}^{k-1} b_i \cdot 2^i \in [0, 2^k - 1]
+$$
+
+*(With non-power-of-two interleaving: $\text{bank} = \text{ch} \cdot 2^k + \sum_{i=0}^{k-1} b_i \cdot 2^i$.)*
 
 > **Note on bank numbering:** Software timing side-channels recover the $k$-dimensional GF(2) subspace $V_{\text{bank}}$ up to an invertible linear transformation over $\mathbb{F}_2$. Whether two addresses map to the **same physical bank** (row-buffer conflict equivalence class) is basis-invariant; the integer label `0 .. 2^k - 1` depends on the chosen basis in `map.txt`.
 
@@ -127,16 +128,16 @@ hole 0x80000000-0xffffffff
 
 Explicitly, for any DRAM address `PA` (`PA < 0x80000000` or `PA >= 0x100000000`):
 
-1. **Normalize:**
+**1. Normalize:**
 
-   $$
-   \text{DA} = \begin{cases}
-   \text{PA} & \text{if } \text{PA} < \text{0x80000000} \\
-   \text{PA} - \text{0x80000000} & \text{if } \text{PA} \ge \text{0x100000000}
-   \end{cases}
-   $$
+$$
+\text{DA} = \begin{cases}
+\text{PA} & \text{if } \text{PA} \lt \text{0x80000000} \\
+\text{PA} - \text{0x80000000} & \text{if } \text{PA} \ge \text{0x100000000}
+\end{cases}
+$$
 
-2. **Compute the 8 bits of `bank_id` (LSB0 bit numbering):**
+**2. Compute the 8 bits of `bank_id` (LSB0 bit numbering):**
 
 | `bank_id` bit | XOR equation on `DA` | Hex mask |
 | :---: | :--- | :--- |

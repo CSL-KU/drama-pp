@@ -185,12 +185,11 @@ Modern multi-channel controllers (such as Intel Xeon Haswell-EP / Skylake-SP) ha
 
 ### 4.3 Data-Driven Physical Range Boundaries
 
-Rather than scanning a fixed coarse grid (such as multiples of 256 MiB), `discover()` ([mapping_solver.h](mapping_solver.h#L1292-L1322)) derives candidate range cuts directly from the sorted observed physical addresses:
-* Between every pair of consecutive addresses $(a_{i-1}, a_i)$, it computes the **most aligned power-of-two boundary** separating them (`b = 63 - clz(a_{i-1} ^ a_i)`, `boundary = a_i & (~0ULL << b)`):
+Rather than scanning a fixed coarse grid (such as multiples of 256 MiB), `discover()` ([mapping_solver.h](mapping_solver.h#L1292-L1322)) derives candidate range cuts directly from the sorted observed physical addresses. Between every pair of consecutive addresses $(a_{i-1}, a_i)$, it computes the **most aligned power-of-two boundary** separating them (`b = 63 - clz(a_{i-1} ^ a_i)`, `boundary = a_i & (~0ULL << b)`):
 
-  $$
-  b = 63 - \operatorname{clz}(a_{i-1} \oplus a_i), \qquad \text{boundary} = \left\lfloor \frac{a_i}{2^b} \right\rfloor \cdot 2^b
-  $$
+$$
+b = 63 - \operatorname{clz}(a_{i-1} \oplus a_i), \qquad \text{boundary} = \left\lfloor \frac{a_i}{2^b} \right\rfloor \cdot 2^b
+$$
 
 * Candidates are prioritized by trailing-zero alignment (`ctz`), capped at 512 per node, and refine locally as ranges shrink.
 * This automatically captures **arbitrary non-power-of-two boundaries** (e.g., 3 GiB Flex-Mode splits, `0x240000000` rank splits above a 1 GiB PCI hole, and 32 MiB remapped tails with as few as 3–8 addresses per bank).
