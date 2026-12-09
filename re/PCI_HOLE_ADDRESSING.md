@@ -27,10 +27,10 @@ Inside the memory controller (AMD Data Fabric / UMC, Intel IMC / TAD), the hole 
 
 ### Non-Linearity of Binary Borrow Over GF(2)
 
-Subtracting a hole size $H_{\text{size}}$ (for example, $2\text{ GiB} = 2^{31} = \text{0x80000000}$) is **not linear over $\mathbb{F}_2$** whenever the bit at $\log_2(H_{\text{size}})$ varies:
+Subtracting a hole size $`H_{\text{size}}`$ (for example, $`2\text{ GiB} = 2^{31} = \text{0x80000000}`$) is **not linear over $`\mathbb{F}_2`$** whenever the bit at $`\log_2(H_{\text{size}})`$ varies:
 
-* When $\text{PA} \ge 4\text{ GiB}$ and **bit 31 = 1**: subtracting $2^{31}$ flips bit 31 with **no borrow** into bits 32+.
-* When $\text{PA} \ge 4\text{ GiB}$ and **bit 31 = 0**: subtracting $2^{31}$ flips bit 31 **and borrows from bit 32**, cascading into bits 33, 34, 35, … whenever consecutive upper bits are 0.
+* When $`\text{PA} \ge 4\text{ GiB}`$ and **bit 31 = 1**: subtracting $`2^{31}`$ flips bit 31 with **no borrow** into bits 32+.
+* When $`\text{PA} \ge 4\text{ GiB}`$ and **bit 31 = 0**: subtracting $`2^{31}`$ flips bit 31 **and borrows from bit 32**, cascading into bits 33, 34, 35, … whenever consecutive upper bits are 0.
 
 Because DDR5 memory controllers commonly fold upper row bits (such as bits 30–35) into the bank hash functions, evaluating XOR masks on raw `PA` fails across multi-GiB address ranges:
 
@@ -41,7 +41,7 @@ Because DDR5 memory controllers commonly fold upper row bits (such as bits 30–
 
 ## 2. General Physical-to-Bank Conversion Pipeline
 
-For any platform with a PCI/MMIO hole $[H_{\text{start}}, H_{\text{end}}]$ (where $T = H_{\text{end}} + 1$ and $H_{\text{size}} = T - H_{\text{start}}$), translating a physical address `PA` to a bank index requires three steps:
+For any platform with a PCI/MMIO hole $`[H_{\text{start}}, H_{\text{end}}]`$ (where $`T = H_{\text{end}} + 1`$ and $`H_{\text{size}} = T - H_{\text{start}}`$), translating a physical address `PA` to a bank index requires three steps:
 
 ```mermaid
 flowchart LR
@@ -55,8 +55,8 @@ flowchart LR
 
 ### Step 1 — Range & Hole Check
 Verify `PA` falls within the region `[first, last]` and is **not** inside the MMIO hole:
-* Reject if $H_{\text{start}} \le \text{PA} \le H_{\text{end}}$ (in-hole address; not DRAM).
-* For an unconditional base/TAD offset (`offset S`, used when only memory above a hole or TAD base is mapped), reject if $\text{PA} \lt S$.
+* Reject if $`H_{\text{start}} \le \text{PA} \le H_{\text{end}}`$ (in-hole address; not DRAM).
+* For an unconditional base/TAD offset (`offset S`, used when only memory above a hole or TAD base is mapped), reject if $`\text{PA} < S`$.
 
 ### Step 2 — Normalize `PA` to `DA`
 Remove the hole shift before any bit extraction or XORing:
@@ -72,16 +72,16 @@ $$
 
 ### Step 3 — Evaluate Interleave (if any) and XOR Functions on `DA`
 
-**1. Optional non-power-of-two channel interleave** (e.g., 3-channel or 6-channel platforms with ways $W$ and granularity shift $s$):
+**1. Optional non-power-of-two channel interleave** (e.g., 3-channel or 6-channel platforms with ways $`W`$ and granularity shift $`s`$):
 
 $$
 \text{ch} = \left\lfloor \frac{\text{DA}}{2^s} \right\rfloor \bmod W, \qquad
 \text{DA}' = \left\lfloor \frac{\lfloor \text{DA} / 2^s \rfloor}{W} \right\rfloor \cdot 2^s + (\text{DA} \bmod 2^s)
 $$
 
-*(For standard power-of-two systems, $\text{DA}' = \text{DA}$.)*
+*(For standard power-of-two systems, $`\text{DA}' = \text{DA}`$.)*
 
-**2. XOR bank hash evaluation:** Given $k$ linearly independent bit masks $M_0, \dots, M_{k-1}$:
+**2. XOR bank hash evaluation:** Given $`k`$ linearly independent bit masks $`M_0, \dots, M_{k-1}`$:
 
 $$
 b_i = \bigoplus_{j \in M_i} \left(\left\lfloor \frac{\text{DA}'}{2^j} \right\rfloor \bmod 2\right)
@@ -93,9 +93,9 @@ $$
 \text{bank} = \sum_{i=0}^{k-1} b_i \cdot 2^i \in [0, 2^k - 1]
 $$
 
-*(With non-power-of-two interleaving: $\text{bank} = \text{ch} \cdot 2^k + \sum_{i=0}^{k-1} b_i \cdot 2^i$.)*
+*(With non-power-of-two interleaving: $`\text{bank} = \text{ch} \cdot 2^k + \sum_{i=0}^{k-1} b_i \cdot 2^i`$.)*
 
-> **Note on bank numbering:** Software timing side-channels recover the $k$-dimensional GF(2) subspace $V_{\text{bank}}$ up to an invertible linear transformation over $\mathbb{F}_2$. Whether two addresses map to the **same physical bank** (row-buffer conflict equivalence class) is basis-invariant; the integer label `0 .. 2^k - 1` depends on the chosen basis in `map.txt`.
+> **Note on bank numbering:** Software timing side-channels recover the $`k`$-dimensional GF(2) subspace $`V_{\text{bank}}`$ up to an invertible linear transformation over $`\mathbb{F}_2`$. Whether two addresses map to the **same physical bank** (row-buffer conflict equivalence class) is basis-invariant; the integer label `0 .. 2^k - 1` depends on the chosen basis in `map.txt`.
 
 ---
 
