@@ -1264,5 +1264,57 @@ int main() {
         bad_parse("[0x0-0xffffffffffffffff]\nhole 0x100-0x1ff\noffset 0x100\n6\n");     // hole + offset
     }
 
+    // Regression: asymmetric 2-channel Flex Memory (8GiB 2R ChA + 4GiB 1R ChB)
+    // with a multi-bit XOR channel hash, a 9GiB range boundary spanned by ChA banks,
+    // and timing outliers in both ranges. Automatic recovery with outlier tolerance
+    // must locate the 9GiB boundary and not misclassify spanning ChA halves as outliers.
+    {
+        const uint64_t ch_hash = bits({7, 12, 14, 16, 18, 20, 22, 24, 26});
+        Region cha_lo, chb_lo, cha_hi;
+        cha_lo.first = 0x1000000ULL;
+        cha_lo.last = 0x23fffffffULL;
+        cha_lo.selectors = {Selector{ch_hash, 0}};
+        cha_lo.functions = {bits({14}), bits({6, 22}), bits({19, 23}), bits({20, 24}), bits({21, 25})};
+
+        chb_lo.first = 0x1000000ULL;
+        chb_lo.last = 0x23fffffffULL;
+        chb_lo.selectors = {Selector{ch_hash, 1}};
+        chb_lo.functions = {bits({6, 21}), bits({18, 22}), bits({19, 23}), bits({20, 24})};
+
+        cha_hi.first = 0x240000000ULL;
+        cha_hi.last = 0x33fffffffULL;
+        cha_hi.functions = {bits({13}), bits({6, 21}), bits({18, 22}), bits({19, 23}), bits({20, 24})};
+
+        const auto s_cha_lo = samples({cha_lo}, 35, 9901);
+        const auto s_chb_lo = samples({chb_lo}, 75, 9902);
+        const auto s_cha_hi = samples({cha_hi}, 95, 9903);
+        BankSets flex_clean(48);
+        for (size_t i = 0; i < 32; ++i) {
+            flex_clean[i] = s_cha_lo[i];
+            flex_clean[i].insert(flex_clean[i].end(), s_cha_hi[i].begin(), s_cha_hi[i].end());
+        }
+        for (size_t i = 0; i < 16; ++i) flex_clean[32 + i] = s_chb_lo[i];
+
+        BankSets flex_noisy = flex_clean;
+        // Inject 1 outlier in >=9GiB and 4 outliers in <9GiB into bank 0 (ChA).
+        flex_noisy[0].push_back(s_cha_hi[7].front());
+        flex_noisy[0].push_back(s_cha_lo[3].front());
+        flex_noisy[0].push_back(s_cha_lo[11].front());
+        flex_noisy[0].push_back(s_chb_lo[2].front());
+        flex_noisy[0].push_back(s_chb_lo[5].front());
+
+        SolverOptions tol_auto = automatic;
+        tol_auto.max_outlier_rate = 0.01;
+        const auto flex_map = recover(flex_noisy, {}, tol_auto);
+        assert(flex_map.size() == 3);
+        const auto mism = count_mismatches(flex_noisy, flex_map);
+        assert(mism.first == 5);
+        verify(flex_clean, flex_map);
+        BankSets sep = s_cha_lo;
+        sep.insert(sep.end(), s_chb_lo.begin(), s_chb_lo.end());
+        sep.insert(sep.end(), s_cha_hi.begin(), s_cha_hi.end());
+        verify_predictions({cha_lo, chb_lo, cha_hi}, sep, flex_map);
+    }
+
     std::cout << "Mapping solver and format tests passed\n";
 }

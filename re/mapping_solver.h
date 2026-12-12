@@ -529,8 +529,9 @@ inline bool verify_recovered_regions(const BankSets& local, const std::vector<Re
                     best_id = f.first;
                 }
             }
-            if (has_global_dom && best_id != global_best_id && count <= global_mism) {
-                // Tiny cross-range outlier fragment of a bank whose majority lives
+            if (has_global_dom && best_id != global_best_id && count <= global_mism &&
+                count * 20 < s.size()) {
+                // Tiny cross-range outlier fragment (<5% of the bank) whose majority lives
                 // in another range: charge all of its addresses as outliers instead
                 // of treating them as a colliding bank in this interval.
                 mismatches += count;
@@ -1126,7 +1127,7 @@ inline size_t count_region_fragmentation(const BankSets& local, const std::vecto
             for (auto a : bank)
                 if (r.contains(a)) ++hits;
             if (hits == 0) continue;
-            if (max_outlier_rate > 0.0 && hits * 20 < bank.size()) continue;
+            if (max_outlier_rate > 0.0 && hits * 10 < bank.size()) continue;
             ++regions_hit;
         }
         if (regions_hit > 1) total_fragments += regions_hit - 1;
@@ -1217,7 +1218,11 @@ inline bool discover(const BankSets& sets, const Region& region, const SolverOpt
         // spans the boundary and is consequently present in both children.
         double loss_a = double(a.samples) * a.collisions / a.banks;
         double loss_b = double(b.samples) * b.collisions / b.banks;
-        if ((is_selector_split || clean_partition) && options.max_outlier_rate > 0.0 && split.repeated == 0) {
+        const bool try_robust_score =
+            options.max_outlier_rate > 0.0 &&
+            (((is_selector_split || clean_partition) && split.repeated == 0) ||
+             (is_range_split && check_interleave));
+        if (try_robust_score) {
             std::vector<uint64_t> dummy_fn;
             if (a.collisions > 0) {
                 const std::vector<size_t> zeros_a(left_target.size(), 0);
@@ -1399,7 +1404,7 @@ inline bool discover(const BankSets& sets, const Region& region, const SolverOpt
             have_best = true;
             best_frag = frag;
             best_children = std::move(children);
-            if (best_frag == 0) break;
+            if (best_frag == 0 || (splits[idx].repeated == 0 && best_children.size() == 2)) break;
         }
     }
     if (have_best && best_frag > 0) {
@@ -1479,7 +1484,8 @@ inline std::pair<size_t, size_t> count_mismatches(const BankSets& sets, const st
                     }
                 }
             }
-            if (has_global_dom && best_id != global_best_id && count <= global_mism) {
+            if (has_global_dom && best_id != global_best_id && count <= global_mism &&
+                count * 20 < set.size()) {
                 mismatches += count;
             } else {
                 mismatches += count - best_cnt;
