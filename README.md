@@ -296,6 +296,7 @@ accepted.
 - [re/ASYMMETRIC_DIMMS.md](re/ASYMMETRIC_DIMMS.md): Multi-region modeling, automatic partitioning, and asymmetric DIMM recovery.
 - [re/PCI_HOLE_ADDRESSING.md](re/PCI_HOLE_ADDRESSING.md): `PA -> DA -> bank_id` translation with PCI/MMIO holes and base offsets.
 - [re/HIERARCHY.md](re/HIERARCHY.md): Automatic bank-group, sub-channel, and memory-controller hierarchy recovery.
+- [re/L1D_SET_CONFLICT.md](re/L1D_SET_CONFLICT.md): L1D cache-set conflict serialization in DRAMA timing loops and mitigation in `measure` and `row_size`.
 
 ## DRAM Bank Map Database
 See: [Found-DRAM-BankMap.md](./Found-DRAM-BankMap.md) for examples of discovered DRAM bank-mapping functions.

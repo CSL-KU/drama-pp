@@ -243,6 +243,8 @@ class CliTests(unittest.TestCase):
             # Help exits 0 and prints usage.
             help_res = self.run_cli("row_size", "-h")
             self.assertIn("row-buffer", help_res.stderr)
+            self.assertIn("-L", help_res.stderr)
+            self.run_cli("row_size", "-L", "-h")
             # Invalid arguments fail cleanly.
             self.run_cli("row_size", "-t", "0", ok=False)
             self.run_cli("row_size", "-w", "3", ok=False)

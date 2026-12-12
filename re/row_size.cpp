@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
 #include <iomanip>
@@ -53,6 +54,7 @@ struct Options {
     size_t outer = 3;
     size_t line_size = 0;  // 0 = auto
     int cpu = -1;          // -1 = pin to current CPU
+    bool enable_l1d_filter = true; // -L disables same-L1D-set filtering
     bool verbose = false;
 };
 
@@ -468,6 +470,65 @@ struct MemoryPool {
     }
 };
 
+// ---------------- L1D cache-set conflict filter ----------------
+
+struct L1dFilter {
+    bool enabled = false;
+    uint64_t set_mask = 0;
+    uint64_t line_size = 0;
+    uint64_t num_sets = 0;
+
+    void init(int cpu) {
+        enabled = false;
+        set_mask = 0;
+        line_size = 0;
+        num_sets = 0;
+        if (cpu < 0) cpu = 0;
+        const std::string cache_path = "/sys/devices/system/cpu/cpu" +
+                                       std::to_string(cpu) + "/cache";
+        DIR *cache_dir = opendir(cache_path.c_str());
+        if (!cache_dir) return;
+        struct dirent *entry;
+        while ((entry = readdir(cache_dir)) != nullptr) {
+            if (std::strncmp(entry->d_name, "index", 5) != 0) continue;
+            const std::string path = cache_path + "/" + entry->d_name + "/";
+            unsigned int level = 0;
+            std::string type;
+            uint64_t lsize = 0, nsets = 0;
+            if (!(std::ifstream(path + "level") >> level) || level != 1 ||
+                !(std::ifstream(path + "type") >> type) ||
+                (type != "Data" && type != "Unified")) continue;
+            if (!(std::ifstream(path + "coherency_line_size") >> lsize) ||
+                !(std::ifstream(path + "number_of_sets") >> nsets)) continue;
+            if (lsize == 0 || (lsize & (lsize - 1)) != 0 ||
+                nsets == 0 || (nsets & (nsets - 1)) != 0 ||
+                nsets > UINT64_MAX / lsize) continue;
+            line_size = lsize;
+            num_sets = nsets;
+            set_mask = (nsets - 1) * lsize;
+            enabled = true;
+            break;
+        }
+        closedir(cache_dir);
+    }
+
+    // Use physical address when pagemap is available (handles both PIPT and VIPT caches
+    // even on 4 KiB pages). Without pagemap, 2 MiB THP/HugeTLB guarantees VA[20:0] == PA[20:0],
+    // which covers all conventional L1D set index bits.
+    static uint64_t addr_key(const MemoryPool &pool, const void *ptr) {
+        if (pool.has_pagemap) {
+            uint64_t pa = pool.va_to_pa(ptr);
+            if (pa != 0) return pa;
+        }
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+    }
+
+    bool same_set(const MemoryPool &pool, const void *a, const void *b) const {
+        if (!enabled) return false;
+        return ((addr_key(pool, a) ^ addr_key(pool, b)) & set_mask) == 0;
+    }
+};
+
 // ---------------- 1D clustering helpers ----------------
 
 // Given sorted values `vals` (ascending) of confirmed same-bank timings (row hits + conflicts),
@@ -583,6 +644,7 @@ static TrialResult run_map_trial(const MemoryPool &pool,
                                  const Window &win,
                                  size_t anchor_off,
                                  const std::vector<drama::Region> &regions,
+                                 const L1dFilter &l1d,
                                  const Options &opt) {
     TrialResult res;
     res.window_size = win.size;
@@ -628,6 +690,7 @@ static TrialResult run_map_trial(const MemoryPool &pool,
         size_t idx = rng_next(rng) % total_lines;
         const uint8_t *cand = pool.base + idx * opt.line_size;
         if (cand >= win.va && cand < win.va + win.size) continue;
+        if (l1d.same_set(pool, anchor, cand)) continue;
         uint64_t pa = pool.va_to_pa(cand);
         if (pa == 0) continue;
         try {
@@ -645,10 +708,22 @@ static TrialResult run_map_trial(const MemoryPool &pool,
     res.ref_diff = median_u64(ext_diff_lats);
 
     // Measure T(anchor, x) for all x != anchor in bank_offs (permuted order to avoid prefetcher).
+    // Defer lines sharing anchor's L1D set so L1D-set conflict latency cannot pollute
+    // row-hit/conflict clustering; re-probe them against a confirmed non-colliding row-hit anchor.
     std::vector<size_t> order;
+    std::vector<size_t> l1d_same_offs;
     order.reserve(bank_offs.size());
     for (size_t off : bank_offs) {
-        if (off != anchor_off) order.push_back(off);
+        if (off == anchor_off) continue;
+        if (l1d.same_set(pool, anchor, win.va + off)) {
+            l1d_same_offs.push_back(off);
+        } else {
+            order.push_back(off);
+        }
+    }
+    if (order.size() < 2 && !l1d_same_offs.empty()) {
+        order.insert(order.end(), l1d_same_offs.begin(), l1d_same_offs.end());
+        l1d_same_offs.clear();
     }
     for (size_t i = order.size(); i > 1; --i) {
         std::swap(order[i - 1], order[rng_next(rng) % i]);
@@ -696,6 +771,22 @@ static TrialResult run_map_trial(const MemoryPool &pool,
         }
     }
 
+    // Re-probe deferred same-L1D-set lines against a confirmed row-hit anchor2 in a different
+    // L1D set (guaranteed L1D-conflict-free since l1d_set(x) == l1d_set(anchor) != l1d_set(anchor2)).
+    if (!l1d_same_offs.empty()) {
+        const uint8_t *probe_anchor = (hit_offs.size() > 1) ? (win.va + hit_offs[1]) : anchor;
+        for (size_t off : l1d_same_offs) {
+            uint64_t t = measure_pair(probe_anchor, win.va + off, opt.outer, opt.inner_prec);
+            if (t < thresh) {
+                hit_offs.push_back(off);
+                hit_lats.push_back(t);
+                col_mask |= (off ^ anchor_off);
+            } else {
+                conf_lats.push_back(t);
+            }
+        }
+    }
+
     std::sort(hit_lats.begin(), hit_lats.end());
     std::sort(conf_lats.begin(), conf_lats.end());
 
@@ -724,6 +815,7 @@ static TrialResult run_map_trial(const MemoryPool &pool,
 static TrialResult run_standalone_trial(const MemoryPool &pool,
                                         const Window &win,
                                         size_t anchor_off,
+                                        const L1dFilter &l1d,
                                         const Options &opt,
                                         uint64_t seed) {
     TrialResult res;
@@ -753,7 +845,7 @@ static TrialResult run_standalone_trial(const MemoryPool &pool,
 
     for (size_t i = 0; i < kExtSamples; ++i) {
         const uint8_t *cand = nullptr;
-        for (int tries = 0; tries < 16; ++tries) {
+        for (int tries = 0; tries < 32; ++tries) {
             size_t idx = rng_next(rng) % total_lines;
             const uint8_t *p = pool.base + idx * opt.line_size;
             // Stay outside the probe window (and keep >= 2 MiB separation when possible).
@@ -763,6 +855,7 @@ static TrialResult run_standalone_trial(const MemoryPool &pool,
                  (p >= win.va + win.size && static_cast<size_t>(p - (win.va + win.size)) < kTwoMiB))) {
                 continue;
             }
+            if (l1d.same_set(pool, anchor, p)) continue;
             cand = p;
             break;
         }
@@ -813,24 +906,29 @@ static TrialResult run_standalone_trial(const MemoryPool &pool,
 
     // Pick a mutually conflicting witness pair (w1, w2) from the highest tight plateau.
     // All three pairs (anchor, w1), (anchor, w2), (w1, w2) must sit in the top conflict
-    // plateau — guaranteeing {anchor, w1, w2} are 3 distinct rows of the exact same bank!
+    // plateau and occupy distinct L1D sets — guaranteeing {anchor, w1, w2} are 3 distinct
+    // rows of the exact same DRAM bank with zero L1D-set interference!
     const uint8_t *w1 = nullptr;
     const uint8_t *w2 = nullptr;
+    const uint8_t *w3 = nullptr;
     uint64_t ref_conf = 0;
+    uint64_t min_mutual_used = 0;
 
     size_t search_end = std::min(top_prec.size(), start_idx + 32);
     for (size_t i = start_idx; i < search_end && !w2; ++i) {
         uint64_t ti = top_prec[i].lat;
         if (ti <= res.ref_diff + std::max<uint64_t>(4, res.ref_diff / 25)) break;
-        // Require mutual conflict >= 90% of the gap above ref_diff.
+        // Require mutual conflict >= 80% of the gap above ref_diff.
         uint64_t min_mutual = res.ref_diff + ((ti - res.ref_diff) * 80) / 100;
         for (size_t j = i + 1; j < search_end; ++j) {
             if (top_prec[j].lat < min_mutual) break;
             if (top_prec[j].ptr == top_prec[i].ptr) continue;
+            if (l1d.same_set(pool, top_prec[i].ptr, top_prec[j].ptr)) continue;
             uint64_t t12 = measure_pair(top_prec[i].ptr, top_prec[j].ptr, opt.outer, opt.inner_prec);
             if (t12 >= min_mutual) {
                 w1 = top_prec[i].ptr;
                 w2 = top_prec[j].ptr;
+                min_mutual_used = min_mutual;
                 ref_conf = median_u64({ti, top_prec[j].lat, t12});
                 break;
             }
@@ -842,12 +940,30 @@ static TrialResult run_standalone_trial(const MemoryPool &pool,
                    "(possible closed-page policy or excessive jitter)";
         return res;
     }
+
+    // When L1D filtering is active, try to find a 3rd L1D-disjoint witness w3 so Stage 2a
+    // can perform L1D-conflict-free dual-witness verification even for window lines that
+    // happen to land in w1's or w2's L1D set.
+    if (l1d.enabled) {
+        for (size_t k = start_idx; k < search_end; ++k) {
+            if (top_prec[k].lat < min_mutual_used) break;
+            const uint8_t *p = top_prec[k].ptr;
+            if (p == w1 || p == w2) continue;
+            if (l1d.same_set(pool, w1, p) || l1d.same_set(pool, w2, p)) continue;
+            if (measure_pair(w1, p, opt.outer, opt.inner_prec) >= min_mutual_used &&
+                measure_pair(w2, p, opt.outer, opt.inner_prec) >= min_mutual_used) {
+                w3 = p;
+                break;
+            }
+        }
+    }
     res.ref_conflict = ref_conf;
 
-    // Calibrate fast-scan conflict latency for w1 against anchor & w2.
+    // Calibrate fast-scan conflict latency across w1, w2, and anchor.
     uint64_t fast_conf_a0 = measure_pair(w1, anchor, outer_fast, inner_fast);
     uint64_t fast_conf_w2 = measure_pair(w1, w2, outer_fast, inner_fast);
-    uint64_t fast_conf = std::min(fast_conf_a0, fast_conf_w2);
+    uint64_t fast_conf_w2_a0 = measure_pair(w2, anchor, outer_fast, inner_fast);
+    uint64_t fast_conf = std::min(fast_conf_a0, std::min(fast_conf_w2, fast_conf_w2_a0));
     if (fast_conf <= fast_diff_med) {
         res.note = "insufficient fast-scan conflict signal";
         return res;
@@ -858,7 +974,8 @@ static TrialResult run_standalone_trial(const MemoryPool &pool,
     // rejects almost all different-bank AND same-BG lines while keeping 100% of same-bank lines.
     uint64_t tau_fast = fast_diff_med + ((fast_conf - fast_diff_med) * 58) / 100;
 
-    // Stage 1: Single-pass scan of every cache line in `win` against witness w1.
+    // Stage 1: Single-pass scan of every cache line in `win` against witness w1
+    // (falling back to w2 whenever a line shares w1's L1D set, since l1d_set(w1) != l1d_set(w2)).
     // Use a coprime stride permutation over [0, n_win_lines) so the HW stream prefetcher
     // cannot predict consecutive addresses.
     const size_t n_win_lines = win.size / opt.line_size;
@@ -872,7 +989,9 @@ static TrialResult run_standalone_trial(const MemoryPool &pool,
         size_t idx = (step * stride) % n_win_lines;
         size_t off = idx * opt.line_size;
         if (off == anchor_off) continue;
-        uint64_t t = measure_pair(w1, win.va + off, outer_fast, inner_fast);
+        const uint8_t *line = win.va + off;
+        const uint8_t *probe_w = l1d.same_set(pool, w1, line) ? w2 : w1;
+        uint64_t t = measure_pair(probe_w, line, outer_fast, inner_fast);
         if (t >= tau_fast) {
             stage1_offs.push_back(off);
         }
@@ -884,8 +1003,9 @@ static TrialResult run_standalone_trial(const MemoryPool &pool,
     }
 
     // Stage 2a: Dual-witness high-precision verification on Stage 1 survivors.
-    // A line x is confirmed SAME BANK iff BOTH T(w1, x) and T(w2, x) lie in the
-    // high-precision row-conflict cluster around ref_conflict.
+    // A line x is confirmed SAME BANK iff BOTH witness timings lie in the
+    // high-precision row-conflict cluster around ref_conflict (avoiding any witness
+    // whose L1D set collides with x).
     struct CandMeas {
         size_t off;
         uint64_t t_min_w;
@@ -893,9 +1013,22 @@ static TrialResult run_standalone_trial(const MemoryPool &pool,
     std::vector<CandMeas> s2;
     s2.reserve(stage1_offs.size());
     for (size_t off : stage1_offs) {
-        uint64_t t1 = measure_pair(w1, win.va + off, opt.outer, opt.inner_prec);
-        uint64_t t2 = measure_pair(w2, win.va + off, opt.outer, opt.inner_prec);
-        s2.push_back({off, std::min(t1, t2)});
+        const uint8_t *line = win.va + off;
+        bool hit_w1 = l1d.same_set(pool, w1, line);
+        bool hit_w2 = l1d.same_set(pool, w2, line);
+        uint64_t t_min_w = 0;
+        if (!hit_w1 && !hit_w2) {
+            uint64_t t1 = measure_pair(w1, line, opt.outer, opt.inner_prec);
+            uint64_t t2 = measure_pair(w2, line, opt.outer, opt.inner_prec);
+            t_min_w = std::min(t1, t2);
+        } else if (hit_w1) {
+            uint64_t t2 = measure_pair(w2, line, opt.outer, opt.inner_prec);
+            t_min_w = w3 ? std::min(t2, measure_pair(w3, line, opt.outer, opt.inner_prec)) : t2;
+        } else {
+            uint64_t t1 = measure_pair(w1, line, opt.outer, opt.inner_prec);
+            t_min_w = w3 ? std::min(t1, measure_pair(w3, line, opt.outer, opt.inner_prec)) : t1;
+        }
+        s2.push_back({off, t_min_w});
     }
 
     // Determine high-precision same-bank cutoff `tau_bank`.
@@ -933,11 +1066,28 @@ static TrialResult run_standalone_trial(const MemoryPool &pool,
     }
 
     // Stage 2b: Measure high-precision T(anchor, x) on all confirmed same-bank lines!
-    std::vector<std::pair<size_t, uint64_t>> meas;
-    meas.reserve(confirmed_bank_offs.size());
-    std::vector<uint64_t> a0_lats;
-    a0_lats.reserve(confirmed_bank_offs.size());
+    // Defer lines sharing anchor's L1D set so L1D-set conflict latency cannot skew
+    // row-hit/conflict clustering; re-probe them against a confirmed non-colliding row hit.
+    std::vector<size_t> normal_offs;
+    std::vector<size_t> l1d_same_offs;
+    normal_offs.reserve(confirmed_bank_offs.size());
     for (size_t off : confirmed_bank_offs) {
+        if (l1d.same_set(pool, anchor, win.va + off)) {
+            l1d_same_offs.push_back(off);
+        } else {
+            normal_offs.push_back(off);
+        }
+    }
+    if (normal_offs.size() < 2 && !l1d_same_offs.empty()) {
+        normal_offs.insert(normal_offs.end(), l1d_same_offs.begin(), l1d_same_offs.end());
+        l1d_same_offs.clear();
+    }
+
+    std::vector<std::pair<size_t, uint64_t>> meas;
+    meas.reserve(normal_offs.size());
+    std::vector<uint64_t> a0_lats;
+    a0_lats.reserve(normal_offs.size());
+    for (size_t off : normal_offs) {
         uint64_t t = measure_pair(anchor, win.va + off, opt.outer, opt.inner_prec);
         meas.push_back({off, t});
         a0_lats.push_back(t);
@@ -971,6 +1121,20 @@ static TrialResult run_standalone_trial(const MemoryPool &pool,
             col_mask |= (kv.first ^ anchor_off);
         } else {
             conf_lats.push_back(kv.second);
+        }
+    }
+
+    if (!l1d_same_offs.empty()) {
+        const uint8_t *probe_anchor = (hit_offs.size() > 1) ? (win.va + hit_offs[1]) : anchor;
+        for (size_t off : l1d_same_offs) {
+            uint64_t t = measure_pair(probe_anchor, win.va + off, opt.outer, opt.inner_prec);
+            if (t < hit_thresh) {
+                hit_offs.push_back(off);
+                hit_lats.push_back(t);
+                col_mask |= (off ^ anchor_off);
+            } else {
+                conf_lats.push_back(t);
+            }
         }
     }
 
@@ -1053,6 +1217,7 @@ static void print_usage(const char *prog) {
         << "  -o <outer>     Outer repetitions (minimum taken; default: 3)\n"
         << "  -l <bytes>     Cache line size in bytes (default: auto-detected)\n"
         << "  -c <cpu>       Pin to specific CPU core ID (default: current CPU)\n"
+        << "  -L             Disable same-L1D-set conflict filtering (enabled by default)\n"
         << "  -v             Verbose per-trial diagnostics\n"
         << "  -h             Show this help message\n";
 }
@@ -1062,7 +1227,7 @@ static void print_usage(const char *prog) {
 int main(int argc, char *argv[]) {
     Options opt;
     int ch;
-    while ((ch = getopt(argc, argv, "m:t:w:g:i:o:l:c:vh")) != -1) {
+    while ((ch = getopt(argc, argv, "m:t:w:g:i:o:l:c:Lvh")) != -1) {
         switch (ch) {
             case 'm': opt.map_file = optarg; break;
             case 't': opt.trials = std::atoi(optarg); break;
@@ -1072,6 +1237,7 @@ int main(int argc, char *argv[]) {
             case 'o': opt.outer = std::strtoull(optarg, nullptr, 10); break;
             case 'l': opt.line_size = std::strtoull(optarg, nullptr, 10); break;
             case 'c': opt.cpu = std::atoi(optarg); break;
+            case 'L': opt.enable_l1d_filter = false; break;
             case 'v': opt.verbose = true; break;
             case 'h':
                 print_usage(argv[0]);
@@ -1121,6 +1287,12 @@ int main(int argc, char *argv[]) {
     }
 
     int pinned = pin_cpu(opt.cpu);
+    L1dFilter l1d;
+    if (opt.enable_l1d_filter) {
+        int cpu_for_l1d = (pinned >= 0) ? pinned : sched_getcpu();
+        if (cpu_for_l1d < 0) cpu_for_l1d = 0;
+        l1d.init(cpu_for_l1d);
+    }
     double timer_hz = get_timer_hz();
     auto ticks_to_ns = [&](uint64_t ticks, size_t inner) -> double {
         if (timer_hz <= 0.0 || inner == 0) return 0.0;
@@ -1160,7 +1332,16 @@ int main(int argc, char *argv[]) {
                                                            : ("map-guided (" + opt.map_file + ")")) << "\n"
               << "  CPU:        core " << (pinned >= 0 ? std::to_string(pinned) : std::string("unpinned"))
               << ", cache line = " << opt.line_size << " B\n"
-              << "  Timer:      " << std::fixed << std::setprecision(2) << (timer_hz / 1e6) << " MHz\n"
+              << "  L1D filter: ";
+    if (!opt.enable_l1d_filter) {
+        std::cout << "disabled (-L)\n";
+    } else if (l1d.enabled) {
+        std::cout << "enabled (" << l1d.num_sets << " sets, mask=0x"
+                  << std::hex << l1d.set_mask << std::dec << ")\n";
+    } else {
+        std::cout << "disabled (L1D geometry unavailable in sysfs)\n";
+    }
+    std::cout << "  Timer:      " << std::fixed << std::setprecision(2) << (timer_hz / 1e6) << " MHz\n"
               << "  Memory:     " << (pool.size >> 20) << " MiB (" << pool.backing_desc
               << ", pagemap=" << (pool.has_pagemap ? "yes" : "no") << ")\n"
               << "  Window:     " << opt.window_mb << " MiB (" << windows.size()
@@ -1185,10 +1366,10 @@ int main(int argc, char *argv[]) {
 
             TrialResult tr;
             if (!opt.map_file.empty()) {
-                tr = run_map_trial(pool, win, anchor_off, regions, opt);
+                tr = run_map_trial(pool, win, anchor_off, regions, l1d, opt);
             } else {
                 uint64_t seed = 0x517CC1B727220A95ULL ^ (static_cast<uint64_t>(t + 1) * 0x9E3779B97F4A7C15ULL);
-                tr = run_standalone_trial(pool, win, anchor_off, opt, seed);
+                tr = run_standalone_trial(pool, win, anchor_off, l1d, opt, seed);
             }
 
             if (tr.hit_window_cap) any_window_cap = true;
