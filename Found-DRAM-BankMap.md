@@ -98,7 +98,7 @@
 	14
 	15
 
-## NVIDIA Jetson TX1 (Cortex-A57, 64bit LPDDR4, 4GB)
+## NVIDIA Jetson TX1 (Cortex-A57, 64bit LPDDR4, 4GB, 32 banks)
 
 	Infered mapping:
 	31
@@ -107,7 +107,7 @@
 	10 16 17 18 22 23 27 29 30
 	10 11 13 15 16 20 22 24 25 29
 
-## NVIDIA Jetson TX2 (Cortex-A57, 128bit LPDDR4, 8GB)
+## NVIDIA Jetson TX2 (Cortex-A57, 128bit LPDDR4, 8GB, 64 banks)
 
 	Infered mapping:
 	31 32
@@ -117,7 +117,7 @@
 	11 14 16 18 20 22 23 28 31
 	12 15 18 19 20 22 24 27 28 29
 
-## NVIDIA Jetson Nano (Cortex-A57, 64bit LPDDR4, 4GB)
+## NVIDIA Jetson Nano (Cortex-A57, 64bit LPDDR4, 4GB, 16 banks)
 
 	Infered mapping:
 	10 12 14 16 17 21 25 27 28
@@ -125,42 +125,65 @@
 	13 19 20 21 24 25 26 28 31
 	10 11 13 15 16 20 22 24 25 29
 
-## NVIDIA Jetson Orin Nano (Cortex-A78E, LPDDR5, 8GB)
+## NVIDIA Jetson Orin Nano (Cortex-A78E, LPDDR5, 8GB, 128 banks)
 
-	Infered mapping:
+        Inferred full-hierarchy mapping:
+	# Bank-within-BG (2 bits)
 	11 17 19 25 27 28 31
 	9 12 22 23 24 31 33
-	10 17 21 27 29 32 33
-	10 11 15 20 21 22 24 29
-	13 14 16 20 24 27 30 33
-	9 12 16 17 20 21 24 26 27
-	10 14 15 17 18 24 25 26 27
 
-## NVIDIA Jetson Orin AGX (Cortex-A78E, LPDDR5, 32GB)
+	# BG-within-subchannel (2 bits)
+	9 12 15 19 20 23 25 28 32
+	9 12 13 14 17 21 26 30 33
 
-	Infered mapping:
+	# Subchannel-within-channel (1 bit)
+	11 14 17 18 20 21 22 25 26 27 29
+
+	# Channel / memory controller (2 bits)
+	10 13 15 18 21 22 23 25 27 30 31
+	9 12 14 16 17 18 19 22 24 27 28 29 31
+
+
+## NVIDIA Jetson Orin AGX (Cortex-A78E, LPDDR5, 32GB, 512 banks)
+
+	Infered full-hierarchy mapping:
+
+	# Bank-within-BG (2 bits: m_0..1)
 	11 14 16 20 21 22 33
+	11 12 13 16 19 24 33
+
+	# BG-within-subchannel (2 bits: m_2..3)
+	10 13 16 17 20 23 24 32 33
+	9 10 11 14 18 23 24 33 34
+
+	# Subchannel-within-channel (1 bit: m_4)
 	9 11 12 16 19 23 27 28
+
+	# Channel / memory controller (3 bits: m_5..7)
 	12 13 18 22 25 29 30 31
-	10 11 12 17 19 20 23 32
-	10 11 13 14 18 27 28 34
-	11 12 13 16 19 24 33 35
-	10 13 17 21 24 25 26 29 34
-	14 15 17 21 25 28 31 34 35
+	10 13 15 18 19 20 21 25 26 28 30
+	9 12 14 16 17 18 19 21 23 24 25 26 29
+
+	# AGX Orin 32 GB (16 GiB/rank, DRAM base = 0x80000000)
+	# rank(a) = ((a - 0x80000000) >> 34) & 1    # split at 0x480000000
+	# bank_id(a) = (rank(a) << 8) | sum_{i=0..7} (parity(a & m_i) << i)
+	# where `parity(x) = popcount(x) & 1` (XOR of the bits selected by mask `m_i`).
 
 ## AMD Ryzen 9 9900X 12-Core Processor (Zen 5, 2x 32GB DDR5 dimm, 2 ranks/dimm)
 
 	Infered mapping:
+	[0x0-0xffffffffffffffff]
+	hole 0x80000000-0xffffffff
 	8
 	19
-	11 20 25
-	12 21 26
-	9 22 27
-	10 23 28
-	13 24 29
+	12 21 26 31
+	9 22 27 32
+	10 23 28 33
+	13 24 29 34
+	11 20 25 30 35
 	6 9 10 11 12 13
 
-	
+
 ## Intel i7-8700 6-Core Processor (Coffee Lake, 4x 8GB DDR4 dimm, 2 ranks/dimm)
 
 	Infered mapping:
