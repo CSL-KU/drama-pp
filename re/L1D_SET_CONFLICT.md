@@ -61,18 +61,25 @@ When same-L1D-set pairs are not excluded from pairwise probes:
 
 Without L1D-set filtering, standalone `row_size` (`./row_size -L`) completely fails on Jetson TX2 in a mathematically deterministic way that directly exposes Cortex-A57's L1D geometry:
 
-1. **Stage 0 hijacking (witness selection):** Stage 0 draws 8,192 external samples and selects a mutually conflicting witness pair `(w1, w2)` from the **highest latency plateau**. Because same-L1D-set lines (`~808` ticks) are slower than pure DRAM row conflicts (`~740` ticks), Stage 0 locks onto **same-L1D-set witnesses** (`~32` external samples land in `anchor`'s L1D set out of 8,192).
-2. **Stage 1 & 2a (L1D set instead of DRAM bank):** Scanning a 2 MiB contiguous window against same-L1D-set witnesses selects all cache lines sharing `anchor`'s L1D set (`bits [13:6]` fixed, 16 KiB stride):
-   $$
-   \frac{2\text{ MiB}}{16\text{ KiB}} = 128\text{ cache lines} \qquad\Longrightarrow\qquad \text{Inferred banks/window} = \frac{2\text{ MiB}}{128 \times 64\text{ B}} = 256.0\text{ (exact L1D set count)}
-   $$
-   Because consecutive same-L1D-set lines are 16 KiB apart, `Contiguous same-row` collapses from `1 KiB` to `64 B`.
-3. **Stage 2b (misclassifying L1D conflicts as "row hits"):** Fixing L1D set bits `[13:6]` leaves 7 varying bits `{14..20}` inside the 2 MiB window. Projecting TX2's 5 intra-window DRAM bank XOR functions ([map.txt](map.txt#L2-L6)) onto `{14..20}` retains full GF(2) rank 5 ($`2^5 = 32`$ banks), so exactly:
-   $$
-   \frac{128}{32} = 4\text{ lines}
-   $$
-   in `anchor`'s L1D set also hit `anchor`'s DRAM bank (`anchor` itself plus **3** other rows). Those **3** lines measure `~958–961` ticks (L1D + DRAM conflict), while the other **124** same-L1D-set lines (different DRAM banks) measure `~806–809` ticks. `split_hits_and_conflicts()` cleanly splits 124 lines from 3 lines and reports `row_hits = 125` (`125 × 64 B = 8000 B`, rounded to a bogus **`8 KiB`** row size) and `conflicts = 3`.
-4. **Intermittent trial failures (~26% probability):** Over a 64 MiB pool residing within one 2 GiB rank (`bits [31:32]` constant), there are $`32 \text{ banks} \times 256 \text{ L1D sets} = 8{,}192`$ combinations, so 8,192 external samples yield $`\lambda \approx 1`$ expected sample matching *both* `anchor`'s L1D set and DRAM bank (`~960` ticks). With probability $`1 - 2/e \approx 26.4\%`$, at least 2 external samples land in that `~960`-tick plateau. Stage 0 then selects `(w1, w2)` from the double-conflict plateau, Stage 2a keeps only the **3** double-conflict lines in the window (all 3 are different rows → 0 row hits, unimodal at `~960` ticks), and Stage 2b fails with `"no bimodal row-hit / row-conflict separation among same-bank lines"`.
+**1. Stage 0 hijacking (witness selection):** Stage 0 draws 8,192 external samples and selects a mutually conflicting witness pair `(w1, w2)` from the **highest latency plateau**. Because same-L1D-set lines (`~808` ticks) are slower than pure DRAM row conflicts (`~740` ticks), Stage 0 locks onto **same-L1D-set witnesses** (`~32` external samples land in `anchor`'s L1D set out of 8,192).
+
+**2. Stage 1 & 2a (L1D set instead of DRAM bank):** Scanning a 2 MiB contiguous window against same-L1D-set witnesses selects all cache lines sharing `anchor`'s L1D set (`bits [13:6]` fixed, 16 KiB stride):
+
+$$
+\frac{2\text{ MiB}}{16\text{ KiB}} = 128\text{ cache lines} \qquad\Longrightarrow\qquad \text{Inferred banks/window} = \frac{2\text{ MiB}}{128 \times 64\text{ B}} = 256.0\text{ (exact L1D set count)}
+$$
+
+Because consecutive same-L1D-set lines are 16 KiB apart, `Contiguous same-row` collapses from `1 KiB` to `64 B`.
+
+**3. Stage 2b (misclassifying L1D conflicts as "row hits"):** Fixing L1D set bits `[13:6]` leaves 7 varying bits `{14..20}` inside the 2 MiB window. Projecting TX2's 5 intra-window DRAM bank XOR functions ([map.txt](map.txt#L2-L6)) onto `{14..20}` retains full GF(2) rank 5 ($`2^5 = 32`$ banks), so exactly:
+
+$$
+\frac{128}{32} = 4\text{ lines}
+$$
+
+in `anchor`'s L1D set also hit `anchor`'s DRAM bank (`anchor` itself plus **3** other rows). Those **3** lines measure `~958–961` ticks (L1D + DRAM conflict), while the other **124** same-L1D-set lines (different DRAM banks) measure `~806–809` ticks. `split_hits_and_conflicts()` cleanly splits 124 lines from 3 lines and reports `row_hits = 125` (`125 × 64 B = 8000 B`, rounded to a bogus **`8 KiB`** row size) and `conflicts = 3`.
+
+**4. Intermittent trial failures (~26% probability):** Over a 64 MiB pool residing within one 2 GiB rank (`bits [31:32]` constant), there are $`32 \text{ banks} \times 256 \text{ L1D sets} = 8{,}192`$ combinations, so 8,192 external samples yield $`\lambda \approx 1`$ expected sample matching *both* `anchor`'s L1D set and DRAM bank (`~960` ticks). With probability $`1 - 2/e \approx 26.4\%`$, at least 2 external samples land in that `~960`-tick plateau. Stage 0 then selects `(w1, w2)` from the double-conflict plateau, Stage 2a keeps only the **3** double-conflict lines in the window (all 3 are different rows → 0 row hits, unimodal at `~960` ticks), and Stage 2b fails with `"no bimodal row-hit / row-conflict separation among same-bank lines"`.
 
 ### 2.3 Map-Guided Row-Buffer Size Estimation (`row_size -m <map>`)
 
@@ -92,13 +99,13 @@ After pinning to the target CPU core (`cpu`), both tools inspect `/sys/devices/s
 - `coherency_line_size` ($`L`$)
 - `number_of_sets` ($`S`$)
 
-Provided both $`L`$ and $`S`$ are valid powers of two without overflow, the contiguous L1D set-index bitmask is:
+Provided both $`L`$ and $`S`$ are valid powers of two without overflow, the contiguous L1D set-index bitmask (`set_mask`, denoted $`M_{\text{set}}`$) is:
 
 $$
-\text{set\_mask} = (S - 1) \cdot L
+M_{\text{set}} = (S - 1) \cdot L
 $$
 
-For example, on Cortex-A57 ($`L = 64`$, $`S = 256`$): $`\text{set\_mask} = 255 \times 64 = \text{0x3fc0}`$ (bits `[13:6]`). Two addresses $`a`$ and $`b`$ map to the same L1D set iff $`((a \oplus b) \mathbin{\&} \text{set\_mask}) = 0`$.
+For example, on Cortex-A57 ($`L = 64`$, $`S = 256`$): $`M_{\text{set}} = 255 \times 64 = \text{0x3fc0}`$ (bits `[13:6]`). Two addresses $`a`$ and $`b`$ map to the same L1D set iff $`((a \oplus b) \mathbin{\&} M_{\text{set}}) = 0`$.
 
 If sysfs geometry is unavailable or non-power-of-two, the filter gracefully disables itself with a diagnostic message rather than aborting.
 
@@ -129,14 +136,14 @@ flowchart TD
     S2b2["Stage 2b / Map Mode — Pass 2:<br/>Re-probe deferred same_set(anchor, x) lines<br/>using T(anchor2, x) (guaranteed L1D-disjoint)"]
 ```
 
-- **Stage 0 ([row_size.cpp](row_size.cpp#L833-L960)):** External candidates in `anchor`'s L1D set are skipped during sampling. Witness selection enforces pairwise distinct L1D sets across $`\{\text{anchor}, w_1, w_2\}`$ and additionally searches the conflict plateau for a third pairwise L1D-disjoint witness $`w_3`$.
+- **Stage 0 ([row_size.cpp](row_size.cpp#L833-L960)):** External candidates in `anchor`'s L1D set are skipped during sampling. Witness selection enforces pairwise distinct L1D sets across $`\lbrace\text{anchor}, w_1, w_2\rbrace`$ and additionally searches the conflict plateau for a third pairwise L1D-disjoint witness $`w_3`$.
 - **Stage 1 ([row_size.cpp](row_size.cpp#L977-L999)):** Because $`\text{L1D}(w_1) \neq \text{L1D}(w_2)`$, any window line $`x`$ colliding with $`w_1`'s L1D set is guaranteed **not** to collide with $`w_2`$; Stage 1 automatically probes $`x`$ with $`w_2`$ instead of $`w_1`$.
 - **Stage 2a ([row_size.cpp](row_size.cpp#L1005-L1032)):** Survivors are verified with two witnesses that do not share $`x`'s L1D set: $`(w_1, w_2)`$ normally, $`(w_2, w_3)`$ when $`\text{L1D}(x) = \text{L1D}(w_1)`$, or $`(w_1, w_3)`$ when $`\text{L1D}(x) = \text{L1D}(w_2)`$ (falling back to the single non-colliding witness if no $`w_3`$ was found).
 - **Stage 2b & Map-guided mode ([row_size.cpp](row_size.cpp#L710-L788), [row_size.cpp](row_size.cpp#L1068-L1139)):**
   1. Partition same-bank lines into `normal_offs` ($`\text{L1D}(x) \neq \text{L1D}(\text{anchor})`$) and `l1d_same_offs` ($`\text{L1D}(x) = \text{L1D}(\text{anchor})`$).
   2. Measure `T(anchor, x)` over `normal_offs` only and compute the hit/conflict threshold via `split_hits_and_conflicts()`—completely free of L1D-conflict outliers.
-  3. Pick a confirmed row-hit line `anchor2` from `normal_offs`. Since $`\text{L1D}(\text{anchor2}) \neq \text{L1D}(\text{anchor})`$ and every $`x \in \text{l1d\_same\_offs}`$ satisfies $`\text{L1D}(x) = \text{L1D}(\text{anchor})`$, we are guaranteed $`\text{L1D}(\text{anchor2}) \neq \text{L1D}(x)`$ while `anchor2` resides in the exact same DRAM bank and row as `anchor`.
-  4. Classify each deferred line $`x \in \text{l1d\_same\_offs}`$ using `T(anchor2, x)` against the threshold.
+  3. Pick a confirmed row-hit line `anchor2` from `normal_offs`. Since $`\text{L1D}(\text{anchor2}) \neq \text{L1D}(\text{anchor})`$ and every $`x`$ in `l1d_same_offs` satisfies $`\text{L1D}(x) = \text{L1D}(\text{anchor})`$, we are guaranteed $`\text{L1D}(\text{anchor2}) \neq \text{L1D}(x)`$ while `anchor2` resides in the exact same DRAM bank and row as `anchor`.
+  4. Classify each deferred line $`x`$ in `l1d_same_offs` using `T(anchor2, x)` against the threshold.
 
 ---
 
