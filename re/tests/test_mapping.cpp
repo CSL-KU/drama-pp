@@ -1475,9 +1475,9 @@ int main() {
                    !hres[0].channel_found && !hres[0].subchannel_found);
         }
 
-        // 4. AMD Ryzen 9 9900 256-bank 2R DDR5 model (64 BGs, 4 banks/BG, 2 channels = 32 BGs/CH):
-        //    Verifies sparse 32-anchor + dense 64-BG-rep movntdq matrix recovers L1=64 BGs (k=4)
-        //    and L2=2 channels/subchannels (k=32 BGs/group via max_l2_kdim=5) without mislabeling BGs.
+        // 4. AMD Ryzen 9 9900 256-bank 2R DDR5 4-level model:
+        //    64 BGs (4 banks/BG) -> 4 sub-channels (16 BGs/SC, with dual-rank turnaround
+        //    coset +15.9 on diff-rank and +5.4 on same-rank) -> 2 channels (bit 8 via 2-CCD lats).
         {
             const uint64_t r_ba0 = bits({11, 20, 25, 30, 35});
             const uint64_t r_ba1 = bits({12, 21, 26, 31});
@@ -1485,7 +1485,7 @@ int main() {
             const uint64_t r_bg1 = bits({10, 23, 28, 33});
             const uint64_t r_bg2 = bits({13, 24, 29, 34});
             const uint64_t r_rk  = bits({19});
-            const uint64_t r_sc  = bits({6, 9, 10, 11, 12, 13});
+            const uint64_t r_sc  = bits({6, 9, 10, 13, 20, 21, 25, 26, 30, 31, 35});
             const uint64_t r_ch  = bits({8});
 
             Region zen5;
@@ -1501,22 +1501,35 @@ int main() {
 
             const size_t N = sets256.size();
             std::vector<std::vector<double>> nt_t(N, std::vector<double>(N, 0.0));
+            std::vector<std::vector<double>> ccd_lats(N, std::vector<double>(2, 0.0));
             std::mt19937_64 rng(99002);
-            std::normal_distribution<double> noise(0.0, 0.35);
+            std::normal_distribution<double> noise(0.0, 0.25);
+            std::normal_distribution<double> lat_noise(0.0, 200.0);
 
             auto bg_id_of = [&](size_t idx) -> uint64_t {
                 const uint64_t a = sets256[idx].front();
                 return parity(a & r_bg0) | (parity(a & r_bg1) << 1) | (parity(a & r_bg2) << 2) |
                        (parity(a & r_rk) << 3) | (parity(a & r_sc) << 4) | (parity(a & r_ch) << 5);
             };
-            auto ch_id_of = [&](size_t idx) -> uint64_t {
+            auto sc_id_of = [&](size_t idx) -> uint64_t {
                 const uint64_t a = sets256[idx].front();
-                return parity(a & r_ch);
+                return parity(a & r_sc) | (parity(a & r_ch) << 1);
             };
+            auto rk_of = [&](size_t idx) -> uint64_t {
+                return parity(sets256[idx].front() & r_rk);
+            };
+            auto ch_id_of = [&](size_t idx) -> uint64_t {
+                return parity(sets256[idx].front() & r_ch);
+            };
+            for (size_t i = 0; i < N; ++i) {
+                const uint64_t ch = ch_id_of(i);
+                ccd_lats[i][0] = (ch == 0 ? 60000.0 : 68000.0) + lat_noise(rng);
+                ccd_lats[i][1] = (ch == 0 ? 68000.0 : 60000.0) + lat_noise(rng);
+            }
             auto eval_nt = [&](size_t i, size_t j) -> double {
                 double t = 25.0 + noise(rng);
-                if (bg_id_of(i) == bg_id_of(j)) t += 12.6;
-                else if (ch_id_of(i) == ch_id_of(j)) t += 4.5;
+                if (bg_id_of(i) == bg_id_of(j)) t += 45.9;
+                else if (sc_id_of(i) == sc_id_of(j)) t += (rk_of(i) != rk_of(j) ? 15.9 : 5.4);
                 return t;
             };
 
@@ -1544,13 +1557,18 @@ int main() {
                 }
             }
 
-            const auto hres = recover_hierarchy(sets256, rec256, nt_t);
+            const auto hres = recover_hierarchy(sets256, rec256, nt_t, BankGroupOptions(), nullptr, &ccd_lats);
             assert(hres.size() == 1);
             assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 64 &&
                    hres[0].bank_group.banks_per_group == 4);
-            assert(hres[0].subchannel_found && hres[0].subchannels == 2 &&
-                   hres[0].groups_per_subchannel == 32);
+            assert(hres[0].subchannel_found && hres[0].subchannels == 4 &&
+                   hres[0].groups_per_subchannel == 16);
+            assert(hres[0].channel_found && hres[0].channels == 2);
+            assert(rec256[0].bank_group_bits == 6 && rec256[0].subchannel_bits == 2 &&
+                   rec256[0].channel_bits == 1);
             assert(rec256[0].functions.back() == r_ch);
+            std::vector<uint64_t> rec_sc(rec256[0].functions.end() - 2, rec256[0].functions.end());
+            assert(same_gf2_span(rec_sc, {r_sc, r_ch}));
         }
     }
 

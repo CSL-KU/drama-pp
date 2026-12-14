@@ -1792,11 +1792,22 @@ inline PairwiseSubspace detect_pairwise_subspace(
         const double in_frac = in_total ? double(in_above) / double(in_total) : 0.0;
         const double out_frac = out_total ? double(out_below) / double(out_total) : 0.0;
 
+        // A dual-rank sub-channel exhibits two elevated levels inside the same
+        // XOR-closed kernel K: same-rank diff-BG (lower) and cross-rank write
+        // turnaround (higher coset, not itself XOR-closed). Allow bypassing
+        // uniformity only when no smaller XOR-closed candidate matched and the
+        // cliff above out-of-kernel diffs is overwhelming.
+        const bool dual_rank_coset_ok =
+            !best.found && k >= 4 &&
+            gap >= 10.0 * sigma_out && gap >= 0.80 * lift &&
+            in_frac >= 0.95 && out_frac >= 0.90;
+
         const char* fail_reason = nullptr;
         if (lift < options.min_absolute_delta || gap <= 0.0) fail_reason = "lift/gap";
         else if (gap < req_sigma * sigma_out) fail_reason = "sigma_gap";
         else if (gap < req_rel * lift) fail_reason = "rel_gap";
-        else if (peak_lift > 0.0 && lift < options.min_uniformity * peak_lift) fail_reason = "uniformity";
+        else if (peak_lift > 0.0 && lift < options.min_uniformity * peak_lift && !dual_rank_coset_ok)
+            fail_reason = "uniformity";
         else if (in_frac < req_pair || out_frac < 0.85) fail_reason = "pair_sep";
 
         if (fail_reason) {
