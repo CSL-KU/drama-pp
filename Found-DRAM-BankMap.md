@@ -93,6 +93,7 @@
 
 ## AMD/Xilinx KRIA KR260/ZCU102 (Cortex-A53, 64bit DDR4, 4GB)
 
+	Infered mapping:
 	6
 	14
 	15
@@ -105,6 +106,16 @@
 	10 12 14 16 17 21 25 27 28
 	10 16 17 18 22 23 27 29 30
 	10 11 13 15 16 20 22 24 25 29
+
+## NVIDIA Jetson TX2 (Cortex-A57, 128bit LPDDR4, 8GB)
+
+	Infered mapping:
+	31 32
+	10 11 17 19 21 23 27 28
+	10 16 17 18 19 25 26 29
+	11 12 13 14 15 22 26 27 30
+	11 14 16 18 20 22 23 28 31
+	12 15 18 19 20 22 24 27 28 29
 
 ## NVIDIA Jetson Nano (Cortex-A57, 64bit LPDDR4, 4GB)
 

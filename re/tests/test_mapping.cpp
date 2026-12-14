@@ -1,0 +1,1599 @@
+#include "../mapping_solver.h"
+#include "../measure.h"
+#include <cassert>
+#include <iostream>
+#include <random>
+
+using namespace drama;
+
+template<class F> static void must_fail(F function) {
+    bool failed = false;
+    try { function(); } catch (const std::exception&) { failed = true; }
+    assert(failed);
+}
+
+// Generate labeled physical addresses from known controller functions. Tests
+// compare partitions, since valid XOR bases can assign different bank numbers.
+static BankSets samples(const std::vector<Region>& truth, size_t count = 100, uint64_t seed = 90210) {
+    std::mt19937_64 random(seed);
+    BankSets result;
+    for (const auto& region : truth) {
+        BankSets banks(size_t(region.bank_count()));
+        size_t filled = 0;
+        while (filled < banks.size() * count) {
+            uint64_t address = region.first + random() % (region.last - region.first + 1);
+            address &= ~uint64_t(31);
+            if (!region.contains(address)) continue;
+            auto& bank = banks[region.color(address)];
+            if (bank.size() == count) continue;
+            bank.push_back(address);
+            ++filled;
+        }
+        result.insert(result.end(), banks.begin(), banks.end());
+    }
+    return result;
+}
+
+static void verify(const BankSets& banks, const std::vector<Region>& map) {
+    for (const auto& region : map) {
+        std::set<uint64_t> colors;
+        for (const auto& bank : banks) {
+            bool present = false;
+            uint64_t color = 0;
+            for (auto address : bank) {
+                if (!region.contains(address)) continue;
+                if (present) assert(region.color(address) == color);
+                present = true;
+                color = region.color(address);
+            }
+            if (present) assert(colors.insert(color).second);
+        }
+    }
+    for (const auto& bank : banks)
+        for (auto address : bank) {
+            size_t matches = 0;
+            for (const auto& region : map) matches += region.contains(address);
+            assert(matches == 1);
+        }
+}
+
+// Test unseen addresses against the generating controller, not just the
+// equations used for fitting. Automatic maps only claim their sampled envelope.
+static void verify_predictions(const std::vector<Region>& truth, const BankSets& training,
+                               const std::vector<Region>& recovered) {
+    const auto unseen = samples(truth, 20, 1234567);
+    size_t tested = 0;
+    for (size_t i = 0; i < unseen.size(); ++i) {
+        const auto expected = bank_id(recovered, training[i].front());
+        for (auto address : unseen[i]) {
+            bool covered = false;
+            for (const auto& region : recovered) covered |= region.contains(address);
+            if (!covered) continue;
+            assert(bank_id(recovered, address) == expected);
+            ++tested;
+        }
+    }
+    assert(tested >= unseen.size() * 18);
+}
+
+static uint64_t bits(std::initializer_list<int> positions) {
+    uint64_t mask = 0;
+    for (int position : positions) mask |= 1ULL << position;
+    return mask;
+}
+
+int main() {
+    SolverOptions uniform, automatic;
+    automatic.automatic = true;
+    Region normal;
+    normal.last = (1ULL << 34) - 1;
+    normal.functions = {bits({6, 14}), bits({15, 19}), bits({16, 20})};
+    const auto regular = samples({normal});
+    const auto map = recover(regular, {}, uniform);
+    assert(map.size() == 1 && map.front().functions.size() == 3);
+    verify(regular, map);
+    verify_predictions({normal}, regular, map);
+
+    // Affine constants, high PA bits, and varying bits outside the search window.
+    Region high = normal;
+    high.first = 1ULL << 62;
+    high.last = UINT64_MAX;
+    high.functions = {bits({63, 14}), bits({15, 60})};
+    SolverOptions all_bits;
+    all_bits.low = 14;
+    all_bits.high = 63;
+    const auto high_sets = samples({high});
+    const auto high_map = recover(high_sets, {}, all_bits);
+    verify(high_sets, high_map);
+    for (auto function : high_map.front().functions) assert(!(function & ((1ULL << 14) - 1)));
+
+    // Three DIMMs/four ranks: 16+8+8 bank codes, interleaved by PA6/PA16.
+    Region a = normal, b = normal, c = normal;
+    a.selectors = {Selector{bits({6}), 0}, Selector{bits({16}), 0}};
+    a.functions = {bits({14, 19}), bits({15, 20}), bits({17, 21}), bits({18, 22})};
+    b.selectors = {Selector{bits({6}), 0}, Selector{bits({16}), 1}};
+    b.functions = {bits({14, 18}), bits({15, 19}), bits({17, 20})};
+    c.selectors = {Selector{bits({6}), 1}};
+    c.functions = {bits({14, 17}), bits({15, 18}), bits({16, 19})};
+    const auto asymmetric = samples({a, b, c});
+    must_fail([&] { recover(asymmetric, {}, uniform); });
+    const auto split = recover(asymmetric, {}, automatic);
+    assert(split.size() == 3);
+    verify(asymmetric, split);
+    verify_predictions({a, b, c}, asymmetric, split);
+    std::set<uint64_t> global_colors;
+    for (const auto& bank : asymmetric) {
+        const auto color = bank_id(split, bank.front());
+        assert(global_colors.insert(color).second);
+        for (auto address : bank) assert(bank_id(split, address) == color);
+    }
+
+    // Non-power-of-two physical boundary, with different bank counts.
+    Region lower = normal, upper = normal;
+    const uint64_t boundary = 3ULL << 30;
+    lower.last = boundary - 1;
+    upper.first = boundary;
+    upper.last = (8ULL << 30) - 1;
+    upper.functions = {bits({6, 15}), bits({16, 20}), bits({17, 21}), bits({18, 22})};
+    const auto ranged_sets = samples({lower, upper});
+    const auto ranged = recover(ranged_sets, {}, automatic);
+    assert(ranged.size() == 2);
+    assert(ranged[0].last == boundary - 1 && ranged[1].first == boundary);
+    assert(ranged[0].selectors.empty() && ranged[1].selectors.empty());
+    verify(ranged_sets, ranged);
+    verify_predictions({lower, upper}, ranged_sets, ranged);
+
+    // Range and bit selectors can occur together in the same recovery tree.
+    Region mixed_a = a, mixed_b = b, mixed_c = c;
+    mixed_a.last = mixed_b.last = mixed_c.last = boundary - 1;
+    const auto mixed_sets = samples({mixed_a, mixed_b, mixed_c, upper});
+    const auto mixed_map = recover(mixed_sets, {}, automatic);
+    assert(mixed_map.size() == 4);
+    verify(mixed_sets, mixed_map);
+    verify_predictions({mixed_a, mixed_b, mixed_c, upper}, mixed_sets, mixed_map);
+
+    // Unequal populations must not be treated as false positive functions.
+    auto unbalanced = samples({a}, 24);
+    const auto medium = samples({b}, 80), large = samples({c}, 200);
+    unbalanced.insert(unbalanced.end(), medium.begin(), medium.end());
+    unbalanced.insert(unbalanced.end(), large.begin(), large.end());
+    const auto unbalanced_map = recover(unbalanced, {}, automatic);
+    assert(unbalanced_map.size() == 3);
+    verify_predictions({a, b, c}, unbalanced, unbalanced_map);
+
+    // Regression: the same physical banks span several address modes. The
+    // remapped tail begins 32MiB below 16GiB, and has only 3-8 PAs per bank.
+    // Neither a 256MiB boundary grid nor a per-fragment minimum can handle it.
+    const uint64_t remap_start = (16ULL << 30) - (32ULL << 20);
+    Region first_a = a, first_b = b, first_c = c;
+    first_a.last = first_b.last = first_c.last = (8ULL << 30) - 1;
+    Region middle_a = a, middle_b = b;
+    middle_a.first = middle_b.first = 8ULL << 30;
+    middle_a.last = middle_b.last = (12ULL << 30) - 1;
+    middle_a.selectors = {Selector{bits({15}), 0}};
+    middle_b.selectors = {Selector{bits({15}), 1}};
+    middle_a.functions = {bits({13, 18}), bits({14, 19}), bits({16, 20}), bits({17, 21})};
+    middle_b.functions = {bits({13, 17}), bits({14, 18}), bits({16, 19})};
+    Region last = a;
+    last.first = 12ULL << 30;
+    last.last = remap_start - 1;
+    last.selectors.clear();
+    last.functions = {bits({13, 17}), bits({14, 18}), bits({15, 19}), bits({16, 20})};
+    Region tail_a = a, tail_b = b, tail_c = c;
+    tail_a.first = tail_b.first = tail_c.first = remap_start;
+    tail_a.last = tail_b.last = tail_c.last = (17ULL << 30) - 1;
+    const std::vector<Region> modes = {first_a, first_b, first_c, middle_a, middle_b,
+                                       last, tail_a, tail_b, tail_c};
+    const size_t counts[] = {60, 60, 60, 30, 30, 35, 3, 5, 8};
+    const size_t offsets[] = {0, 16, 24, 0, 16, 0, 0, 16, 24};
+    BankSets fragmented(32), separate;
+    for (size_t mode = 0; mode < modes.size(); ++mode) {
+        const auto part = samples({modes[mode]}, counts[mode]);
+        separate.insert(separate.end(), part.begin(), part.end());
+        for (size_t bank = 0; bank < part.size(); ++bank) {
+            auto& output = fragmented[offsets[mode] + bank];
+            output.insert(output.end(), part[bank].begin(), part[bank].end());
+        }
+    }
+    const auto fragmented_map = recover(fragmented, {}, automatic);
+    assert(fragmented_map.size() == 9);
+    verify(fragmented, fragmented_map);
+    verify_predictions(modes, separate, fragmented_map);
+    bool found_tail = false;
+    for (const auto& region : fragmented_map) found_tail |= region.first == remap_start;
+    assert(found_tail);
+
+    lower.functions.clear();
+    upper.functions.clear();
+    const auto explicit_map = recover(ranged_sets, {lower, upper}, uniform);
+    verify(ranged_sets, explicit_map);
+    assert(explicit_map[0].first == 0 && explicit_map[1].last == (8ULL << 30) - 1);
+
+    // The same timing set may cross a range boundary: constrain each part locally.
+    BankSets crossing(16);
+    for (size_t i = 0; i < ranged_sets.size(); ++i) {
+        auto& bank = crossing[i % crossing.size()];
+        bank.insert(bank.end(), ranged_sets[i].begin(), ranged_sets[i].end());
+    }
+    const auto crossed = recover(crossing, {lower, upper}, uniform);
+    verify(crossing, crossed);
+
+    // Missing banks need not be a power of two; constant functions are removed.
+    BankSets partial(regular.begin(), regular.begin() + 5);
+    verify(partial, recover(partial, {}, uniform));
+
+    // Inconsistent/noisy labels and too-small leaves must not produce a map.
+    auto noisy = asymmetric;
+    noisy[0].push_back(asymmetric[1].front());
+    must_fail([&] { recover(noisy, {}, automatic); });
+    auto sparse = regular;
+    sparse[0].resize(7);
+    verify_predictions({normal}, sparse, recover(sparse, {}, automatic));
+    for (auto& bank : sparse) bank.resize(2);
+    must_fail([&] { recover(sparse, {}, automatic); });
+    auto duplicates = regular;
+    duplicates.push_back(regular.front());
+    must_fail([&] { recover(duplicates, {}, uniform); });
+    SolverOptions limited = automatic;
+    limited.max_nodes = 1;
+    must_fail([&] { recover(asymmetric, {}, limited); });
+    must_fail([&] { recover(regular, {range("0:100"), range("100:200")}, uniform); });
+    must_fail([&] { recover({}, {}, uniform); });
+    SolverOptions invalid;
+    invalid.high = 64;
+    must_fail([&] { recover(regular, {}, invalid); });
+
+    // Round-trip range/selector maps and legacy flat maps.
+    std::ostringstream serialized;
+    write_map(serialized, split, true);
+    std::istringstream input(serialized.str());
+    verify(asymmetric, read_map(input));
+    std::istringstream flat(" # comment\n6 14\n15 19 # inline\n16 20\n");
+    const auto flat_map = read_map(flat);
+    assert(flat_map.size() == 1 && flat_map[0].functions == normal.functions);
+    std::istringstream legacy("region\nselector 0 6\n14 19\n\nregion\nselector 1 6\n14 17\n");
+    const auto legacy_map = read_map(legacy);
+    assert(bank_id(legacy_map, 0) == 0 && bank_id(legacy_map, 64) == 2);
+    std::istringstream hashed("[0x0-0xffff]\nselector 1 6 7\n14 15\n");
+    const auto hashed_map = read_map(hashed);
+    assert(hashed_map.front().contains(64) && !hashed_map.front().contains(192));
+
+    // Inclusive range endpoints, unmatched addresses, and ambiguous sections.
+    std::istringstream endpoints("[0x100-0x1ff]\n6\n[0x200-0x2ff]\n7\n");
+    const auto endpoints_map = read_map(endpoints);
+    assert(bank_id(endpoints_map, 0x100) == 0);
+    assert(bank_id(endpoints_map, 0x1ff) == 1);
+    assert(bank_id(endpoints_map, 0x200) == 2);
+    assert(bank_id(endpoints_map, 0x2ff) == 3);
+    must_fail([&] { bank_id(endpoints_map, 0xff); });
+    must_fail([&] { bank_id(endpoints_map, 0x300); });
+    std::istringstream overlapping("[0x0-0xff]\n6\n[0x0-0xff]\n7\n");
+    const auto overlapping_map = read_map(overlapping);
+    must_fail([&] { bank_id(overlapping_map, 0); });
+    for (const auto& text : {"", "[0x100-0x0]\n6\n", "[0-100]\n", "64\n", "6 6\n",
+                              "selector 0 6\n14\n", "6\n[0-100]\n7\n", "nonsense\n",
+                              "region\nselector 2 6\n14\n", "[0-100\n6\n",
+                              "interleave 3 6 0\n14\n",
+                              "[0x0-0xfff]\ninterleave 1 6 0\n14\n",
+                              "[0x0-0xfff]\ninterleave 3 64 0\n14\n",
+                              "[0x0-0xfff]\ninterleave 3 6 0x2000\n14\n",
+                              "[0x0-0xfff]\nchannel 0\n14\n",
+                              "[0x0-0xfff]\ninterleave 3 6 0\nchannel 3\n14\n",
+                              "[0x0-0xfff]\ninterleave 3 6 0 extra\n14\n",
+                              "[0x0-0xfff]\n14\ninterleave 3 6 0\n"}) {
+        must_fail([&] { std::istringstream bad(text); read_map(bad); });
+    }
+
+    // Symmetric 3-channel interleaving with 1GiB PCI MMIO hole (Haswell-E / X99 layout).
+    Region x99_3ch;
+    x99_3ch.first = 0x100000000ULL;
+    x99_3ch.last = 0x33fffffffULL;
+    x99_3ch.interleave = Interleave{3, 6, 0x40000000ULL, false, 0};
+    x99_3ch.functions = {bits({6, 20}), bits({17, 21}), bits({18, 22}), bits({19, 23})};
+    const auto x99_sets = samples({x99_3ch}, 60, 5930);
+    assert(x99_sets.size() == 48);
+    const auto x99_uniform = recover(x99_sets, {}, uniform);
+    assert(x99_uniform.size() == 1 && x99_uniform[0].interleave.ways == 3 &&
+           x99_uniform[0].interleave.shift == 6 && x99_uniform[0].functions.size() == 4);
+    verify(x99_sets, x99_uniform);
+    verify_predictions({x99_3ch}, x99_sets, x99_uniform);
+    const auto x99_auto = recover(x99_sets, {}, automatic);
+    assert(x99_auto.size() == 1 && x99_auto[0].interleave.ways == 3);
+    verify(x99_sets, x99_auto);
+    verify_predictions({x99_3ch}, x99_sets, x99_auto);
+    {
+        std::ostringstream out;
+        write_map(out, x99_auto, true);
+        std::istringstream in(out.str());
+        const auto rt = read_map(in);
+        verify(x99_sets, rt);
+        verify_predictions({x99_3ch}, x99_sets, rt);
+    }
+
+    // Outlier tolerance on 3-channel sets: strict rejects, tolerant recovers exact mapping.
+    auto x99_noisy = x99_sets;
+    x99_noisy[0].push_back(x99_sets[17].front()); // wrong channel + bank
+    x99_noisy[5].push_back(x99_sets[6].front());  // same channel, wrong bank
+    must_fail([&] { recover(x99_noisy, {}, automatic); });
+    SolverOptions tolerant = automatic;
+    tolerant.max_outlier_rate = 0.01;
+    const auto x99_recovered_noisy = recover(x99_noisy, {}, tolerant);
+    assert(x99_recovered_noisy.size() == 1 && x99_recovered_noisy[0].interleave.ways == 3);
+    const auto mism = count_mismatches(x99_noisy, x99_recovered_noisy);
+    assert(mism.first == 2);
+    verify_predictions({x99_3ch}, x99_sets, x99_recovered_noisy);
+
+    // Symmetric 6-channel interleaving at 256B granularity (bit 8).
+    Region ch6;
+    ch6.first = 0;
+    ch6.last = (6ULL << 30) - 1;
+    ch6.interleave = Interleave{6, 8, 0, false, 0};
+    ch6.functions = {bits({14, 18}), bits({15, 19}), bits({16, 20})};
+    const auto ch6_sets = samples({ch6}, 50, 6666);
+    assert(ch6_sets.size() == 48);
+    const auto ch6_map = recover(ch6_sets, {}, uniform);
+    assert(ch6_map.size() == 1 && ch6_map[0].interleave.ways == 6 && ch6_map[0].interleave.shift == 8);
+    verify(ch6_sets, ch6_map);
+    verify_predictions({ch6}, ch6_sets, ch6_map);
+
+    // Asymmetric 3-channel: Ch0 has 16 banks (4 functions), Ch1 & Ch2 have 8 banks (3 functions).
+    Region ac0, ac1, ac2;
+    ac0.last = ac1.last = ac2.last = (6ULL << 30) - 1;
+    ac0.interleave = Interleave{3, 6, 0, true, 0};
+    ac1.interleave = Interleave{3, 6, 0, true, 1};
+    ac2.interleave = Interleave{3, 6, 0, true, 2};
+    ac0.functions = {bits({14, 19}), bits({15, 20}), bits({17, 21}), bits({18, 22})};
+    ac1.functions = {bits({14, 18}), bits({15, 19}), bits({17, 20})};
+    ac2.functions = {bits({14, 17}), bits({15, 18}), bits({16, 19})};
+    const auto asym_3ch = samples({ac0, ac1, ac2}, 60, 31337);
+    assert(asym_3ch.size() == 32);
+    must_fail([&] { recover(asym_3ch, {}, uniform); });
+    const auto asym_3ch_map = recover(asym_3ch, {}, automatic);
+    assert(asym_3ch_map.size() == 3);
+    verify(asym_3ch, asym_3ch_map);
+    verify_predictions({ac0, ac1, ac2}, asym_3ch, asym_3ch_map);
+
+    // Multi-range 3-channel spanning low RAM (offset 0) and high RAM (offset 0x40000000).
+    Region low_3ch = x99_3ch;
+    low_3ch.first = 0;
+    low_3ch.last = 0xbfffffffULL;
+    low_3ch.interleave = Interleave{3, 6, 0, false, 0};
+    const auto low_sets = samples({low_3ch}, 40, 1111);
+    const auto high_sets_3ch = samples({x99_3ch}, 40, 2222);
+    BankSets spanning_3ch(48);
+    for (size_t i = 0; i < 48; ++i) {
+        spanning_3ch[i].insert(spanning_3ch[i].end(), low_sets[i].begin(), low_sets[i].end());
+        spanning_3ch[i].insert(spanning_3ch[i].end(), high_sets_3ch[i].begin(), high_sets_3ch[i].end());
+    }
+    const auto spanning_map = recover(spanning_3ch, {}, automatic);
+    assert(spanning_map.size() == 2);
+    verify(spanning_3ch, spanning_map);
+    verify_predictions({low_3ch, x99_3ch}, [&]() {
+        BankSets sep = low_sets;
+        sep.insert(sep.end(), high_sets_3ch.begin(), high_sets_3ch.end());
+        return sep;
+    }(), spanning_map);
+
+    // Asymmetric 4-channel with multi-bit XOR channel hashes (Haswell-EP / Xeon E5 v3 style):
+    // Ch0 (2x2R, 64 banks) vs Ch1/Ch2/Ch3 (2x1R, 32 banks each), selected by 7^17 and 8^12^14^16^18^20^22^24^26.
+    const uint64_t ch1_hash = bits({7, 17});
+    const uint64_t ch0_hash = bits({8, 12, 14, 16, 18, 20, 22, 24, 26});
+    Region xeon_a, xeon_b, xeon_cd;
+    xeon_a.first = xeon_b.first = xeon_cd.first = 0xf00000000ULL;
+    xeon_a.last = xeon_b.last = xeon_cd.last = 0xf3fffffffULL;
+    xeon_a.selectors = {Selector{ch1_hash, 0}, Selector{ch0_hash, 0}};
+    xeon_a.functions = {bits({15}), bits({16}), bits({6, 24}), bits({21, 25}), bits({22, 26}), bits({23, 27})};
+    xeon_b.selectors = {Selector{ch1_hash, 0}, Selector{ch0_hash, 1}};
+    xeon_b.functions = {bits({15}), bits({6, 23}), bits({20, 24}), bits({21, 25}), bits({22, 26})};
+    xeon_cd.selectors = {Selector{ch1_hash, 1}};
+    xeon_cd.functions = {bits({15}), bits({8, 12, 14, 16, 18}), bits({6, 23}), bits({20, 24}), bits({21, 25}), bits({22, 26})};
+    const auto xeon_sets = samples({xeon_a, xeon_b, xeon_cd}, 40, 2658);
+    assert(xeon_sets.size() == 160);
+    must_fail([&] { recover(xeon_sets, {}, uniform); });
+    const auto xeon_map = recover(xeon_sets, {}, automatic);
+    assert(xeon_map.size() == 3);
+    verify(xeon_sets, xeon_map);
+    verify_predictions({xeon_a, xeon_b, xeon_cd}, xeon_sets, xeon_map);
+    {
+        std::ostringstream out;
+        write_map(out, xeon_map, true);
+        std::istringstream in(out.str());
+        const auto rt = read_map(in);
+        verify(xeon_sets, rt);
+        verify_predictions({xeon_a, xeon_b, xeon_cd}, xeon_sets, rt);
+    }
+
+    // Partial sampling (128 of 160 banks) and outlier tolerance on multi-bit XOR asymmetric channels.
+    BankSets xeon_partial(xeon_sets.begin(), xeon_sets.begin() + 128);
+    const auto xeon_partial_map = recover(xeon_partial, {}, automatic);
+    assert(xeon_partial_map.size() == 3);
+    verify(xeon_partial, xeon_partial_map);
+
+    auto xeon_noisy = xeon_sets;
+    xeon_noisy[0].push_back(xeon_sets[100].front());  // inter-channel outlier (Ch2/3 into Ch0)
+    xeon_noisy[70].push_back(xeon_sets[10].front());  // inter-channel outlier (Ch0 into Ch1)
+    xeon_noisy[110].push_back(xeon_sets[111].front()); // intra-channel outlier (same channel, wrong bank)
+    must_fail([&] { recover(xeon_noisy, {}, automatic); });
+    const auto xeon_noisy_map = recover(xeon_noisy, {}, tolerant);
+    assert(xeon_noisy_map.size() == 3);
+    const auto xeon_mism = count_mismatches(xeon_noisy, xeon_noisy_map);
+    assert(xeon_mism.first == 3);
+    verify_predictions({xeon_a, xeon_b, xeon_cd}, xeon_sets, xeon_noisy_map);
+
+    // Histogram k-means + valley thresholding tests (Rocket Lake multi-modal, outliers, edge cases).
+    {
+        std::mt19937 rng(4242);
+        auto add_gauss = [&](std::vector<size_t>& h, size_t n, double mu, double sd) {
+            std::normal_distribution<double> dist(mu, sd);
+            for (size_t i = 0; i < n; ++i) {
+                int b = (int)std::floor(dist(rng) + 0.5);
+                b = std::max(1, std::min(1999, b));
+                h[b]++;
+            }
+        };
+        auto run_th = [](const std::vector<size_t>& h) {
+            int mn = 2000, mx = 0;
+            for (int b = 0; b < (int)h.size(); ++b) {
+                if (h[b]) { mn = std::min(mn, b); mx = std::max(mx, b); }
+            }
+            return find_kmeans_threshold(h.data(), mn, mx);
+        };
+
+        // 1. Multi-modal Rocket Lake same-bank peak (378 / 398 / 428) vs diff-bank (295).
+        std::vector<size_t> rkl(2000, 0);
+        rkl[240] = 1;
+        add_gauss(rkl, 11880, 295.0, 9.0);
+        add_gauss(rkl, 30, 378.0, 5.0);
+        add_gauss(rkl, 60, 398.0, 6.0);
+        add_gauss(rkl, 30, 428.0, 7.0);
+        auto km = run_th(rkl);
+        assert(km.threshold >= 330 && km.threshold <= 368);
+
+        // 2. Same histogram + 6 extreme tail outliers (interrupt/refresh spikes).
+        std::vector<size_t> rkl_out = rkl;
+        rkl_out[780] = 1; rkl_out[850] = 1; rkl_out[920] = 1;
+        rkl_out[1100] = 1; rkl_out[1300] = 1; rkl_out[1450] = 1;
+        km = run_th(rkl_out);
+        assert(km.threshold >= 330 && km.threshold <= 368);
+
+        // 3. Wide 2-lobe diff-bank (275 + 305) + low row-hit (180) + 60 dual-rank same-bank.
+        std::vector<size_t> wide_dr(2000, 0);
+        wide_dr[180] = 1;
+        add_gauss(wide_dr, 6000, 275.0, 8.0);
+        add_gauss(wide_dr, 5940, 305.0, 9.0);
+        add_gauss(wide_dr, 15, 378.0, 5.0);
+        add_gauss(wide_dr, 30, 398.0, 6.0);
+        add_gauss(wide_dr, 15, 430.0, 7.0);
+        km = run_th(wide_dr);
+        assert(km.threshold >= 335 && km.threshold <= 368);
+
+        // 4. Overlapping tails (no completely empty valley).
+        std::vector<size_t> overlap(2000, 0);
+        overlap[220] = 1;
+        add_gauss(overlap, 7875, 285.0, 16.0);
+        add_gauss(overlap, 125, 400.0, 12.0);
+        km = run_th(overlap);
+        assert(km.threshold >= 335 && km.threshold <= 372);
+
+        // 5. Last bank in pool (1 row-hit at 240 + 60 same-bank at 378..428).
+        std::vector<size_t> last_bank(2000, 0);
+        last_bank[240] = 1;
+        add_gauss(last_bank, 15, 378.0, 5.0);
+        add_gauss(last_bank, 30, 398.0, 6.0);
+        add_gauss(last_bank, 15, 428.0, 7.0);
+        km = run_th(last_bank);
+        assert(km.threshold >= 245 && km.threshold <= 365);
+
+        // 6. Unimodal diff-bank + 3 stray spikes (no real bank cluster -> reject with 0).
+        std::vector<size_t> unimodal(2000, 0);
+        unimodal[240] = 1;
+        add_gauss(unimodal, 4000, 290.0, 9.0);
+        unimodal[600] = 1; unimodal[700] = 1; unimodal[800] = 1;
+        km = run_th(unimodal);
+        assert(km.threshold == 0);
+
+        // 7. Extreme sub-peak split (370 / 395 / 550) must still pick the diff/same valley.
+        std::vector<size_t> extreme(2000, 0);
+        extreme[240] = 1;
+        add_gauss(extreme, 11880, 295.0, 9.0);
+        add_gauss(extreme, 30, 370.0, 5.0);
+        add_gauss(extreme, 60, 395.0, 5.0);
+        add_gauss(extreme, 30, 550.0, 7.0);
+        km = run_th(extreme);
+        assert(km.threshold >= 330 && km.threshold <= 365);
+
+        // 8. median_threshold stays unaffected by high-threshold outliers.
+        assert(median_threshold({355, 360, 358, 410, 356}) == 358);
+        assert(median_threshold({}) == 0);
+
+        // 9. Quantized timer histograms (e.g. AMD Zen 3 36-cycle RDTSC ticks):
+        //    adjacent ticks 324 and 360 have 35 empty bins between them (0 missing ticks),
+        //    which must NOT be mistaken for a valley before the true 360..468 gap.
+        {
+            std::vector<size_t> zen_bad1(2000, 0);
+            zen_bad1[324] = 5216; zen_bad1[360] = 463; zen_bad1[468] = 103; zen_bad1[504] = 13;
+            km = run_th(zen_bad1);
+            assert(km.threshold >= 370 && km.threshold <= 460);
+
+            std::vector<size_t> zen_bad2(2000, 0);
+            zen_bad2[324] = 2515; zen_bad2[360] = 110; zen_bad2[468] = 206; zen_bad2[504] = 31;
+            km = run_th(zen_bad2);
+            assert(km.threshold >= 370 && km.threshold <= 460);
+
+            std::vector<size_t> zen_396(2000, 0);
+            zen_396[324] = 4095; zen_396[360] = 901; zen_396[396] = 1; zen_396[468] = 93; zen_396[504] = 94;
+            km = run_th(zen_396);
+            assert(km.threshold >= 400 && km.threshold <= 460);
+
+            std::vector<size_t> zen_last(2000, 0);
+            zen_last[324] = 1; zen_last[468] = 60; zen_last[504] = 30;
+            km = run_th(zen_last);
+            assert(km.threshold >= 360 && km.threshold <= 460);
+        }
+    }
+
+    // Bank-group format, lookup, and GF(2) subspace recovery tests (nested representation).
+    {
+        // Format round-trip (flat and sectioned) and invalid syntax rejection.
+        // 2 bank-within-BG functions + 2 bank_group functions = 4 total bank functions (16 banks, 4 BGs).
+        std::istringstream flat_bg(
+            "16 20\n17 21\n"
+            "bank_group 6 14\nbank_group 15 19\n");
+        const auto parsed_bg = read_map(flat_bg);
+        assert(parsed_bg.size() == 1 && parsed_bg[0].functions.size() == 4 &&
+               parsed_bg[0].bank_group_bits == 2);
+        assert(has_bank_groups(parsed_bg));
+        assert(parsed_bg[0].bank_count() == 16 && parsed_bg[0].bank_group_count() == 4);
+        assert(bank_id(parsed_bg, 0) == 0 && bank_group_id(parsed_bg, 0) == 0);
+        // Flipping bank-in-BG bit 16 changes bank_id (0 -> 1) while keeping bank_group_id == bank_id >> 2.
+        assert(bank_id(parsed_bg, 1ULL << 16) == 1 && bank_group_id(parsed_bg, 1ULL << 16) == 0);
+        // Flipping BG bit 14 advances bank_id by 4 (0 -> 4) and bank_group_id by 1 (0 -> 1).
+        assert(bank_id(parsed_bg, 1ULL << 14) == 4 && bank_group_id(parsed_bg, 1ULL << 14) == 1);
+        {
+            std::ostringstream out;
+            write_map(out, parsed_bg, false);
+            std::istringstream in(out.str());
+            const auto rt = read_map(in);
+            assert(rt.size() == 1 && rt[0].functions == parsed_bg[0].functions &&
+                   rt[0].bank_group_bits == parsed_bg[0].bank_group_bits);
+        }
+
+        // Mixed multi-region map (one region with BG, one without).
+        std::istringstream mixed_bg(
+            "[0x0-0xfff]\n7\n8\nbank_group 6\n"
+            "\n[0x1000-0x1fff]\n6\n7\n");
+        const auto mixed_bg_map = read_map(mixed_bg);
+        uint64_t bg_val = 99;
+        assert(mixed_bg_map[0].functions.size() == 3 && mixed_bg_map[0].bank_group_bits == 1);
+        assert(try_bank_group_id(mixed_bg_map, 0x40, bg_val) && bg_val == 1);
+        assert(bank_id(mixed_bg_map, 0x40) == 4); // BG 1 -> banks [4, 5, 6, 7]
+        assert(!try_bank_group_id(mixed_bg_map, 0x1040, bg_val));
+        must_fail([&] { bank_group_id(mixed_bg_map, 0x1040); });
+
+        for (const auto& bad_text : {
+                 "bank_group 6\n7\n8\n",
+                 "6\nbank_group 7\n8\n",
+                 "bank_group 6\nbank_group 7\n",
+                 "6\n7\nbank_group\n",
+                 "[0x0-0xfff]\n6\nbank_group 7\nselector 0 8\n"}) {
+            must_fail([&] { std::istringstream bad(bad_text); read_map(bad); });
+        }
+
+        // Helper: verify recovered nested BG partition matches ground-truth BG functions
+        // AND bank_id / banks_per_group == bank_group_id for every bank.
+        auto verify_bg_partition = [](const BankSets& sets, const std::vector<Region>& truth,
+                                      const std::vector<Region>& recovered, size_t banks_per_group) {
+            verify(sets, recovered);
+            std::map<uint64_t, uint64_t> truth_to_rec, rec_to_truth;
+            for (const auto& bank : sets) {
+                const uint64_t a = bank.front();
+                const uint64_t tb = bank_group_id(truth, a);
+                const uint64_t rb = bank_group_id(recovered, a);
+                const uint64_t bid = bank_id(recovered, a);
+                assert(bid / banks_per_group == rb);
+                if (truth_to_rec.count(tb)) assert(truth_to_rec[tb] == rb);
+                else truth_to_rec[tb] = rb;
+                if (rec_to_truth.count(rb)) assert(rec_to_truth[rb] == tb);
+                else rec_to_truth[rb] = tb;
+                for (auto pa : bank) {
+                    assert(bank_group_id(recovered, pa) == rb);
+                    assert(bank_id(recovered, pa) == bid);
+                }
+            }
+        };
+
+        // 1. Orin-like 128-bank system (4 channels x 2 sub-ch x 4 BGs x 4 banks) with
+        //    per-controller baseline skew (+0/+3/+9/+15), sub-channel (+5), BG (+32),
+        //    noise, and 3% cache-conflict outliers.
+        Region orin;
+        orin.last = (1ULL << 34) - 1;
+        // Nested ground truth: 2 bank-within-BG functions followed by 5 BG functions.
+        orin.functions = {
+            bits({11, 17, 19, 25, 27, 28, 31}),
+            bits({9, 12, 22, 23, 24, 31, 33}),
+            bits({9, 12, 15, 19, 20, 23, 25, 28, 32}),
+            bits({11, 15, 16, 21, 23, 24, 26, 31, 32}),
+            bits({9, 12, 13, 14, 17, 21, 26, 30, 33}),
+            bits({9, 10, 12, 16, 20, 24, 26, 29, 32, 33}),
+            bits({11, 14, 17, 18, 20, 21, 22, 25, 26, 27, 29}),
+        };
+        orin.bank_group_bits = 5;
+        const auto orin_sets = samples({orin}, 24, 7777);
+        auto orin_rec = recover(orin_sets, {}, uniform);
+        assert(orin_rec.size() == 1 && orin_rec[0].functions.size() == 7);
+
+        std::mt19937 rng(98765);
+        std::normal_distribution<double> noise(0.0, 2.0);
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        const double ch_skew[4] = {0.0, 3.0, 9.0, 14.0};
+        const uint64_t ch_m0 = bits({10, 13, 15, 18, 21, 22, 23, 25, 27, 30, 31});
+        const uint64_t ch_m1 = bits({9, 10, 12, 13, 14, 15, 16, 17, 19, 21, 23, 24, 25, 28, 29, 30});
+        const uint64_t sub_m = bits({11, 14, 17, 18, 20, 21, 22, 25, 26, 27, 29});
+
+        const size_t B = orin_sets.size();
+        std::vector<std::vector<double>> orin_timings(B, std::vector<double>(B, 0.0));
+        for (size_t i = 0; i < B; ++i) {
+            const uint64_t ai = orin_sets[i].front();
+            const uint64_t chi = parity(ai & ch_m0) | (parity(ai & ch_m1) << 1);
+            const uint64_t subi = (chi << 1) | parity(ai & sub_m);
+            const uint64_t bgi = orin.bank_group_color(ai);
+            for (size_t j = i + 1; j < B; ++j) {
+                const uint64_t aj = orin_sets[j].front();
+                const uint64_t chj = parity(aj & ch_m0) | (parity(aj & ch_m1) << 1);
+                const uint64_t subj = (chj << 1) | parity(aj & sub_m);
+                const uint64_t bgj = orin.bank_group_color(aj);
+                double t = 620.0 + ch_skew[chi] + ch_skew[chj] + noise(rng);
+                if (bgi == bgj) t += 32.0;
+                else if (subi == subj) t += 5.0;
+                if (uni(rng) < 0.03) t += 20.0; // occasional L2/L3 collision spike
+                orin_timings[i][j] = orin_timings[j][i] = t;
+            }
+        }
+        const auto orin_bg_res = recover_bank_groups(orin_sets, orin_rec, orin_timings);
+        assert(orin_bg_res.size() == 1 && orin_bg_res[0].found);
+        assert(orin_bg_res[0].banks_per_group == 4 && orin_bg_res[0].bank_groups == 32);
+        assert(orin_rec[0].functions.size() == 7 && orin_rec[0].bank_group_bits == 5);
+        verify_bg_partition(orin_sets, {orin}, orin_rec, 4);
+
+        // 2. Sparse anchor-only matrix (24 anchors out of 128 banks) still recovers exact BGs.
+        auto orin_rec_sparse = recover(orin_sets, {}, uniform);
+        std::vector<std::vector<double>> sparse_timings(B, std::vector<double>(B, 0.0));
+        for (size_t k = 0; k < 24; ++k) {
+            const size_t a = (k * B) / 24;
+            for (size_t b = 0; b < B; ++b) {
+                if (a == b) continue;
+                sparse_timings[a][b] = sparse_timings[b][a] = orin_timings[a][b];
+            }
+        }
+        const auto sparse_res = recover_bank_groups(orin_sets, orin_rec_sparse, sparse_timings);
+        assert(sparse_res.size() == 1 && sparse_res[0].found && sparse_res[0].bank_groups == 32);
+        verify_bg_partition(orin_sets, {orin}, orin_rec_sparse, 4);
+
+        // 3. 3-channel interleaved DDR4/5 region with 4 BGs/channel (12 bank groups total).
+        Region x99_bg = x99_3ch;
+        x99_bg.functions = {bits({18, 22}), bits({19, 23}), bits({6, 20}), bits({17, 21})};
+        x99_bg.bank_group_bits = 2;
+        auto x99_rec_bg = recover(x99_sets, {}, uniform);
+        const size_t NB3 = x99_sets.size();
+        std::vector<std::vector<double>> t3(NB3, std::vector<double>(NB3, 0.0));
+        for (size_t i = 0; i < NB3; ++i) {
+            const uint64_t bgi = x99_bg.bank_group_color(x99_sets[i].front());
+            for (size_t j = i + 1; j < NB3; ++j) {
+                const uint64_t bgj = x99_bg.bank_group_color(x99_sets[j].front());
+                double t = 400.0 + noise(rng) + (bgi == bgj ? 18.0 : 0.0);
+                t3[i][j] = t3[j][i] = t;
+            }
+        }
+        const auto bg3_res = recover_bank_groups(x99_sets, x99_rec_bg, t3);
+        assert(bg3_res.size() == 1 && bg3_res[0].found);
+        assert(bg3_res[0].banks_per_group == 4 && bg3_res[0].bank_groups == 12);
+        assert(x99_rec_bg[0].functions.size() == 4 && x99_rec_bg[0].bank_group_bits == 2);
+        assert(x99_rec_bg[0].bank_group_count() == 12);
+        verify_bg_partition(x99_sets, {x99_bg}, x99_rec_bg, 4);
+        {
+            std::ostringstream out;
+            write_map(out, x99_rec_bg, true);
+            std::istringstream in(out.str());
+            verify_bg_partition(x99_sets, {x99_bg}, read_map(in), 4);
+        }
+
+        // 4. Full 4-level hierarchy recovery (128 banks -> 32 BGs -> 8 sub-channels -> 4 channels)
+        //    and round-trip of the comment-grouped nested map format.
+        auto orin_hier = recover(orin_sets, {}, uniform);
+        const auto hier_res = recover_hierarchy(orin_sets, orin_hier, orin_timings);
+        assert(hier_res.size() == 1);
+        assert(hier_res[0].bank_group.found && hier_res[0].bank_group.bank_groups == 32);
+        assert(hier_res[0].subchannel_found && hier_res[0].subchannels == 8);
+        assert(hier_res[0].channel_found && hier_res[0].channels == 4);
+        assert(orin_hier[0].functions.size() == 7 &&
+               orin_hier[0].bank_group_bits == 5 &&
+               orin_hier[0].subchannel_bits == 3 &&
+               orin_hier[0].channel_bits == 2);
+        verify_bg_partition(orin_sets, {orin}, orin_hier, 4);
+        for (const auto& bank : orin_sets) {
+            const uint64_t a = bank.front();
+            const uint64_t bid = bank_id(orin_hier, a);
+            assert(bank_group_id(orin_hier, a) == bid / 4);
+            assert(subchannel_id(orin_hier, a) == bid / 16);
+            assert(channel_id(orin_hier, a) == bid / 32);
+        }
+        {
+            std::ostringstream out;
+            write_map(out, orin_hier, false);
+            const std::string text = out.str();
+            assert(text.find("# Bank-within-BG (2 bits)") != std::string::npos);
+            assert(text.find("# BG-within-subchannel (2 bits)") != std::string::npos);
+            assert(text.find("# Subchannel-within-channel (1 bit)") != std::string::npos);
+            assert(text.find("# Channel / memory controller (2 bits)") != std::string::npos);
+            std::istringstream in(text);
+            const auto rt = read_map(in);
+            assert(rt.size() == 1 && rt[0].functions == orin_hier[0].functions &&
+                   rt[0].bank_group_bits == 5 && rt[0].subchannel_bits == 3 &&
+                   rt[0].channel_bits == 2);
+            verify_bg_partition(orin_sets, {orin}, rt, 4);
+        }
+
+        // 5. Negative tests: controller-only skew detects channels (NOT bank groups/subchannels),
+        //    and pure uniform noise detects no hierarchy levels at all.
+        auto orin_no_bg = recover(orin_sets, {}, uniform);
+        std::vector<std::vector<double>> null_timings(B, std::vector<double>(B, 0.0));
+        std::vector<std::vector<double>> pure_noise(B, std::vector<double>(B, 0.0));
+        for (size_t i = 0; i < B; ++i) {
+            const uint64_t ai = orin_sets[i].front();
+            const uint64_t chi = parity(ai & ch_m0) | (parity(ai & ch_m1) << 1);
+            for (size_t j = i + 1; j < B; ++j) {
+                const uint64_t aj = orin_sets[j].front();
+                const uint64_t chj = parity(aj & ch_m0) | (parity(aj & ch_m1) << 1);
+                double t = 620.0 + ch_skew[chi] + ch_skew[chj] + noise(rng);
+                if (uni(rng) < 0.03) t += 20.0;
+                null_timings[i][j] = null_timings[j][i] = t;
+                double pn = 624.0 + noise(rng) + (uni(rng) < 0.03 ? 20.0 : 0.0);
+                pure_noise[i][j] = pure_noise[j][i] = pn;
+            }
+        }
+        const auto null_res = recover_bank_groups(orin_sets, orin_no_bg, null_timings);
+        assert(null_res.size() == 1 && !null_res[0].found);
+        assert(!has_bank_groups(orin_no_bg));
+
+        // Controller-only skew: recover_hierarchy detects 4 channels, no BG/subchannel.
+        auto orin_ch_only = recover(orin_sets, {}, uniform);
+        const auto ch_only_res = recover_hierarchy(orin_sets, orin_ch_only, null_timings);
+        assert(ch_only_res.size() == 1 && !ch_only_res[0].bank_group.found &&
+               !ch_only_res[0].subchannel_found && ch_only_res[0].channel_found &&
+               ch_only_res[0].channels == 4);
+        assert(orin_ch_only[0].channel_bits == 2 && !orin_ch_only[0].has_bank_groups());
+
+        // Pure uniform noise: recover_hierarchy detects nothing.
+        auto orin_flat = recover(orin_sets, {}, uniform);
+        const auto flat_res = recover_hierarchy(orin_sets, orin_flat, pure_noise);
+        assert(flat_res.size() == 1 && !flat_res[0].bank_group.found &&
+               !flat_res[0].subchannel_found && !flat_res[0].channel_found);
+        assert(!has_bank_groups(orin_flat) && !has_subchannels(orin_flat) && !has_channels(orin_flat));
+
+        // Explicit serialized single-address per-bank latencies resolve 4 channels even
+        // when pairwise timings have zero controller skew.
+        const double single_ch_lat[4] = {2430.0, 2447.0, 2490.0, 2526.0};
+        std::vector<double> single_lats(B, 0.0);
+        for (size_t i = 0; i < B; ++i) {
+            const uint64_t ai = orin_sets[i].front();
+            const uint64_t chi = parity(ai & ch_m0) | (parity(ai & ch_m1) << 1);
+            single_lats[i] = single_ch_lat[chi] + noise(rng);
+        }
+        auto orin_single_ch = recover(orin_sets, {}, uniform);
+        const auto single_res = recover_hierarchy(
+            orin_sets, orin_single_ch, pure_noise, BankGroupOptions(), &single_lats);
+        assert(single_res.size() == 1 && !single_res[0].bank_group.found &&
+               !single_res[0].subchannel_found && single_res[0].channel_found &&
+               single_res[0].channels == 4);
+        assert(orin_single_ch[0].channel_bits == 2);
+
+        // Paired-BL16 LPDDR4-style system (e.g. TX2: 64 banks = 4 channels x 16 banks,
+        // no bank groups, pairwise same-channel contention + 4 distinct controller
+        // latencies): pairwise tier must promote cleanly to channels (not crash with bg==ch).
+        Region tx2;
+        tx2.last = (1ULL << 33) - 1;
+        tx2.functions = {bits({10, 14}), bits({11, 15}), bits({12, 16}), bits({13, 17}),
+                         bits({18, 22}), bits({19, 23})};
+        const auto tx2_sets = samples({tx2}, 24, 424242);
+        auto tx2_rec = recover(tx2_sets, {}, uniform);
+        const size_t NB64 = tx2_sets.size();
+        std::vector<std::vector<double>> tx2_timings(NB64, std::vector<double>(NB64, 0.0));
+        std::vector<double> tx2_lats(NB64, 0.0);
+        for (size_t i = 0; i < NB64; ++i) {
+            const uint64_t ai = tx2_sets[i].front();
+            const uint64_t chi = parity(ai & bits({18, 22})) | (parity(ai & bits({19, 23})) << 1);
+            tx2_lats[i] = single_ch_lat[chi] + noise(rng);
+            for (size_t j = i + 1; j < NB64; ++j) {
+                const uint64_t aj = tx2_sets[j].front();
+                const uint64_t chj = parity(aj & bits({18, 22})) | (parity(aj & bits({19, 23})) << 1);
+                double t = 500.0 + noise(rng) + (chi == chj ? 12.0 : 0.0);
+                tx2_timings[i][j] = tx2_timings[j][i] = t;
+            }
+        }
+        const auto tx2_res = recover_hierarchy(
+            tx2_sets, tx2_rec, tx2_timings, BankGroupOptions(), &tx2_lats);
+        assert(tx2_res.size() == 1 && !tx2_res[0].bank_group.found &&
+               !tx2_res[0].subchannel_found && tx2_res[0].channel_found &&
+               tx2_res[0].channels == 4);
+        assert(tx2_rec[0].functions.size() == 6 && tx2_rec[0].channel_bits == 2 &&
+               !tx2_rec[0].has_bank_groups() && !tx2_rec[0].has_subchannels());
+        {
+            std::ostringstream out;
+            write_map(out, tx2_rec, false);
+            assert(out.str().find("# Bank-within-channel (4 bits)") != std::string::npos);
+            assert(out.str().find("# Channel / memory controller (2 bits)") != std::string::npos);
+            std::istringstream in(out.str());
+            const auto rt = read_map(in);
+            assert(rt.size() == 1 && rt[0].channel_bits == 2 && !rt[0].has_bank_groups());
+        }
+    }
+
+    // Cross-region basis alignment: two ranks split at a non-power-of-two boundary
+    // (0x4_8000_0000 = 2 GiB + 16 GiB) sharing the same GF(2) bank subspace where
+    // bits 33 and 34 vary in Region 0 but are constant in Region 1. Dropping bits
+    // 33 and 34 flips the minimum-weight basis winner in Region 1 unless aligned.
+    {
+        // f0 = {10, 14, 18, 22, 33, 34} (weight 6 in R0, 4 in R1)
+        // f1 = {11, 15, 19, 23, 33}     (weight 5 in R0, 4 in R1)
+        // f2 = {10, 12, 14, 16, 18, 20, 22} (weight 7 in R0, 7 in R1)
+        // Notice f0 ^ f2 = {12, 16, 20, 33, 34}: weight 5 in R0, 3 in R1!
+        // And f0 ^ f1 ^ f2 = {11, 12, 15, 16, 19, 20, 23, 34}: weight 8 in R0, 7 in R1.
+        // Engineer a pair A (weight 6 in R0 & R1) vs B = A ^ g (weight 7 in R0, 5 in R1):
+        const uint64_t g0 = bits({10, 14, 33, 34});
+        const uint64_t g1 = bits({11, 15, 33});
+        const uint64_t g2 = bits({10, 12, 14, 16, 20, 24}); // weight 6; g0^g2 = {12,16,20,24,33,34} wt 6 in R0, wt 4 in R1
+        const uint64_t b0 = bits({13, 17, 21, 33});         // bank-within-BG
+
+        Region r0;
+        r0.first = 0x100000000ULL;
+        r0.last  = 0x47fffffffULL; // bits 33 & 34 both vary
+        r0.functions = {b0, g0, g1, g2};
+
+        Region r1;
+        r1.first = 0x480000000ULL;
+        r1.last  = 0x5ffffffffULL; // bit 33 == 0, bit 34 == 1 (constant); bits 31,32 cover {01,10,11}
+        r1.functions = {b0, g0, g1, g2};
+
+        const auto rank_sets = samples({r0, r1}, 32, 918273);
+        SolverOptions auto_opt;
+        auto_opt.automatic = true;
+        auto_opt.low = 6;
+        auto_opt.high = 35;
+        auto aligned = recover(rank_sets, {}, auto_opt);
+        assert(aligned.size() == 2);
+        assert(aligned[0].functions.size() == 4 && aligned[1].functions.size() == 4);
+        const uint64_t low33 = (1ULL << 33) - 1;
+        for (size_t k = 0; k < 4; ++k) {
+            assert(aligned[1].functions[k] == (aligned[0].functions[k] & low33));
+        }
+
+        // Also test hierarchy alignment: Region 0 detects BG (3 bits = 8 BGs, 2 banks/BG),
+        // Region 1 has uniform noise (0 BG bits) -> Region 1 still aligns its basis order
+        // to Region 0's projected nested basis without fabricating BG metadata on Region 1.
+        const size_t N = rank_sets.size();
+        std::vector<std::vector<double>> timings(N, std::vector<double>(N, 0.0));
+        std::mt19937_64 rng(314159);
+        std::normal_distribution<double> noise(0.0, 0.4);
+        for (size_t i = 0; i < N; ++i) {
+            const uint64_t ai = rank_sets[i].front();
+            const bool in_r0_i = aligned[0].contains(ai);
+            const uint64_t bgi = parity(ai & g0) | (parity(ai & g1) << 1) | (parity(ai & g2) << 2);
+            for (size_t j = i + 1; j < N; ++j) {
+                const uint64_t aj = rank_sets[j].front();
+                const bool in_r0_j = aligned[0].contains(aj);
+                const uint64_t bgj = parity(aj & g0) | (parity(aj & g1) << 1) | (parity(aj & g2) << 2);
+                double t = 500.0 + noise(rng);
+                if (in_r0_i && in_r0_j && bgi == bgj) t += 25.0;
+                timings[i][j] = timings[j][i] = t;
+            }
+        }
+        auto aligned_h = aligned;
+        const auto hres = recover_hierarchy(rank_sets, aligned_h, timings);
+        assert(hres.size() == 2 && aligned_h[0].bank_group_bits == 3 && aligned_h[1].bank_group_bits == 0);
+        for (size_t k = 0; k < 4; ++k) {
+            assert(aligned_h[1].functions[k] == (aligned_h[0].functions[k] & low33));
+        }
+
+        // When BOTH regions detect the same BG hierarchy, both keep bank_group_bits == 3
+        // and display identical projected masks line-for-line.
+        for (size_t i = 0; i < N; ++i) {
+            const uint64_t ai = rank_sets[i].front();
+            const bool in_r1_i = aligned[1].contains(ai);
+            const uint64_t bgi = parity(ai & g0) | (parity(ai & g1) << 1) | (parity(ai & g2) << 2);
+            for (size_t j = i + 1; j < N; ++j) {
+                const uint64_t aj = rank_sets[j].front();
+                const bool in_r1_j = aligned[1].contains(aj);
+                const uint64_t bgj = parity(aj & g0) | (parity(aj & g1) << 1) | (parity(aj & g2) << 2);
+                if (in_r1_i && in_r1_j && bgi == bgj) {
+                    timings[i][j] += 25.0;
+                    timings[j][i] += 25.0;
+                }
+            }
+        }
+        auto aligned_both = aligned;
+        const auto hres_both = recover_hierarchy(rank_sets, aligned_both, timings);
+        assert(hres_both.size() == 2 && aligned_both[0].bank_group_bits == 3 &&
+               aligned_both[1].bank_group_bits == 3);
+        for (size_t k = 0; k < 4; ++k) {
+            assert(aligned_both[1].functions[k] == (aligned_both[0].functions[k] & low33));
+            assert(hres_both[1].nested_functions[k] == aligned_both[1].functions[k]);
+        }
+    }
+
+    // AGX-Orin-scale 256-bank 4-level hierarchy test:
+    //   256 banks -> 64 BGs (4/BG) -> 16 subchannels (4 BG/SC) -> 8 MCs (2 SC/MC)
+    // Uses sparse Stage-A anchors + Stage-B dense 2-rep-per-BG pairs AND 2-cluster
+    // latency vectors where pairs of MCs are symmetric (indistinguishable) on Cluster 0
+    // alone, but cleanly separated on Cluster 1.
+    {
+        const uint64_t m_b0  = bits({11, 14, 20});
+        const uint64_t m_b1  = bits({12, 16, 24});
+        const uint64_t m_bg0 = bits({9, 13, 21});
+        const uint64_t m_bg1 = bits({10, 17, 25});
+        const uint64_t m_sc  = bits({15, 22, 26});
+        const uint64_t m_ch0 = bits({18, 27});
+        const uint64_t m_ch1 = bits({19, 28});
+        const uint64_t m_ch2 = bits({23, 29});
+
+        Region agx;
+        agx.first = 0x100000000ULL;
+        agx.last  = 0x47fffffffULL;
+        agx.functions = {m_b0, m_b1, m_bg0, m_bg1, m_sc, m_ch0, m_ch1, m_ch2};
+
+        const auto agx_sets = samples({agx}, 16, 777888);
+        SolverOptions agx_opt;
+        agx_opt.low = 6;
+        agx_opt.high = 35;
+        auto agx_rec = recover(agx_sets, {}, agx_opt);
+        assert(agx_rec.size() == 1 && agx_rec[0].functions.size() == 8);
+
+        const size_t NB = agx_sets.size();
+        assert(NB == 256);
+
+        // Model real AGX Orin 8-MC latency geometry: 3 MCs (MC1, MC4, MC7) sit in a
+        // tight equidistant cluster (~2371, ~2368) giving 25/28 disjoint coset pairs,
+        // while every out-of-kernel XOR diff has median D(d) >= 34 ticks.
+        const double mc_c0[8] = {2469.0, 2373.0, 2402.8, 2316.0, 2371.0, 2432.2, 2365.8, 2370.2};
+        const double mc_c1[8] = {2458.0, 2370.8, 2376.0, 2301.2, 2368.2, 2423.0, 2330.5, 2366.8};
+
+        std::mt19937_64 rng(888777);
+        std::normal_distribution<double> noise(0.0, 0.35);
+
+        std::vector<uint64_t> bg_id(NB), sc_id(NB), ch_id(NB);
+        std::vector<double> lats_1d(NB, 0.0);
+        std::vector<std::vector<double>> lats_2d(NB, std::vector<double>(2, 0.0));
+        std::map<uint64_t, std::vector<size_t>> by_bg;
+        for (size_t i = 0; i < NB; ++i) {
+            const uint64_t a = agx_sets[i].front();
+            ch_id[i] = parity(a & m_ch0) | (parity(a & m_ch1) << 1) | (parity(a & m_ch2) << 2);
+            sc_id[i] = (ch_id[i] << 1) | parity(a & m_sc);
+            bg_id[i] = (sc_id[i] << 2) | parity(a & m_bg0) | (parity(a & m_bg1) << 1);
+            by_bg[bg_id[i]].push_back(i);
+            lats_1d[i] = mc_c0[ch_id[i]] + noise(rng);
+            lats_2d[i][0] = lats_1d[i];
+            lats_2d[i][1] = mc_c1[ch_id[i]] + noise(rng);
+        }
+
+        // Model realistic non-additive pairwise overlap masking: max(L_i, L_j) dominates
+        // cross-controller timings, producing positive cross-MC residuals under any
+        // global additive fit — requiring MC-scoped Level-2 sub-channel detection.
+        auto sim_pair = [&](size_t i, size_t j) -> double {
+            const double li = 0.25 * (mc_c0[ch_id[i]] - 2314.0);
+            const double lj = 0.25 * (mc_c0[ch_id[j]] - 2314.0);
+            double t = 600.0 + std::max(li, lj) + 0.15 * std::min(li, lj) + noise(rng);
+            if (bg_id[i] == bg_id[j]) t += 34.0;
+            else if (sc_id[i] == sc_id[j]) t += 4.5;
+            return t;
+        };
+
+        // Stage A (32 anchors) + Stage B (2 reps/BG dense cross-BG matrix)
+        std::vector<std::vector<double>> timings(NB, std::vector<double>(NB, 0.0));
+        for (size_t k = 0; k < 32; ++k) {
+            const size_t a = (k * NB) / 32;
+            for (size_t b = 0; b < NB; ++b) {
+                if (a == b || timings[a][b] > 0.0) continue;
+                timings[a][b] = timings[b][a] = sim_pair(a, b);
+            }
+        }
+        std::vector<size_t> reps;
+        for (const auto& kv : by_bg) {
+            for (size_t r = 0; r < 2 && r < kv.second.size(); ++r) reps.push_back(kv.second[r]);
+        }
+        for (size_t i = 0; i < reps.size(); ++i) {
+            for (size_t j = i + 1; j < reps.size(); ++j) {
+                const size_t a = reps[i], b = reps[j];
+                if (bg_id[a] == bg_id[b] || timings[a][b] > 0.0) continue;
+                timings[a][b] = timings[b][a] = sim_pair(a, b);
+            }
+        }
+
+        // 1D latency (Cluster 0 alone) still sees MC1/MC4/MC6/MC7 clustered near 2370
+        // (<= 22/28 pairs disjoint) and cannot cleanly resolve all 8 MCs, whereas 2D
+        // (Cluster 0 + Cluster 1) separates MC6 (2330.5) to reach 25/28 disjoint pairs.
+        auto rec_1d = agx_rec;
+        const auto h1 = recover_hierarchy(agx_sets, rec_1d, timings, BankGroupOptions(), &lats_1d);
+        assert(h1.size() == 1 && h1[0].bank_group.found && h1[0].bank_group.bank_groups == 64);
+
+        // 2D multi-cluster latency vectors recover all 4 levels: 64 BG -> 16 SC -> 8 MC!
+        auto rec_2d = agx_rec;
+        const auto h2 = recover_hierarchy(agx_sets, rec_2d, timings, BankGroupOptions(), nullptr, &lats_2d);
+        assert(h2.size() == 1);
+        assert(h2[0].bank_group.found && h2[0].bank_group.bank_groups == 64 &&
+               h2[0].bank_group.banks_per_group == 4);
+        assert(h2[0].subchannel_found && h2[0].subchannels == 16 &&
+               h2[0].groups_per_subchannel == 4);
+        assert(h2[0].channel_found && h2[0].channels == 8);
+        assert(rec_2d[0].bank_group_bits == 6 && rec_2d[0].subchannel_bits == 4 &&
+               rec_2d[0].channel_bits == 3);
+    }
+
+    // Asymmetric 1R + 2R dual-channel (48 banks): Ch0 (bit 8 == 0) has 2 ranks split
+    // at non-power-of-two 0x240000000 (1GiB PCI hole + 8GiB), while Ch1 (bit 8 == 1)
+    // has 1 rank (16 banks) spanning the entire physical range. Solver must split by
+    // selector bit 8 first (3 regions = 48 banks, zero bank fragmentation), rather than
+    // tearing Ch1's 16 banks in half across 0x240000000 (2 regions = 64 banks).
+    {
+        const uint64_t split_boundary = 0x240000000ULL;
+        const std::vector<uint64_t> bank_fns = {bits({14}), bits({15}), bits({16}), bits({17})};
+        Region ch0_r0, ch0_r1, ch1_r0;
+        ch0_r0.first = 0x1000000ULL;
+        ch0_r0.last = split_boundary - 1;
+        ch0_r0.selectors = {Selector{bits({8}), 0}};
+        ch0_r0.functions = bank_fns;
+
+        ch0_r1.first = split_boundary;
+        ch0_r1.last = 0x42fffffffULL;
+        ch0_r1.selectors = {Selector{bits({8}), 0}};
+        ch0_r1.functions = bank_fns;
+
+        ch1_r0.first = 0x1000000ULL;
+        ch1_r0.last = 0x42fffffffULL;
+        ch1_r0.selectors = {Selector{bits({8}), 1}};
+        ch1_r0.functions = bank_fns;
+
+        const std::vector<Region> truth_48 = {ch0_r0, ch0_r1, ch1_r0};
+        const auto sets_48 = samples(truth_48, 60, 4848);
+        assert(sets_48.size() == 48);
+
+        const auto map_48 = recover(sets_48, {}, automatic);
+        assert(map_48.size() == 3);
+        uint64_t total_banks = 0;
+        for (const auto& r : map_48) total_banks += r.bank_count();
+        assert(total_banks == 48);
+        verify(sets_48, map_48);
+        verify_predictions(truth_48, sets_48, map_48);
+        // Every physical bank (including all 16 Ch1 banks spanning 0x240000000) must
+        // receive a single consistent global bank_id across all of its addresses.
+        std::set<uint64_t> ids_48;
+        for (const auto& bank : sets_48) {
+            const uint64_t bid = bank_id(map_48, bank.front());
+            assert(ids_48.insert(bid).second);
+            for (auto a : bank) assert(bank_id(map_48, a) == bid);
+        }
+
+        // Cross-range and inter-channel outliers under tolerant recovery (-n 1.0).
+        auto noisy_48 = sets_48;
+        noisy_48[0].push_back(sets_48[20].front());  // Ch0 R0 bank gets 1 Ch0 R1 outlier
+        noisy_48[35].push_back(sets_48[5].front());  // Ch1 bank gets 1 Ch0 R0 outlier
+        must_fail([&] { recover(noisy_48, {}, automatic); });
+        const auto noisy_map_48 = recover(noisy_48, {}, tolerant);
+        assert(noisy_map_48.size() == 3);
+        const auto m48 = count_mismatches(noisy_48, noisy_map_48);
+        assert(m48.first == 2);
+        verify_predictions(truth_48, sets_48, noisy_map_48);
+    }
+
+    // Power-of-two linear region with 2 GiB PCI/MMIO hole (0x80000000-0xffffffff),
+    // modeling Ryzen Zen 5 DDR5 (256 banks, XOR functions using bits 30..35).
+    {
+        Region truth;
+        truth.first = 0;
+        truth.last = 0x107fffffffULL;
+        truth.addr_offset = AddressOffset(0x80000000ULL, 0x100000000ULL);
+        truth.functions = {
+            bits({8}),
+            bits({19}),
+            bits({11, 20, 25, 30, 35}),
+            bits({12, 21, 26, 31}),
+            bits({9, 22, 27, 32}),
+            bits({10, 23, 28, 33}),
+            bits({13, 24, 29, 34}),
+            bits({6, 9, 10, 11, 12, 13}),
+        };
+
+        // 1. Mixed low (< 2 GiB) and high (>= 4 GiB) addresses straddling the 2 GiB hole.
+        std::mt19937_64 rng(99005ULL);
+        std::map<uint64_t, std::vector<uint64_t>> by_bank;
+        for (size_t i = 0; i < 40000; ++i) {
+            uint64_t pa = 0;
+            if (i % 15 == 0) {
+                pa = (rng() % 0x78000000ULL) & ~63ULL; // < 2 GiB
+            } else {
+                pa = (0x100000000ULL + (rng() % 0xf00000000ULL)) & ~63ULL; // 4..64 GiB
+            }
+            assert(truth.contains(pa));
+            auto& bucket = by_bank[truth.color(pa)];
+            if (bucket.size() < 40) bucket.push_back(pa);
+        }
+        BankSets zen5_sets;
+        for (const auto& kv : by_bank) zen5_sets.push_back(kv.second);
+        assert(zen5_sets.size() == 256);
+
+        // Must recover a single unified 256-bank region WITHOUT -A.
+        SolverOptions flat_opts;
+        flat_opts.automatic = false;
+        const auto rec = recover(zen5_sets, {}, flat_opts);
+        assert(rec.size() == 1);
+        assert(rec[0].bank_count() == 256);
+        assert(rec[0].addr_offset.is_hole());
+        assert(rec[0].addr_offset.hole_first() == 0x80000000ULL);
+        assert(rec[0].addr_offset.hole_last() == 0xffffffffULL);
+        verify(zen5_sets, rec);
+        verify_predictions({truth}, zen5_sets, rec);
+
+        // Verify map serialization round-trip and hole rejection.
+        std::ostringstream out;
+        write_map(out, rec, true);
+        const std::string text = out.str();
+        assert(text.find("hole 0x80000000-0xffffffff") != std::string::npos);
+        std::istringstream in(text);
+        const auto rt = read_map(in);
+        assert(rt.size() == 1 && rt[0].addr_offset.is_hole());
+        assert(rt[0].addr_offset.hole_first() == 0x80000000ULL);
+        assert(rt[0].addr_offset.hole_last() == 0xffffffffULL);
+        must_fail([&] { bank_id(rt, 0x80000000ULL); });
+        must_fail([&] { bank_id(rt, 0xffffffffULL); });
+        // Low and high addresses in the same DRAM bank must map to the exact same bank_id.
+        for (const auto& bank : zen5_sets) {
+            const uint64_t bid = bank_id(rt, bank.front());
+            for (auto a : bank) assert(bank_id(rt, a) == bid);
+        }
+
+        // Tolerant recovery with timing outliers on the hole-straddling dataset.
+        auto noisy_zen5 = zen5_sets;
+        noisy_zen5[0].push_back(zen5_sets[17].front());
+        noisy_zen5[42].push_back(zen5_sets[99].front());
+        SolverOptions flat_tol = flat_opts;
+        flat_tol.max_outlier_rate = 0.01;
+        must_fail([&] { recover(noisy_zen5, {}, flat_opts); });
+        const auto rec_tol = recover(noisy_zen5, {}, flat_tol);
+        assert(rec_tol.size() == 1 && rec_tol[0].addr_offset.is_hole());
+        assert(rec_tol[0].addr_offset.hole_first() == 0x80000000ULL);
+        assert(rec_tol[0].addr_offset.hole_last() == 0xffffffffULL);
+        assert(count_mismatches(noisy_zen5, rec_tol).first == 2);
+
+        // 2. All sampled addresses >= 4 GiB -> recovers unconditional `offset 0x80000000`.
+        BankSets high_only;
+        for (const auto& bank : zen5_sets) {
+            std::vector<uint64_t> hi;
+            for (auto a : bank) if (a >= 0x100000000ULL) hi.push_back(a);
+            high_only.push_back(std::move(hi));
+        }
+        const auto rec_off = recover(high_only, {}, flat_opts);
+        assert(rec_off.size() == 1);
+        assert(rec_off[0].bank_count() == 256);
+        assert(rec_off[0].addr_offset.enabled() && !rec_off[0].addr_offset.is_hole());
+        assert(rec_off[0].addr_offset.subtract == 0x80000000ULL);
+        assert(rec_off[0].first == 0x100000000ULL);
+        verify(high_only, rec_off);
+        std::ostringstream out_off;
+        write_map(out_off, rec_off, true);
+        assert(out_off.str().find("offset 0x80000000") != std::string::npos);
+        std::istringstream in_off(out_off.str());
+        const auto rt_off = read_map(in_off);
+        assert(rt_off.size() == 1 && rt_off[0].addr_offset.subtract == 0x80000000ULL);
+        must_fail([&] { bank_id(rt_off, 0x1000000ULL); });
+
+        // 3. Hierarchy recovery (bank groups) works cleanly on a hole-adjusted region.
+        std::mt19937_64 hrng(9900501ULL);
+        std::normal_distribution<double> hnoise(0.0, 0.4);
+        std::vector<uint64_t> bg_code(256, 0);
+        for (size_t i = 0; i < 256; ++i) {
+            const uint64_t da = truth.addr_offset.apply(zen5_sets[i].front());
+            // Upper 6 functions are BG+SC+CH (4 banks per BG = 64 BGs).
+            uint64_t g = 0;
+            for (size_t k = 2; k < 8; ++k) g |= uint64_t(parity(da & truth.functions[k])) << (k - 2);
+            bg_code[i] = g;
+        }
+        std::vector<std::vector<double>> timings(256, std::vector<double>(256, 0.0));
+        for (size_t k = 0; k < 32; ++k) {
+            const size_t a = (k * 256) / 32;
+            for (size_t b = 0; b < 256; ++b) {
+                if (a == b || timings[a][b] > 0.0) continue;
+                const double t = 400.0 + (bg_code[a] == bg_code[b] ? 30.0 : 0.0) + hnoise(hrng);
+                timings[a][b] = timings[b][a] = t;
+            }
+        }
+        auto rec_h = rec;
+        const auto hres = recover_hierarchy(zen5_sets, rec_h, timings, BankGroupOptions());
+        assert(hres.size() == 1 && hres[0].bank_group.found);
+        assert(hres[0].bank_group.bank_groups == 64 && hres[0].bank_group.banks_per_group == 4);
+        assert(rec_h[0].bank_group_bits == 6);
+    }
+
+    // Non-power-of-two 1.5 GiB PCI hole (0xa0000000-0xffffffff, TOLUD = 2.5 GiB).
+    {
+        Region truth;
+        truth.first = 0;
+        truth.last = 0x8ffffffffULL;
+        truth.addr_offset = AddressOffset(0x60000000ULL, 0x100000000ULL);
+        truth.functions = {
+            bits({8}),
+            bits({14, 22, 31}),
+            bits({15, 23, 32}),
+            bits({16, 24, 33}),
+        };
+        std::mt19937_64 rng(151515ULL);
+        std::map<uint64_t, std::vector<uint64_t>> by_bank;
+        for (size_t i = 0; i < 6000; ++i) {
+            const uint64_t pa = (i % 5 == 0)
+                                    ? ((rng() % 0x98000000ULL) & ~63ULL)
+                                    : ((0x100000000ULL + (rng() % 0x700000000ULL)) & ~63ULL);
+            auto& bucket = by_bank[truth.color(pa)];
+            if (bucket.size() < 40) bucket.push_back(pa);
+        }
+        BankSets s15;
+        for (const auto& kv : by_bank) s15.push_back(kv.second);
+        assert(s15.size() == 16);
+        SolverOptions flat_opts;
+        flat_opts.automatic = false;
+        const auto rec15 = recover(s15, {}, flat_opts);
+        assert(rec15.size() == 1 && rec15[0].addr_offset.is_hole());
+        assert(rec15[0].addr_offset.hole_first() == 0xa0000000ULL);
+        assert(rec15[0].addr_offset.hole_last() == 0xffffffffULL);
+        verify(s15, rec15);
+        verify_predictions({truth}, s15, rec15);
+    }
+
+    // Malformed offset / hole directives must fail cleanly.
+    {
+        auto bad_parse = [](const std::string& text) {
+            must_fail([&] {
+                std::istringstream in(text);
+                read_map(in);
+            });
+        };
+        bad_parse("offset 0x80000000\n6\n");                                      // missing region header
+        bad_parse("[0x0-0xffffffff]\noffset 0\n6\n");                              // zero offset
+        bad_parse("[0x0-0x1000]\noffset 0x2000\n6\n");                             // offset > region.last
+        bad_parse("[0x0-0xffffffff]\noffset 0x100\noffset 0x200\n6\n");            // duplicate offset
+        bad_parse("[0x0-0xffffffff]\n6\noffset 0x100\n");                          // offset after function
+        bad_parse("hole 0x80000000-0xffffffff\n6\n");                              // missing region header
+        bad_parse("[0x0-0xffffffffffffffff]\nhole 0x1000-0x500\n6\n");             // start > end
+        bad_parse("[0x0-0xffffffffffffffff]\nhole 0x80000000-0xffffffffffffffff\n6\n"); // end == UINT64_MAX
+        bad_parse("[0x0-0xffffffffffffffff]\nhole 0x100-0x1ff\noffset 0x100\n6\n");     // hole + offset
+    }
+
+    // Regression: asymmetric 2-channel Flex Memory (8GiB 2R ChA + 4GiB 1R ChB)
+    // with a multi-bit XOR channel hash, a 9GiB range boundary spanned by ChA banks,
+    // and timing outliers in both ranges. Automatic recovery with outlier tolerance
+    // must locate the 9GiB boundary and not misclassify spanning ChA halves as outliers.
+    {
+        const uint64_t ch_hash = bits({7, 12, 14, 16, 18, 20, 22, 24, 26});
+        Region cha_lo, chb_lo, cha_hi;
+        cha_lo.first = 0x1000000ULL;
+        cha_lo.last = 0x23fffffffULL;
+        cha_lo.selectors = {Selector{ch_hash, 0}};
+        cha_lo.functions = {bits({14}), bits({6, 22}), bits({19, 23}), bits({20, 24}), bits({21, 25})};
+
+        chb_lo.first = 0x1000000ULL;
+        chb_lo.last = 0x23fffffffULL;
+        chb_lo.selectors = {Selector{ch_hash, 1}};
+        chb_lo.functions = {bits({6, 21}), bits({18, 22}), bits({19, 23}), bits({20, 24})};
+
+        cha_hi.first = 0x240000000ULL;
+        cha_hi.last = 0x33fffffffULL;
+        cha_hi.functions = {bits({13}), bits({6, 21}), bits({18, 22}), bits({19, 23}), bits({20, 24})};
+
+        const auto s_cha_lo = samples({cha_lo}, 35, 9901);
+        const auto s_chb_lo = samples({chb_lo}, 75, 9902);
+        const auto s_cha_hi = samples({cha_hi}, 95, 9903);
+        BankSets flex_clean(48);
+        for (size_t i = 0; i < 32; ++i) {
+            flex_clean[i] = s_cha_lo[i];
+            flex_clean[i].insert(flex_clean[i].end(), s_cha_hi[i].begin(), s_cha_hi[i].end());
+        }
+        for (size_t i = 0; i < 16; ++i) flex_clean[32 + i] = s_chb_lo[i];
+
+        BankSets flex_noisy = flex_clean;
+        // Inject 1 outlier in >=9GiB and 4 outliers in <9GiB into bank 0 (ChA).
+        flex_noisy[0].push_back(s_cha_hi[7].front());
+        flex_noisy[0].push_back(s_cha_lo[3].front());
+        flex_noisy[0].push_back(s_cha_lo[11].front());
+        flex_noisy[0].push_back(s_chb_lo[2].front());
+        flex_noisy[0].push_back(s_chb_lo[5].front());
+
+        SolverOptions tol_auto = automatic;
+        tol_auto.max_outlier_rate = 0.01;
+        const auto flex_map = recover(flex_noisy, {}, tol_auto);
+        assert(flex_map.size() == 3);
+        const auto mism = count_mismatches(flex_noisy, flex_map);
+        assert(mism.first == 5);
+        verify(flex_clean, flex_map);
+        BankSets sep = s_cha_lo;
+        sep.insert(sep.end(), s_chb_lo.begin(), s_chb_lo.end());
+        sep.insert(sep.end(), s_cha_hi.begin(), s_cha_hi.end());
+        verify_predictions({cha_lo, chb_lo, cha_hi}, sep, flex_map);
+    }
+
+    // Symmetric x86 DDR4 pairwise bandwidth hierarchy recovery:
+    //   1. Quad-channel (64 banks: 4 CH x 4 BG/CH x 4 banks/BG) with zero controller
+    //      latency skew, movntdq pairwise channel timings, and intra-channel-only
+    //      streaming-read BG timings (exact Haswell-E X99 model).
+    //   2. Dual-channel (32 banks: 2 CH x 4 BG/CH x 4 banks/BG) verifying 25th-pct
+    //      baseline handling when 50% of pairs share a channel.
+    //   3. Single-channel (16 banks: 1 CH x 4 BG x 4 banks/BG) verifying zero false
+    //      channel detections when all pairs saturate the same channel.
+    {
+        const uint64_t ba0 = bits({20, 24});
+        const uint64_t ba1 = bits({21, 25});
+        const uint64_t bg0 = bits({6, 22});
+        const uint64_t bg1 = bits({19, 23});
+        const uint64_t ch0 = bits({7, 12, 14, 16, 18, 20, 22, 24, 26});
+        const uint64_t ch1 = bits({8, 13, 15, 17, 19, 21, 23, 25, 27});
+
+        // 1. Quad-channel DDR4 (64 banks)
+        {
+            Region x99;
+            x99.first = 0x100000000ULL;
+            x99.last  = 0x4ffffffffULL;
+            x99.functions = {ba0, ba1, bg0, bg1, ch0, ch1};
+            const auto sets64 = samples({x99}, 24, 59301);
+            SolverOptions opt;
+            opt.low = 6;
+            opt.high = 32;
+            auto rec64 = recover(sets64, {}, opt);
+            assert(rec64.size() == 1 && rec64[0].functions.size() == 6);
+
+            const size_t N = sets64.size();
+            std::vector<std::vector<double>> ch_t(N, std::vector<double>(N, 0.0));
+            std::vector<std::vector<double>> bg_t(N, std::vector<double>(N, 0.0));
+            // Simulate realistic Haswell-E L3-slice half-ring noise (~10k spread across
+            // banks within the same BG) to ensure s=0 singleton cosets never fire falsely.
+            std::vector<std::vector<double>> noisy_lats(N, std::vector<double>(4, 65000.0));
+            std::mt19937_64 rng(59302);
+            std::normal_distribution<double> nt_noise(0.0, 0.25);
+            std::normal_distribution<double> rd_noise(0.0, 0.45);
+            std::uniform_real_distribution<double> l3_noise(64000.0, 76000.0);
+
+            for (size_t i = 0; i < N; ++i) {
+                for (size_t c = 0; c < 4; ++c) noisy_lats[i][c] = l3_noise(rng);
+                const uint64_t ai = sets64[i].front();
+                const uint64_t chi = parity(ai & ch0) | (parity(ai & ch1) << 1);
+                const uint64_t bgi = parity(ai & bg0) | (parity(ai & bg1) << 1);
+                for (size_t j = i + 1; j < N; ++j) {
+                    const uint64_t aj = sets64[j].front();
+                    const uint64_t chj = parity(aj & ch0) | (parity(aj & ch1) << 1);
+                    const uint64_t bgj = parity(aj & bg0) | (parity(aj & bg1) << 1);
+                    ch_t[i][j] = ch_t[j][i] = (chi == chj ? 37.2 : 24.0) + nt_noise(rng);
+                    if (chi == chj) {
+                        bg_t[i][j] = bg_t[j][i] = (bgi == bgj ? 40.6 : 29.7) + rd_noise(rng);
+                    }
+                }
+            }
+
+            // First verify noisy L3-slice latencies alone (without ch_t) do NOT falsely
+            // promote the 16 BGs into 16 singleton channels!
+            {
+                auto rec_no_ch = rec64;
+                const auto h_no_ch = recover_hierarchy(
+                    sets64, rec_no_ch, bg_t, BankGroupOptions(), nullptr, &noisy_lats, nullptr);
+                assert(h_no_ch.size() == 1 && h_no_ch[0].bank_group.found &&
+                       h_no_ch[0].bank_group.bank_groups == 16 && !h_no_ch[0].channel_found);
+            }
+
+            const auto hres = recover_hierarchy(
+                sets64, rec64, bg_t, BankGroupOptions(), nullptr, &noisy_lats, &ch_t);
+            assert(hres.size() == 1);
+            assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 16 &&
+                   hres[0].bank_group.banks_per_group == 4);
+            assert(!hres[0].subchannel_found);
+            assert(hres[0].channel_found && hres[0].channels == 4);
+            assert(rec64[0].bank_group_bits == 4 && rec64[0].subchannel_bits == 0 &&
+                   rec64[0].channel_bits == 2);
+
+            std::vector<uint64_t> rec_ch(rec64[0].functions.end() - 2, rec64[0].functions.end());
+            std::vector<uint64_t> rec_bg(rec64[0].functions.end() - 4, rec64[0].functions.end());
+            assert(same_gf2_span(rec_ch, {ch0, ch1}));
+            assert(same_gf2_span(rec_bg, {bg0, bg1, ch0, ch1}));
+
+            std::ostringstream out;
+            write_map(out, rec64, false);
+            assert(out.str().find("# Bank-within-BG (2 bits)") != std::string::npos);
+            assert(out.str().find("# BG-within-channel (2 bits)") != std::string::npos);
+            assert(out.str().find("# Channel / memory controller (2 bits)") != std::string::npos);
+            std::istringstream in(out.str());
+            const auto rt = read_map(in);
+            assert(rt.size() == 1 && rt[0].bank_group_bits == 4 && rt[0].channel_bits == 2);
+        }
+
+        // 2. Dual-channel DDR4 (32 banks)
+        {
+            Region dual;
+            dual.first = 0x100000000ULL;
+            dual.last  = 0x2ffffffffULL;
+            dual.functions = {ba0, ba1, bg0, bg1, ch0};
+            const auto sets32 = samples({dual}, 24, 59303);
+            SolverOptions opt;
+            opt.low = 6;
+            opt.high = 32;
+            auto rec32 = recover(sets32, {}, opt);
+            const size_t N = sets32.size();
+            std::vector<std::vector<double>> ch_t(N, std::vector<double>(N, 0.0));
+            std::vector<std::vector<double>> bg_t(N, std::vector<double>(N, 0.0));
+            std::mt19937_64 rng(59304);
+            std::normal_distribution<double> noise(0.0, 0.3);
+            for (size_t i = 0; i < N; ++i) {
+                const uint64_t ai = sets32[i].front();
+                const uint64_t chi = parity(ai & ch0);
+                const uint64_t bgi = parity(ai & bg0) | (parity(ai & bg1) << 1);
+                for (size_t j = i + 1; j < N; ++j) {
+                    const uint64_t aj = sets32[j].front();
+                    const uint64_t chj = parity(aj & ch0);
+                    const uint64_t bgj = parity(aj & bg0) | (parity(aj & bg1) << 1);
+                    ch_t[i][j] = ch_t[j][i] = (chi == chj ? 37.2 : 24.0) + noise(rng);
+                    if (chi == chj)
+                        bg_t[i][j] = bg_t[j][i] = (bgi == bgj ? 40.6 : 29.7) + noise(rng);
+                }
+            }
+            const auto hres = recover_hierarchy(
+                sets32, rec32, bg_t, BankGroupOptions(), nullptr, nullptr, &ch_t);
+            assert(hres.size() == 1 && hres[0].bank_group.found && hres[0].bank_group.bank_groups == 8 &&
+                   hres[0].channel_found && hres[0].channels == 2 && !hres[0].subchannel_found);
+            assert(rec32[0].functions.back() == ch0);
+        }
+
+        // 3. Single-channel DDR4 (16 banks): uniform ch_t -> no false channel split, BG still recovered.
+        {
+            Region single;
+            single.first = 0x100000000ULL;
+            single.last  = 0x1ffffffffULL;
+            single.functions = {ba0, ba1, bg0, bg1};
+            const auto sets16 = samples({single}, 24, 59305);
+            SolverOptions opt;
+            opt.low = 6;
+            opt.high = 32;
+            auto rec16 = recover(sets16, {}, opt);
+            const size_t N = sets16.size();
+            std::vector<std::vector<double>> ch_t(N, std::vector<double>(N, 0.0));
+            std::vector<std::vector<double>> bg_t(N, std::vector<double>(N, 0.0));
+            std::mt19937_64 rng(59306);
+            std::normal_distribution<double> noise(0.0, 0.3);
+            for (size_t i = 0; i < N; ++i) {
+                const uint64_t ai = sets16[i].front();
+                const uint64_t bgi = parity(ai & bg0) | (parity(ai & bg1) << 1);
+                for (size_t j = i + 1; j < N; ++j) {
+                    const uint64_t aj = sets16[j].front();
+                    const uint64_t bgj = parity(aj & bg0) | (parity(aj & bg1) << 1);
+                    ch_t[i][j] = ch_t[j][i] = 37.2 + noise(rng);
+                    bg_t[i][j] = bg_t[j][i] = (bgi == bgj ? 40.6 : 29.7) + noise(rng);
+                }
+            }
+            const auto hres = recover_hierarchy(
+                sets16, rec16, bg_t, BankGroupOptions(), nullptr, nullptr, &ch_t);
+            assert(hres.size() == 1 && hres[0].bank_group.found && hres[0].bank_group.bank_groups == 4 &&
+                   !hres[0].channel_found && !hres[0].subchannel_found);
+        }
+
+        // 4. AMD Ryzen 9 9900 256-bank 2R DDR5 4-level model:
+        //    64 BGs (4 banks/BG) -> 4 sub-channels (16 BGs/SC, with dual-rank turnaround
+        //    coset +15.9 on diff-rank and +5.4 on same-rank) -> 2 channels (bit 8 via 2-CCD lats).
+        {
+            const uint64_t r_ba0 = bits({11, 20, 25, 30, 35});
+            const uint64_t r_ba1 = bits({12, 21, 26, 31});
+            const uint64_t r_bg0 = bits({9, 22, 27, 32});
+            const uint64_t r_bg1 = bits({10, 23, 28, 33});
+            const uint64_t r_bg2 = bits({13, 24, 29, 34});
+            const uint64_t r_rk  = bits({19});
+            const uint64_t r_sc  = bits({6, 9, 10, 13, 20, 21, 25, 26, 30, 31, 35});
+            const uint64_t r_ch  = bits({8});
+
+            Region zen5;
+            zen5.first = 0x100000000ULL;
+            zen5.last  = 0xaffffffffULL;
+            zen5.functions = {r_ba0, r_ba1, r_bg0, r_bg1, r_bg2, r_rk, r_sc, r_ch};
+            const auto sets256 = samples({zen5}, 20, 99001);
+            SolverOptions opt;
+            opt.low = 6;
+            opt.high = 36;
+            auto rec256 = recover(sets256, {}, opt);
+            assert(rec256.size() == 1 && rec256[0].functions.size() == 8);
+
+            const size_t N = sets256.size();
+            std::vector<std::vector<double>> nt_t(N, std::vector<double>(N, 0.0));
+            std::vector<std::vector<double>> ccd_lats(N, std::vector<double>(2, 0.0));
+            std::mt19937_64 rng(99002);
+            std::normal_distribution<double> noise(0.0, 0.25);
+            std::normal_distribution<double> lat_noise(0.0, 200.0);
+
+            auto bg_id_of = [&](size_t idx) -> uint64_t {
+                const uint64_t a = sets256[idx].front();
+                return parity(a & r_bg0) | (parity(a & r_bg1) << 1) | (parity(a & r_bg2) << 2) |
+                       (parity(a & r_rk) << 3) | (parity(a & r_sc) << 4) | (parity(a & r_ch) << 5);
+            };
+            auto sc_id_of = [&](size_t idx) -> uint64_t {
+                const uint64_t a = sets256[idx].front();
+                return parity(a & r_sc) | (parity(a & r_ch) << 1);
+            };
+            auto rk_of = [&](size_t idx) -> uint64_t {
+                return parity(sets256[idx].front() & r_rk);
+            };
+            auto ch_id_of = [&](size_t idx) -> uint64_t {
+                return parity(sets256[idx].front() & r_ch);
+            };
+            for (size_t i = 0; i < N; ++i) {
+                const uint64_t ch = ch_id_of(i);
+                ccd_lats[i][0] = (ch == 0 ? 60000.0 : 68000.0) + lat_noise(rng);
+                ccd_lats[i][1] = (ch == 0 ? 68000.0 : 60000.0) + lat_noise(rng);
+            }
+            auto eval_nt = [&](size_t i, size_t j) -> double {
+                double t = 25.0 + noise(rng);
+                if (bg_id_of(i) == bg_id_of(j)) t += 45.2;
+                else if (sc_id_of(i) == sc_id_of(j)) t += (rk_of(i) != rk_of(j) ? 32.4 : 21.9);
+                else if (ch_id_of(i) == ch_id_of(j)) t += 16.4;
+                return t;
+            };
+
+            // Stage 1: 32 anchors x 256 banks
+            for (size_t k = 0; k < 32; ++k) {
+                const size_t ia = (k * N) / 32;
+                for (size_t ib = 0; ib < N; ++ib) {
+                    if (ia == ib || nt_t[ia][ib] > 0.0) continue;
+                    nt_t[ia][ib] = nt_t[ib][ia] = eval_nt(ia, ib);
+                }
+            }
+            // Stage 1b: dense 1 rep per BG across all 64 BGs
+            std::map<uint64_t, size_t> bg_rep;
+            for (size_t i = 0; i < N; ++i) {
+                const uint64_t g = bg_id_of(i);
+                if (!bg_rep.count(g)) bg_rep[g] = i;
+            }
+            std::vector<size_t> reps;
+            for (const auto& kv : bg_rep) reps.push_back(kv.second);
+            for (size_t a = 0; a < reps.size(); ++a) {
+                for (size_t b = a + 1; b < reps.size(); ++b) {
+                    const size_t ia = reps[a], ib = reps[b];
+                    if (nt_t[ia][ib] > 0.0) continue;
+                    nt_t[ia][ib] = nt_t[ib][ia] = eval_nt(ia, ib);
+                }
+            }
+
+            // 4A: With 2-CCD serialized latencies (Early/Late L3 + L2 re-scoping).
+            {
+                auto rec_a = rec256;
+                const auto hres = recover_hierarchy(sets256, rec_a, nt_t, BankGroupOptions(), nullptr, &ccd_lats);
+                assert(hres.size() == 1);
+                assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 64 &&
+                       hres[0].bank_group.banks_per_group == 4);
+                assert(hres[0].subchannel_found && hres[0].subchannels == 4 &&
+                       hres[0].groups_per_subchannel == 16);
+                assert(hres[0].channel_found && hres[0].channels == 2);
+                assert(rec_a[0].bank_group_bits == 6 && rec_a[0].subchannel_bits == 2 &&
+                       rec_a[0].channel_bits == 1);
+                assert(rec_a[0].functions.back() == r_ch);
+                std::vector<uint64_t> rec_sc(rec_a[0].functions.end() - 2, rec_a[0].functions.end());
+                assert(same_gf2_span(rec_sc, {r_sc, r_ch}));
+            }
+
+            // 4B: With ZERO serialized latency skew (single-CCD symmetric DDR5):
+            //     pure nested L2 recovers 2 Channels + 4 Sub-channels + 64 Bank Groups!
+            {
+                auto rec_b = rec256;
+                const auto hres = recover_hierarchy(sets256, rec_b, nt_t);
+                assert(hres.size() == 1);
+                assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 64 &&
+                       hres[0].bank_group.banks_per_group == 4);
+                assert(hres[0].subchannel_found && hres[0].subchannels == 4 &&
+                       hres[0].groups_per_subchannel == 16);
+                assert(hres[0].channel_found && hres[0].channels == 2);
+                assert(rec_b[0].bank_group_bits == 6 && rec_b[0].subchannel_bits == 2 &&
+                       rec_b[0].channel_bits == 1);
+                assert(rec_b[0].functions.back() == r_ch);
+                std::vector<uint64_t> rec_sc(rec_b[0].functions.end() - 2, rec_b[0].functions.end());
+                assert(same_gf2_span(rec_sc, {r_sc, r_ch}));
+            }
+        }
+    }
+
+    std::cout << "Mapping solver and format tests passed\n";
+}
