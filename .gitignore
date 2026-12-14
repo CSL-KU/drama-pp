@@ -10,6 +10,7 @@ bin/
 *.a
 *.out
 *.exe
+set*.txt
 
 # Make / C build files
 Makefile
