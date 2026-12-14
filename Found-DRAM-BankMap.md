@@ -174,15 +174,21 @@
 	Infered mapping:
 	[0x0-0xffffffffffffffff]
 	hole 0x80000000-0xffffffff
-	8
-	19
+	# Bank-within-BG (2 bits)
 	12 21 26 31
+	11 20 25 30 35
+
+	# BG-within-subchannel (4 bits)
+	19
 	9 22 27 32
 	10 23 28 33
 	13 24 29 34
-	11 20 25 30 35
-	6 9 10 11 12 13
 
+	# Subchannel-within-channel (1 bit)
+	6 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35
+
+	# Channel / memory controller (1 bit)
+	8
 
 ## Intel i7-8700 6-Core Processor (Coffee Lake, 4x 8GB DDR4 dimm, 2 ranks/dimm)
 
