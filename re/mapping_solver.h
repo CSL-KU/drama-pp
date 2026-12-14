@@ -1655,6 +1655,7 @@ struct BankGroupResult {
     std::vector<uint64_t> kernel;           // nonzero local bank-code XOR diffs within a bank group
     std::vector<uint64_t> functions;        // minimal-weight XOR masks spanning V_BG <= V_bank
     std::vector<uint64_t> nested_functions; // [within-BG..., BG...] nested basis spanning V_bank
+    std::string diag;                       // diagnostic summary when bank-group detection fails
 };
 
 struct HierarchyResult {
@@ -1694,6 +1695,7 @@ struct PairwiseSubspace {
     double out_med = 0.0;
     double pair_sep = 0.0;
     std::vector<uint64_t> kernel; // nonzero diffs in F_2^dim
+    std::string fail_diag;        // diagnostic for XOR-closed candidates that fail statistical checks
 };
 
 // Detect a closed GF(2) kernel subspace K <= F_2^dim whose pairwise timing
@@ -1764,12 +1766,9 @@ inline PairwiseSubspace detect_pairwise_subspace(
         const double lift = in_min - out_med;
         const double peak_lift = in_max - out_med;
 
-        if (lift < options.min_absolute_delta || gap <= 0.0) continue;
         const double req_sigma = (k == 2) ? std::max(4.0, options.min_sigma_gap) : options.min_sigma_gap;
         const double req_rel = (k == 2) ? std::max(0.40, options.min_relative_gap) : options.min_relative_gap;
-        if (gap < req_sigma * sigma_out) continue;
-        if (gap < req_rel * lift) continue;
-        if (peak_lift > 0.0 && lift < options.min_uniformity * peak_lift) continue;
+        const double req_pair = (k == 2) ? std::max(0.85, options.min_pair_fraction) : options.min_pair_fraction;
 
         const double mid = 0.5 * (in_min + out_max);
         size_t in_above = 0, in_total = 0;
@@ -1790,8 +1789,24 @@ inline PairwiseSubspace detect_pairwise_subspace(
         }
         const double in_frac = in_total ? double(in_above) / double(in_total) : 0.0;
         const double out_frac = out_total ? double(out_below) / double(out_total) : 0.0;
-        const double req_pair = (k == 2) ? std::max(0.85, options.min_pair_fraction) : options.min_pair_fraction;
-        if (in_frac < req_pair || out_frac < 0.85) continue;
+
+        const char* fail_reason = nullptr;
+        if (lift < options.min_absolute_delta || gap <= 0.0) fail_reason = "lift/gap";
+        else if (gap < req_sigma * sigma_out) fail_reason = "sigma_gap";
+        else if (gap < req_rel * lift) fail_reason = "rel_gap";
+        else if (peak_lift > 0.0 && lift < options.min_uniformity * peak_lift) fail_reason = "uniformity";
+        else if (in_frac < req_pair || out_frac < 0.85) fail_reason = "pair_sep";
+
+        if (fail_reason) {
+            std::ostringstream fd;
+            fd << "  candidate k=" << k << " (XOR-closed) failed " << fail_reason
+               << ": in=[" << std::fixed << std::setprecision(1) << in_min << ".." << in_max
+               << "] out_max=" << out_max << " out_med=" << out_med
+               << " sigma=" << sigma_out
+               << " in_frac=" << (100.0 * in_frac) << "% out_frac=" << (100.0 * out_frac) << "%\n";
+            best.fail_diag += fd.str();
+            continue;
+        }
 
         if (gap > best_gap) {
             best_gap = gap;
@@ -2166,7 +2181,34 @@ inline BankGroupResult recover_region_bank_groups(
     }
 
     const auto sub = detail::detect_pairwise_subspace(diffs, m, r_banks.size(), options);
-    if (!sub.found) return best;
+    if (!sub.found) {
+        std::vector<std::pair<double, uint64_t>> ranked;
+        ranked.reserve(diffs.size());
+        for (const auto& kv : diffs)
+            ranked.push_back(std::make_pair(median_double(kv.second), kv.first));
+        std::sort(ranked.begin(), ranked.end(),
+                  [](const std::pair<double, uint64_t>& a, const std::pair<double, uint64_t>& b) {
+                      return a.first == b.first ? a.second < b.second : a.first > b.first;
+                  });
+        double bm_lo = valid_meds.front(), bm_hi = valid_meds.front();
+        for (double v : valid_meds) {
+            bm_lo = std::min(bm_lo, v);
+            bm_hi = std::max(bm_hi, v);
+        }
+        std::ostringstream ds;
+        ds << "L1(bg) banks=" << r_banks.size() << " diffs=" << diffs.size()
+           << " gmed=" << std::fixed << std::setprecision(1) << gmed
+           << " bank_med=[" << bm_lo << ".." << bm_hi << "] top diffs:";
+        for (size_t i = 0; i < ranked.size() && i < 10; ++i) {
+            ds << " 0x" << std::hex << ranked[i].second << std::dec
+               << "=" << std::showpos << std::fixed << std::setprecision(1) << ranked[i].first
+               << std::noshowpos << "(n=" << diffs[ranked[i].second].size() << ")";
+        }
+        ds << "\n";
+        if (!sub.fail_diag.empty()) ds << sub.fail_diag;
+        best.diag = ds.str();
+        return best;
+    }
 
     const size_t bg_dim = m - sub.kernel_dim;
     const auto bg_basis = detail::orthogonal_masks(region.functions, sub.kernel);
@@ -2247,6 +2289,8 @@ inline HierarchyResult recover_region_hierarchy(
 
     // Level 1: Bank groups (pairwise contention across banks).
     out.bank_group = recover_region_bank_groups(banks, region, timings, options);
+    if (!out.bank_group.found && !out.bank_group.diag.empty())
+        out.diag += out.bank_group.diag;
 
     Region work = region;
     std::vector<uint64_t> bg_basis;
@@ -2601,6 +2645,7 @@ inline HierarchyResult recover_region_hierarchy(
                    << "(n=" << bg_diffs[ranked[i].second].size() << ")";
             }
             out.diag += ds.str() + "\n";
+            if (!sc.fail_diag.empty()) out.diag += sc.fail_diag;
         }
     }
 
