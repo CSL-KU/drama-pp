@@ -1649,6 +1649,7 @@ struct BankGroupResult {
     uint64_t bank_groups = 0;
     double in_group_min = 0.0;
     double in_group_median = 0.0;
+    double in_group_max = 0.0;
     double out_group_max = 0.0;
     double out_group_median = 0.0;
     double pair_separation = 0.0;
@@ -1666,6 +1667,7 @@ struct HierarchyResult {
     double subchannel_delta = 0.0;
     double subchannel_out_max = 0.0;
     bool channel_found = false;
+    bool channel_from_pairwise = false;
     uint64_t channels = 0;
     double channel_min_gap = 0.0;
     double channel_within_spread = 0.0;
@@ -2261,6 +2263,7 @@ inline BankGroupResult recover_region_bank_groups(
     best.bank_groups = region.bank_count() / sub.group_size;
     best.in_group_min = sub.in_min;
     best.in_group_median = sub.in_med;
+    best.in_group_max = sub.in_max;
     best.out_group_max = sub.out_max;
     best.out_group_median = sub.out_med;
     best.pair_separation = sub.pair_sep;
@@ -2608,6 +2611,7 @@ inline HierarchyResult recover_region_hierarchy(
             return false;
         }
         out.channel_found = true;
+        out.channel_from_pairwise = true;
         out.channels = uint64_t(1) << orth.size();
         out.channel_min_gap = sub.in_min - sub.out_max;
         out.channel_within_spread = sub.in_max - sub.in_min;
@@ -2863,6 +2867,7 @@ inline HierarchyResult recover_region_hierarchy(
                               inner_gps, inner_cnt, inner_delta, inner_out_max) &&
             inner_sc.size() > sc_basis.size()) {
             out.channel_found = true;
+            out.channel_from_pairwise = true;
             out.channels = out.subchannels;
             out.channel_min_gap = out.subchannel_delta - out.subchannel_out_max;
             out.channel_within_spread = 0.0;
@@ -2873,6 +2878,21 @@ inline HierarchyResult recover_region_hierarchy(
             out.subchannel_delta = inner_delta;
             out.subchannel_out_max = inner_out_max;
         }
+    } else if (can_detect_channels && !out.subchannel_found && out.bank_group.found &&
+               out.bank_group.banks_per_group >= 16) {
+        // No JEDEC DRAM architecture has >= 16 banks inside a single bank group
+        // (DDR4/DDR5/LPDDR5/HBM all use 4 banks/BG). A >= 16-bank pairwise
+        // contention subspace without a coarser channel tier reflects same-channel
+        // contention (e.g., dual-rank DDR3 with 16 banks/channel or symmetric
+        // paired-BL16 LPDDR4), so promote it directly to Channel.
+        out.channel_found = true;
+        out.channel_from_pairwise = true;
+        out.channels = out.bank_group.bank_groups;
+        out.channel_min_gap = out.bank_group.in_group_min - out.bank_group.out_group_max;
+        out.channel_within_spread = out.bank_group.in_group_max - out.bank_group.in_group_min;
+        ch_basis = std::move(bg_basis);
+        out.bank_group = BankGroupResult();
+        bg_basis.clear();
     }
 
     if (!out.bank_group.found && !out.subchannel_found && !out.channel_found) return out;

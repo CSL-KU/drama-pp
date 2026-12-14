@@ -1593,6 +1593,140 @@ int main() {
                 assert(same_gf2_span(rec_sc, {r_sc, r_ch}));
             }
         }
+
+        // 5. Dual-channel DDR3 (no bank groups, symmetric IMC with zero latency skew):
+        //    5A: 2R DDR3 (32 banks = 2 CH x 16 banks/CH): pairwise same-channel contention
+        //        alone must promote directly to 2 Channels (never mislabel as Bank-group).
+        //    5B: 1R DDR3 (16 banks = 2 CH x 8 banks/CH): pairwise + movntdq channel timings
+        //        must promote cleanly to 2 Channels with zero Bank-groups.
+        //    5C: 1R DDR4 (32 banks = 2 CH x 4 BG x 4 banks) where Pass 1 latched onto
+        //        16-bank channels: Pass 1 promotes to Channel (channel_from_pairwise=true),
+        //        and re-running with Stage-2 intra-channel reads + Pass-1 timings as
+        //        channel_timings recovers both Bank-groups and Channels.
+        {
+            const uint64_t d3_b0 = bits({14, 18});
+            const uint64_t d3_b1 = bits({15, 19});
+            const uint64_t d3_b2 = bits({16, 20});
+            const uint64_t d3_rk = bits({17, 21, 34});
+            const uint64_t d3_ch = bits({7, 8, 9, 12, 13, 18, 19});
+
+            // 5A: 2R dual-channel DDR3 (32 banks, 16 banks/channel)
+            {
+                Region ddr3_2r;
+                ddr3_2r.first = 0x100000000ULL;
+                ddr3_2r.last  = 0x4ffffffffULL;
+                ddr3_2r.functions = {d3_b0, d3_b1, d3_b2, d3_rk, d3_ch};
+                const auto sets32 = samples({ddr3_2r}, 24, 30301);
+                SolverOptions opt;
+                opt.low = 6;
+                opt.high = 35;
+                auto rec32 = recover(sets32, {}, opt);
+                assert(rec32.size() == 1 && rec32[0].functions.size() == 5);
+
+                const size_t N = sets32.size();
+                std::vector<std::vector<double>> pw_t(N, std::vector<double>(N, 0.0));
+                std::mt19937_64 rng(30302);
+                std::normal_distribution<double> noise(0.0, 0.3);
+                for (size_t i = 0; i < N; ++i) {
+                    const uint64_t chi = parity(sets32[i].front() & d3_ch);
+                    for (size_t j = i + 1; j < N; ++j) {
+                        const uint64_t chj = parity(sets32[j].front() & d3_ch);
+                        pw_t[i][j] = pw_t[j][i] = 240.0 + (chi == chj ? 9.8 : 0.0) + noise(rng);
+                    }
+                }
+                const auto hres = recover_hierarchy(sets32, rec32, pw_t);
+                assert(hres.size() == 1);
+                assert(!hres[0].bank_group.found && !hres[0].subchannel_found);
+                assert(hres[0].channel_found && hres[0].channel_from_pairwise && hres[0].channels == 2);
+                assert(rec32[0].bank_group_bits == 0 && rec32[0].subchannel_bits == 0 &&
+                       rec32[0].channel_bits == 1);
+                assert(rec32[0].functions.back() == d3_ch);
+                std::ostringstream out;
+                write_map(out, rec32, false);
+                assert(out.str().find("# Bank-within-channel (4 bits)") != std::string::npos);
+                assert(out.str().find("# Channel / memory controller (1 bit)") != std::string::npos);
+                assert(out.str().find("Bank-group") == std::string::npos);
+            }
+
+            // 5B: 1R dual-channel DDR3 (16 banks, 8 banks/channel)
+            {
+                Region ddr3_1r;
+                ddr3_1r.first = 0x100000000ULL;
+                ddr3_1r.last  = 0x2ffffffffULL;
+                ddr3_1r.functions = {d3_b0, d3_b1, d3_b2, d3_ch};
+                const auto sets16 = samples({ddr3_1r}, 24, 30303);
+                SolverOptions opt;
+                opt.low = 6;
+                opt.high = 32;
+                auto rec16 = recover(sets16, {}, opt);
+                assert(rec16.size() == 1 && rec16[0].functions.size() == 4);
+
+                const size_t N = sets16.size();
+                std::vector<std::vector<double>> pw_t(N, std::vector<double>(N, 0.0));
+                std::vector<std::vector<double>> nt_t(N, std::vector<double>(N, 0.0));
+                std::mt19937_64 rng(30304);
+                std::normal_distribution<double> noise(0.0, 0.3);
+                for (size_t i = 0; i < N; ++i) {
+                    const uint64_t chi = parity(sets16[i].front() & d3_ch);
+                    for (size_t j = i + 1; j < N; ++j) {
+                        const uint64_t chj = parity(sets16[j].front() & d3_ch);
+                        pw_t[i][j] = pw_t[j][i] = 240.0 + (chi == chj ? 9.8 : 0.0) + noise(rng);
+                        nt_t[i][j] = nt_t[j][i] = (chi == chj ? 38.0 : 24.0) + noise(rng);
+                    }
+                }
+                const auto hres = recover_hierarchy(
+                    sets16, rec16, pw_t, BankGroupOptions(), nullptr, nullptr, &nt_t);
+                assert(hres.size() == 1);
+                assert(!hres[0].bank_group.found && !hres[0].subchannel_found);
+                assert(hres[0].channel_found && hres[0].channels == 2);
+                assert(rec16[0].bank_group_bits == 0 && rec16[0].channel_bits == 1);
+                assert(rec16[0].functions.back() == d3_ch);
+            }
+
+            // 5C: Dual-channel DDR4 where Pass 1 latched onto 16-bank channels
+            {
+                Region dual;
+                dual.first = 0x100000000ULL;
+                dual.last  = 0x2ffffffffULL;
+                dual.functions = {ba0, ba1, bg0, bg1, ch0};
+                const auto sets32 = samples({dual}, 24, 30305);
+                SolverOptions opt;
+                opt.low = 6;
+                opt.high = 32;
+                auto rec32 = recover(sets32, {}, opt);
+
+                const size_t N = sets32.size();
+                std::vector<std::vector<double>> pass1_ch(N, std::vector<double>(N, 0.0));
+                std::vector<std::vector<double>> stage2_bg(N, std::vector<double>(N, 0.0));
+                std::mt19937_64 rng(30306);
+                std::normal_distribution<double> noise(0.0, 0.3);
+                for (size_t i = 0; i < N; ++i) {
+                    const uint64_t ai = sets32[i].front();
+                    const uint64_t chi = parity(ai & ch0);
+                    const uint64_t bgi = parity(ai & bg0) | (parity(ai & bg1) << 1);
+                    for (size_t j = i + 1; j < N; ++j) {
+                        const uint64_t aj = sets32[j].front();
+                        const uint64_t chj = parity(aj & ch0);
+                        const uint64_t bgj = parity(aj & bg0) | (parity(aj & bg1) << 1);
+                        pass1_ch[i][j] = pass1_ch[j][i] = 240.0 + (chi == chj ? 10.0 : 0.0) + noise(rng);
+                        if (chi == chj)
+                            stage2_bg[i][j] = stage2_bg[j][i] = (bgi == bgj ? 40.6 : 29.7) + noise(rng);
+                    }
+                }
+                auto rec_p1 = rec32;
+                const auto h_p1 = recover_hierarchy(sets32, rec_p1, pass1_ch);
+                assert(h_p1.size() == 1 && !h_p1[0].bank_group.found &&
+                       h_p1[0].channel_found && h_p1[0].channel_from_pairwise && h_p1[0].channels == 2);
+
+                auto rec_p2 = rec32;
+                const auto h_p2 = recover_hierarchy(
+                    sets32, rec_p2, stage2_bg, BankGroupOptions(), nullptr, nullptr, &pass1_ch);
+                assert(h_p2.size() == 1 && h_p2[0].bank_group.found &&
+                       h_p2[0].bank_group.bank_groups == 8 && h_p2[0].bank_group.banks_per_group == 4 &&
+                       h_p2[0].channel_found && h_p2[0].channels == 2 && !h_p2[0].subchannel_found);
+                assert(rec_p2[0].functions.back() == ch0);
+            }
+        }
     }
 
     std::cout << "Mapping solver and format tests passed\n";

@@ -1275,6 +1275,21 @@ static std::vector<drama::HierarchyResult> run_hierarchy_recovery(
                             known_ch_masks[r].assign(
                                 ch_only.nested_functions.end() - static_cast<std::ptrdiff_t>(ch_only.channel_bits),
                                 ch_only.nested_functions.end());
+                            // If Pass 1's pairwise probe latched onto this same channel
+                            // subspace as bank_group (e.g., 1R dual-channel DDR3 with
+                            // 8 banks/ch), tier promotion will clear bank_group; run
+                            // Stage-2 intra-channel reads to check for real bank groups.
+                            if (hier_results[r].bank_group.found && !hier_results[r].subchannel_found &&
+                                !needs_bg[r] && regions[r].bank_group_bits == known_ch_masks[r].size() &&
+                                regions[r].functions.size() >= regions[r].bank_group_bits) {
+                                std::vector<uint64_t> pass1_bg(
+                                    regions[r].functions.end() -
+                                        static_cast<std::ptrdiff_t>(regions[r].bank_group_bits),
+                                    regions[r].functions.end());
+                                if (drama::same_gf2_span(pass1_bg, known_ch_masks[r])) {
+                                    needs_bg[r] = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -1303,12 +1318,18 @@ static std::vector<drama::HierarchyResult> run_hierarchy_recovery(
                 for (size_t r = 0; r < regions.size(); ++r) {
                     if (!needs_ch[r] && !needs_bg[r]) continue;
                     const auto& eff_bg = nt_is_bg[r] ? nt_timings : (needs_bg[r] ? x86_bg_timings : bg_timings);
-                    const auto* eff_ch = (needs_ch[r] && !nt_is_bg[r]) ? &nt_timings : nullptr;
+                    const auto* eff_ch = (needs_ch[r] && !nt_is_bg[r])
+                                             ? &nt_timings
+                                             : (hier_results[r].channel_from_pairwise ? &bg_timings : nullptr);
                     const auto* eff_lats = (needs_ch[r] && !nt_is_bg[r]) ? nullptr : &bank_lat_vecs;
                     auto res = drama::recover_region_hierarchy(
                         banks, orig_regions[r], eff_bg, drama::BankGroupOptions(),
                         nullptr, eff_lats, eff_ch);
-                    if (hierarchy_tier_count(res) > hierarchy_tier_count(hier_results[r]) &&
+                    const size_t new_tiers = hierarchy_tier_count(res);
+                    const size_t old_tiers = hierarchy_tier_count(hier_results[r]);
+                    const bool promoted_to_channel =
+                        (new_tiers == old_tiers) && res.channel_found && !hier_results[r].channel_found;
+                    if ((new_tiers > old_tiers || promoted_to_channel) &&
                         !res.nested_functions.empty()) {
                         regions[r] = orig_regions[r];
                         regions[r].functions = res.nested_functions;
