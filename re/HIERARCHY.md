@@ -1,6 +1,9 @@
 # Automatic DRAM Memory Hierarchy Recovery in `drama++`
 
-**Platform Evaluated:** NVIDIA Jetson Orin Nano (8 GB, 128-bit LPDDR5, Cortex-A78AE, Linux 5.15.136-tegra)  
+**Platforms Evaluated:**
+- NVIDIA Jetson Orin Nano (8 GB, 128-bit LPDDR5, Cortex-A78AE, Linux 5.15.136-tegra)
+- Intel Core i7-5930K (Haswell-E, Quad-Channel DDR4-2133, 4×4 GiB 1R, Gigabyte X99-Gaming 5)
+
 **Scope:** End-to-end recovery of **Banks**, **Bank Groups**, **Sub-Channels**, and **Memory Controllers / Channels** via software timing side-channels and GF(2) linear subspace decomposition.
 
 ---
@@ -77,6 +80,17 @@ Implemented in [measure.cpp](measure.cpp#L223-L253) and [measure.cpp](measure.cp
 > In un-fenced pairwise `T(a, b)` measurements, the two loads overlap in flight. When a fast controller is paired with a slow controller, the slower access masks the faster access's latency, compressing inter-controller latency gaps (e.g., shrinking Orin Nano's Ch0–Ch1 gap to ~2 ticks at `inner=50`, which can be lost to jitter across a 1 GB mapping).
 
 To measure pure per-controller round-trip latency without overlap masking, `getSingleTimingUnscaled()` serializes each individual uncached read with a full memory barrier (`dsb sy` on AArch64, `mfence` on x86) at `inner = max(num_reads_inner, 200)` (`outer = 2`), taking the median over 3 addresses per bank. Because each inner loop accesses a single address 200 times, its PTE remains hot in L1 DTLB across the loop. Total overhead is only **~70 ms** for 128 banks while boosting Orin Nano's minimum inter-controller gap by **7.5×** (from 2 ticks to 15 ticks).
+
+### 3.4 Phase 3 (`x86_64` Fallback): 2-Stage Bandwidth-Contention Probes
+
+On desktop/server `x86_64` DDR4/DDR5 platforms with symmetric memory channels behind a single Home Agent and hashed L3 cache slices (ring/mesh CBoxes), single-core `clflush` probes fail for two structural reasons:
+1. **L3 cache-slice routing noise:** `clflush` traverses the ring/mesh CBox hash; local vs. remote half-ring slices differ by ~40–50 cycles/read, burying DDR4's `tCCD_L - tCCD_S` (~1.9 ns) and hiding uniform single-Home-Agent channel latencies.
+2. **Single-core MLP ceiling:** One core's ~10 LFBs at ~65 ns DRAM latency (~9.8 GB/s) cannot saturate either a single bank group (`tCCD_L`) or a DDR4 channel (17+ GB/s).
+
+When the standard `clflush`/latency pass does not detect channels or bank groups on `x86_64` (and $`\ge 2`$ distinct physical cores are available, avoiding SMT siblings), `run_hierarchy_recovery()` runs a 2-stage dual-core bandwidth-contention fallback ([measure.cpp](measure.cpp)):
+
+1. **Stage 1 — Channel Detection (`probe_x86_channels_nt`):** Two physical cores stream SSE2 non-temporal stores (`_mm_stream_si128` / `movntdq`) across 8 same-bank lines per bank (drawn from distinct 4 KB pages per pair to prevent 128B false sharing). Bypassing L1/L2/L3 eliminates L3-slice noise completely; same-channel pairs saturate the IMC per-channel write-drain ceiling while cross-channel pairs run at full per-core write-combining speed, producing a sharp pairwise channel matrix fed into `recover_region_hierarchy(..., &ch_timings)` (using per-bank 25th-percentile baselines so dual-channel 50%/50% splits stay centered in the cross-channel half).
+2. **Stage 2 — Bank-Group Detection (`probe_x86_bank_groups_read`):** Using the channels recovered in Stage 1 (or `region.interleave`), `collect_bank_read_lines()` gathers ~512 KB of **PA-sorted** same-bank cache lines per bank via bulk `/proc/self/pagemap` reads (coalescing contiguous 4 KB pages in the same DRAM row). For intra-channel bank pairs only, the two cores pre-flush their lines with `_mm_clflush` + `mfence` *outside* the timed loop, synchronize on a spin barrier, and time a pure 4-way-unrolled streaming read burst. Reads bypass the IMC write-drain ceiling, hitting JEDEC `tCCD_L` on same-BG pairs vs. full channel read bandwidth on different-BG pairs independent of L3 cache size.
 
 ---
 
@@ -206,6 +220,34 @@ Two distinct hardware organizations could yield 128 banks / 8×16-bank units / 4
 
 Saturating `SC 0` alone matches a single 16-bit LPDDR5-4266 sub-channel's theoretical peak ($`4.266\text{ GT/s} \times 2\text{ B} = 8.53\text{ GB/s}`$, Orin Nano's 68 GB/s $`\div`$ 8), and splitting load across `SC 0` and `SC 1` on the same controller nearly doubles bandwidth to 16.70 GB/s—ruling out a shared 32-bit dual-rank bus.
 
+### 5.3 Empirical Evaluation on Intel Core i7-5930K (Quad-Channel DDR4-2133)
+
+On a Gigabyte X99-Gaming 5 with 4×4 GiB single-rank DDR4-2133 DIMMs (64 banks across 4 symmetric channels, 4 KB small pages), the 2-stage `x86_64` fallback recovers the exact 3-level nested hierarchy end-to-end:
+
+| Hierarchy Level | Count | Bits | Detection Method | Measured Signal |
+| :--- | :---: | :---: | :--- | :--- |
+| **Banks** | 64 | 6 | Row-buffer conflict (`measure -s 64`) | 64 sets, 7,702 addresses |
+| **Bank groups** | 16 | 4 | Stage 2 pre-flushed 2-thread streaming reads (480 intra-channel pairs) | `same-BG delta +3.9` vs. `diff-BG max -0.1` (`96.9%` pair sep) |
+| **Channels** | 4 | 2 | Stage 1 2-thread `movntdq` writes (`64 × 64` pairs) | `min controller gap 13.0` vs. `within-controller spread 0.1` (`130:1`) |
+
+Recovered nested `map.txt`:
+
+```text
+# Bank-within-BG (2 bits)
+20 24
+21 25
+
+# BG-within-channel (2 bits)
+6 22
+19 23
+
+# Channel / memory controller (2 bits)
+7 12 14 16 18 20 22 24 26
+8 13 15 17 19 21 23 25 27
+```
+
+Sub-channel detection (`L2`) cleanly rejects noise (`in=0.5`, `out_max=0.5`), producing zero false sub-channel tiers on DDR4.
+
 ---
 
 ## 6. Cross-Platform Behavior & Limitations
@@ -214,12 +256,12 @@ Saturating `SC 0` alone matches a single 16-bit LPDDR5-4266 sub-channel's theore
 | :--- | :--- |
 | **LPDDR5 BL32 (Orin Nano / NX / AGX)** | Full 4-level hierarchy: `Bank-within-BG`, `BG-within-subchannel`, `Subchannel-within-channel`, `Channel / memory controller`. |
 | **DDR5 (Dual-channel, dual 32-bit sub-ch/DIMM)** | Bank groups + sub-channels; channels also separated when MC latencies differ (or via `interleave`/`selector`). |
-| **DDR4 (Symmetric dual/quad-channel)** | Bank groups (`4 banks/BG`); channels via `interleave` (3/6-ch), `selector` (asymmetric DIMMs), or controller latency skew when present. |
+| **DDR4 (Symmetric dual/quad-channel, `x86_64`)** | Full 3-level hierarchy: `Bank-within-BG`, `BG-within-channel`, `Channel / memory controller` via 2-stage `movntdq` + pre-flushed streaming-read fallback (or `interleave` / `selector` for 3-ch / asymmetric DIMMs). |
 | **Paired-BL16 LPDDR4/4X, single MC (RPi 4 / 5)** | Logical banks only (half of physical banks); hierarchy detector cleanly returns `not detected` and emits standard flat map. |
 | **Paired-BL16 LPDDR4/4X, multi-MC (Jetson TX1 / TX2)** | Logical banks + `Channel / memory controller` (tier promotion prevents mislabeling channels as bank groups). |
 
 ### Known Limitations & Future Extensions
-1. **Symmetric Multi-Channel Systems Without Latency Skew:** On desktop systems where all memory controllers have identical single-address latency (e.g., symmetric dual-channel DDR4), `probe_bank_latencies()` cannot distinguish controllers. Adding a multi-threaded or high-MLP parallel-burst bandwidth contention probe over the discovered bank groups would universally separate channels even under uniform latency.
+1. **Symmetric Multi-Channel Systems on Non-`x86_64` Platforms Without Latency Skew:** On `x86_64`, the 2-stage `movntdq` + pre-flushed streaming-read fallback resolves symmetric channels even under uniform single-Home-Agent latency. Extending the same non-temporal/streaming-bandwidth fallback to AArch64 (`STNP` / `DC CIVAC` pre-flushed reads) would cover symmetric ARM64 servers with zero controller latency skew.
 2. **Rank Selection Within a Shared Channel:** Ranks sharing a channel DQ/CA bus do not scale bandwidth independently and do not exhibit a large `tCCD_L` penalty. Separating ranks requires dedicated probes targeting rank-to-rank bus turnaround (`tRTRS` on alternating write→read bursts, typically 1–3 ns) or the Four Activate Window (`tFAW` across $`\ge 5`$ concurrent row misses).
 3. **Symmetric LPDDR4 Channel-vs-BG Ambiguity:** If a symmetric LPDDR4 platform has *no* bank groups and *no* controller latency skew, yet exhibits strong pairwise bus contention across all 8 banks of a channel, a single pairwise timing probe cannot distinguish an 8-bank/BG geometry (e.g., 32 Gb DDR5) from an 8-bank/channel LPDDR4 geometry without a secondary bandwidth or `tFAW` probe.
 
@@ -233,5 +275,6 @@ Unit and CLI regression coverage in [tests/test_mapping.cpp](tests/test_mapping.
 * Non-power-of-two 3-channel interleaved DDR4/5 bank-group recovery (`12` bank groups across 3 channels).
 * Paired-BL16 LPDDR4 multi-controller promotion (TX2-style 64-bank model with pairwise contention + 4 distinct controllers $`\to`$ promotes cleanly to `Channel / memory controller`).
 * Explicit serialized single-address latency channel recovery when pairwise timings have zero controller skew.
+* Symmetric `x86_64` DDR4 pairwise bandwidth hierarchy recovery: quad-channel (64-bank Haswell-E model with noisy L3-slice latencies guarding against `s=0` singleton-coset false positives), dual-channel (32-bank 50%/50% split), and single-channel (16-bank negative channel test).
 * Negative tests: pure noise and random outlier spikes produce zero false hierarchy detections.
 * Map serialization round-trips (flat, sectioned, comment-grouped hierarchy, legacy `bank_group` keyword, malformed rejection) and `bank_id -g` / `bank_id -H` CLI outputs.
