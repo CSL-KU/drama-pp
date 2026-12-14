@@ -1528,8 +1528,9 @@ int main() {
             }
             auto eval_nt = [&](size_t i, size_t j) -> double {
                 double t = 25.0 + noise(rng);
-                if (bg_id_of(i) == bg_id_of(j)) t += 45.9;
-                else if (sc_id_of(i) == sc_id_of(j)) t += (rk_of(i) != rk_of(j) ? 15.9 : 5.4);
+                if (bg_id_of(i) == bg_id_of(j)) t += 45.2;
+                else if (sc_id_of(i) == sc_id_of(j)) t += (rk_of(i) != rk_of(j) ? 32.4 : 21.9);
+                else if (ch_id_of(i) == ch_id_of(j)) t += 16.4;
                 return t;
             };
 
@@ -1557,18 +1558,40 @@ int main() {
                 }
             }
 
-            const auto hres = recover_hierarchy(sets256, rec256, nt_t, BankGroupOptions(), nullptr, &ccd_lats);
-            assert(hres.size() == 1);
-            assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 64 &&
-                   hres[0].bank_group.banks_per_group == 4);
-            assert(hres[0].subchannel_found && hres[0].subchannels == 4 &&
-                   hres[0].groups_per_subchannel == 16);
-            assert(hres[0].channel_found && hres[0].channels == 2);
-            assert(rec256[0].bank_group_bits == 6 && rec256[0].subchannel_bits == 2 &&
-                   rec256[0].channel_bits == 1);
-            assert(rec256[0].functions.back() == r_ch);
-            std::vector<uint64_t> rec_sc(rec256[0].functions.end() - 2, rec256[0].functions.end());
-            assert(same_gf2_span(rec_sc, {r_sc, r_ch}));
+            // 4A: With 2-CCD serialized latencies (Early/Late L3 + L2 re-scoping).
+            {
+                auto rec_a = rec256;
+                const auto hres = recover_hierarchy(sets256, rec_a, nt_t, BankGroupOptions(), nullptr, &ccd_lats);
+                assert(hres.size() == 1);
+                assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 64 &&
+                       hres[0].bank_group.banks_per_group == 4);
+                assert(hres[0].subchannel_found && hres[0].subchannels == 4 &&
+                       hres[0].groups_per_subchannel == 16);
+                assert(hres[0].channel_found && hres[0].channels == 2);
+                assert(rec_a[0].bank_group_bits == 6 && rec_a[0].subchannel_bits == 2 &&
+                       rec_a[0].channel_bits == 1);
+                assert(rec_a[0].functions.back() == r_ch);
+                std::vector<uint64_t> rec_sc(rec_a[0].functions.end() - 2, rec_a[0].functions.end());
+                assert(same_gf2_span(rec_sc, {r_sc, r_ch}));
+            }
+
+            // 4B: With ZERO serialized latency skew (single-CCD symmetric DDR5):
+            //     pure nested L2 recovers 2 Channels + 4 Sub-channels + 64 Bank Groups!
+            {
+                auto rec_b = rec256;
+                const auto hres = recover_hierarchy(sets256, rec_b, nt_t);
+                assert(hres.size() == 1);
+                assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 64 &&
+                       hres[0].bank_group.banks_per_group == 4);
+                assert(hres[0].subchannel_found && hres[0].subchannels == 4 &&
+                       hres[0].groups_per_subchannel == 16);
+                assert(hres[0].channel_found && hres[0].channels == 2);
+                assert(rec_b[0].bank_group_bits == 6 && rec_b[0].subchannel_bits == 2 &&
+                       rec_b[0].channel_bits == 1);
+                assert(rec_b[0].functions.back() == r_ch);
+                std::vector<uint64_t> rec_sc(rec_b[0].functions.end() - 2, rec_b[0].functions.end());
+                assert(same_gf2_span(rec_sc, {r_sc, r_ch}));
+            }
         }
     }
 
