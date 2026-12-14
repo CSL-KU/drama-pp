@@ -1474,6 +1474,84 @@ int main() {
             assert(hres.size() == 1 && hres[0].bank_group.found && hres[0].bank_group.bank_groups == 4 &&
                    !hres[0].channel_found && !hres[0].subchannel_found);
         }
+
+        // 4. AMD Ryzen 9 9900 256-bank 2R DDR5 model (64 BGs, 4 banks/BG, 2 channels = 32 BGs/CH):
+        //    Verifies sparse 32-anchor + dense 64-BG-rep movntdq matrix recovers L1=64 BGs (k=4)
+        //    and L2=2 channels/subchannels (k=32 BGs/group via max_l2_kdim=5) without mislabeling BGs.
+        {
+            const uint64_t r_ba0 = bits({11, 20, 25, 30, 35});
+            const uint64_t r_ba1 = bits({12, 21, 26, 31});
+            const uint64_t r_bg0 = bits({9, 22, 27, 32});
+            const uint64_t r_bg1 = bits({10, 23, 28, 33});
+            const uint64_t r_bg2 = bits({13, 24, 29, 34});
+            const uint64_t r_rk  = bits({19});
+            const uint64_t r_sc  = bits({6, 9, 10, 11, 12, 13});
+            const uint64_t r_ch  = bits({8});
+
+            Region zen5;
+            zen5.first = 0x100000000ULL;
+            zen5.last  = 0xaffffffffULL;
+            zen5.functions = {r_ba0, r_ba1, r_bg0, r_bg1, r_bg2, r_rk, r_sc, r_ch};
+            const auto sets256 = samples({zen5}, 20, 99001);
+            SolverOptions opt;
+            opt.low = 6;
+            opt.high = 36;
+            auto rec256 = recover(sets256, {}, opt);
+            assert(rec256.size() == 1 && rec256[0].functions.size() == 8);
+
+            const size_t N = sets256.size();
+            std::vector<std::vector<double>> nt_t(N, std::vector<double>(N, 0.0));
+            std::mt19937_64 rng(99002);
+            std::normal_distribution<double> noise(0.0, 0.35);
+
+            auto bg_id_of = [&](size_t idx) -> uint64_t {
+                const uint64_t a = sets256[idx].front();
+                return parity(a & r_bg0) | (parity(a & r_bg1) << 1) | (parity(a & r_bg2) << 2) |
+                       (parity(a & r_rk) << 3) | (parity(a & r_sc) << 4) | (parity(a & r_ch) << 5);
+            };
+            auto ch_id_of = [&](size_t idx) -> uint64_t {
+                const uint64_t a = sets256[idx].front();
+                return parity(a & r_ch);
+            };
+            auto eval_nt = [&](size_t i, size_t j) -> double {
+                double t = 25.0 + noise(rng);
+                if (bg_id_of(i) == bg_id_of(j)) t += 12.6;
+                else if (ch_id_of(i) == ch_id_of(j)) t += 4.5;
+                return t;
+            };
+
+            // Stage 1: 32 anchors x 256 banks
+            for (size_t k = 0; k < 32; ++k) {
+                const size_t ia = (k * N) / 32;
+                for (size_t ib = 0; ib < N; ++ib) {
+                    if (ia == ib || nt_t[ia][ib] > 0.0) continue;
+                    nt_t[ia][ib] = nt_t[ib][ia] = eval_nt(ia, ib);
+                }
+            }
+            // Stage 1b: dense 1 rep per BG across all 64 BGs
+            std::map<uint64_t, size_t> bg_rep;
+            for (size_t i = 0; i < N; ++i) {
+                const uint64_t g = bg_id_of(i);
+                if (!bg_rep.count(g)) bg_rep[g] = i;
+            }
+            std::vector<size_t> reps;
+            for (const auto& kv : bg_rep) reps.push_back(kv.second);
+            for (size_t a = 0; a < reps.size(); ++a) {
+                for (size_t b = a + 1; b < reps.size(); ++b) {
+                    const size_t ia = reps[a], ib = reps[b];
+                    if (nt_t[ia][ib] > 0.0) continue;
+                    nt_t[ia][ib] = nt_t[ib][ia] = eval_nt(ia, ib);
+                }
+            }
+
+            const auto hres = recover_hierarchy(sets256, rec256, nt_t);
+            assert(hres.size() == 1);
+            assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 64 &&
+                   hres[0].bank_group.banks_per_group == 4);
+            assert(hres[0].subchannel_found && hres[0].subchannels == 2 &&
+                   hres[0].groups_per_subchannel == 32);
+            assert(rec256[0].functions.back() == r_ch);
+        }
     }
 
     std::cout << "Mapping solver and format tests passed\n";

@@ -2160,7 +2160,9 @@ inline BankGroupResult recover_region_bank_groups(
         return (t > 0.0) ? t : timings[b][a];
     };
 
-    // Per-bank median latency removes controller / NUMA channel distance skew.
+    // Per-bank baseline (25th percentile) removes controller / NUMA channel distance
+    // skew while staying strictly inside the lower diff-channel half even on C=2
+    // dual-channel systems where 50% of cross-bank pairs share a channel tier.
     std::vector<double> bank_med(r_banks.size(), 0.0);
     std::vector<bool> bank_has_med(r_banks.size(), false);
     std::vector<double> valid_meds;
@@ -2172,7 +2174,8 @@ inline BankGroupResult recover_region_bank_groups(
             if (t > 0.0) vals.push_back(t);
         }
         if (!vals.empty()) {
-            bank_med[p] = median_double(vals);
+            std::sort(vals.begin(), vals.end());
+            bank_med[p] = vals[vals.size() / 4];
             bank_has_med[p] = true;
             valid_meds.push_back(bank_med[p]);
         }
@@ -2749,7 +2752,9 @@ inline HierarchyResult recover_region_hierarchy(
             seen_bgs.insert(std::make_pair(ch, g2));
             bg_diffs[g1 ^ g2].push_back(median_double(kv.second));
         }
-        const auto sc = detail::detect_pairwise_subspace(bg_diffs, bg_basis.size(), seen_bgs.size(), options);
+        const size_t max_l2_kdim = std::min<size_t>(5, bg_basis.size() - 1);
+        const auto sc = detail::detect_pairwise_subspace(
+            bg_diffs, bg_basis.size(), seen_bgs.size(), options, max_l2_kdim);
         if (sc.found) {
             const auto orth = detail::orthogonal_masks(bg_basis, sc.kernel);
             if (orth.size() == bg_basis.size() - sc.kernel_dim) {
@@ -2772,7 +2777,7 @@ inline HierarchyResult recover_region_hierarchy(
             ds << "L2(sc) top bg_diffs (bgs=" << seen_bgs.size()
                << ", dense=" << (use_dense_only ? "yes" : "no")
                << ", mc_scoped=" << (out.channel_found ? "yes" : "no") << "):";
-            for (size_t i = 0; i < ranked.size() && i < 8; ++i) {
+            for (size_t i = 0; i < ranked.size() && i < 10; ++i) {
                 ds << " 0x" << std::hex << ranked[i].second << std::dec
                    << "=" << std::fixed << std::setprecision(1) << ranked[i].first
                    << "(n=" << bg_diffs[ranked[i].second].size() << ")";

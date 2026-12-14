@@ -826,22 +826,10 @@ static bool build_nt_slot_from_addr(const addrpair& ap, uint64_t target_bid,
     return true;
 }
 
-// Stage 1 (x86 DDR4/5): 2-thread movntdq pairwise channel contention probe.
-// Same-channel pairs saturate the IMC's per-channel write-drain ceiling while
-// cross-channel pairs run at full per-core write-combining speed (+50% cliff,
-// zero L3 cache-slice routing noise).
-static std::vector<std::vector<double>> probe_x86_channels_nt(
-    X86DualCorePool& pool,
+static std::vector<BankNtBundle> build_nt_bundles(
     const std::vector<std::vector<addrpair>>& live_sets,
-    const drama::BankSets& banks,
-    const std::vector<drama::Region>& regions,
-    const std::vector<std::vector<size_t>>& region_banks,
-    const std::vector<bool>& probe_region) {
+    const std::vector<drama::Region>& regions) {
     const size_t n = live_sets.size();
-    std::vector<std::vector<double>> ch_timings(n, std::vector<double>(n, 0.0));
-
-    // Build two distinct-page 8-line bundles per bank so two probed banks never
-    // share a 4KB page / 128B adjacent cache-line pair.
     std::vector<BankNtBundle> bundles(n);
     const uint64_t page_mask = ~(uint64_t(g_page_size) - 1);
     for (size_t b = 0; b < n; ++b) {
@@ -869,6 +857,35 @@ static std::vector<std::vector<double>> probe_x86_channels_nt(
             if (bundles[b].valid[1]) break;
         }
     }
+    return bundles;
+}
+
+static double measure_nt_pair(X86DualCorePool& pool,
+                              const std::vector<BankNtBundle>& bundles,
+                              size_t ia, size_t ib) {
+    if (!bundles[ia].valid[0] || !bundles[ib].valid[0]) return 0.0;
+    const int sb = (bundles[ia].page_pa[0] == bundles[ib].page_pa[0] && bundles[ib].valid[1]) ? 1 : 0;
+    std::vector<double> vals;
+    vals.reserve(3);
+    for (int r = 0; r < 3; ++r) {
+        vals.push_back(pool.run_nt(bundles[ia].lines[0], bundles[ib].lines[sb], 600));
+    }
+    return drama::median_double(vals);
+}
+
+// Stage 1 (x86 DDR4/5): 2-thread movntdq pairwise contention probe.
+// On DDR4 (where per-channel write-drain caps below tCCD_L), same-channel pairs
+// saturate the shared channel; on fast DDR5 (where sub-channel bandwidth exceeds
+// single-BG tCCD_L), same-BG pairs saturate first (k=4) and cross-BG pairs can
+// expose upper sub-channel/channel tiers via a dense BG-representative pass.
+static std::vector<std::vector<double>> probe_x86_channels_nt(
+    X86DualCorePool& pool,
+    const std::vector<BankNtBundle>& bundles,
+    const std::vector<drama::Region>& regions,
+    const std::vector<std::vector<size_t>>& region_banks,
+    const std::vector<bool>& probe_region) {
+    const size_t n = bundles.size();
+    std::vector<std::vector<double>> nt_timings(n, std::vector<double>(n, 0.0));
 
     // Brief warmup on the dual-core pool so Turbo / uncore clocks settle.
     for (size_t a = 0; a < n; ++a) {
@@ -882,49 +899,104 @@ static std::vector<std::vector<double>> probe_x86_channels_nt(
         }
     }
 
-    auto measure_pair = [&](size_t ia, size_t ib) -> double {
-        if (!bundles[ia].valid[0] || !bundles[ib].valid[0]) return 0.0;
-        const int sb = (bundles[ia].page_pa[0] == bundles[ib].page_pa[0] && bundles[ib].valid[1]) ? 1 : 0;
-        std::vector<double> vals;
-        vals.reserve(3);
-        for (int r = 0; r < 3; ++r) {
-            vals.push_back(pool.run_nt(bundles[ia].lines[0], bundles[ib].lines[sb], 600));
-        }
-        return drama::median_double(vals);
-    };
-
     for (size_t r = 0; r < regions.size(); ++r) {
         if (!probe_region[r]) continue;
         const auto& rb = region_banks[r];
         const size_t nr = rb.size();
         if (nr < 4) continue;
         if (nr <= 128) {
-            logInfo("Region %zu: x86 movntdq channel probe (%zu x %zu banks, CPUs %d,%d)...\n",
+            logInfo("Region %zu: x86 movntdq pairwise probe (%zu x %zu banks, CPUs %d,%d)...\n",
                     r, nr, nr, pool.cpu0, pool.cpu1);
             for (size_t a = 0; a < nr; ++a) {
                 for (size_t b = a + 1; b < nr; ++b) {
                     const size_t ia = rb[a], ib = rb[b];
-                    if (ch_timings[ia][ib] > 0.0) continue;
-                    const double t = measure_pair(ia, ib);
-                    ch_timings[ia][ib] = ch_timings[ib][ia] = t;
+                    if (nt_timings[ia][ib] > 0.0) continue;
+                    const double t = measure_nt_pair(pool, bundles, ia, ib);
+                    nt_timings[ia][ib] = nt_timings[ib][ia] = t;
                 }
             }
         } else {
             const size_t anchors = 32;
-            logInfo("Region %zu: x86 movntdq channel probe (%zu anchors x %zu banks, CPUs %d,%d)...\n",
+            logInfo("Region %zu: x86 movntdq pairwise probe (%zu anchors x %zu banks, CPUs %d,%d)...\n",
                     r, anchors, nr, pool.cpu0, pool.cpu1);
             for (size_t k = 0; k < anchors; ++k) {
                 const size_t ia = rb[(k * nr) / anchors];
                 for (size_t b = 0; b < nr; ++b) {
                     const size_t ib = rb[b];
-                    if (ia == ib || ch_timings[ia][ib] > 0.0) continue;
-                    const double t = measure_pair(ia, ib);
-                    ch_timings[ia][ib] = ch_timings[ib][ia] = t;
+                    if (ia == ib || nt_timings[ia][ib] > 0.0) continue;
+                    const double t = measure_nt_pair(pool, bundles, ia, ib);
+                    nt_timings[ia][ib] = nt_timings[ib][ia] = t;
                 }
             }
         }
     }
-    return ch_timings;
+    return nt_timings;
+}
+
+// Dense BG-representative movntdq pass for large (>128 bank) regions where Stage 1
+// recovered Bank Groups (k<=4, e.g. DDR5 256 banks -> 64 BGs), giving Level-2
+// sub-channel/channel detection full cross-BG coverage and unbiased baselines.
+static void probe_x86_nt_bg_dense(
+    X86DualCorePool& pool,
+    const std::vector<BankNtBundle>& bundles,
+    const drama::BankSets& banks,
+    const drama::Region& orig_reg,
+    const std::vector<size_t>& rb,
+    const drama::BankGroupResult& bg_res,
+    size_t region_idx,
+    std::vector<std::vector<double>>& nt_timings) {
+    if (!bg_res.found || bg_res.nested_functions.empty()) return;
+    const size_t m = bg_res.nested_functions.size();
+    const size_t bg_bits = bg_res.functions.size();
+    if (bg_bits < 2 || bg_bits >= m) return;
+    const size_t within_bits = m - bg_bits;
+    const size_t reps_per_bg = (bg_res.bank_groups <= 32) ? 2 : 1;
+
+    // Order region banks so Stage-1 anchor banks (already high degree) are picked first.
+    std::vector<std::pair<size_t, size_t>> by_deg;
+    by_deg.reserve(rb.size());
+    for (size_t idx : rb) {
+        size_t deg = 0;
+        for (size_t j : rb) if (j != idx && nt_timings[idx][j] > 0.0) ++deg;
+        by_deg.push_back(std::make_pair(deg, idx));
+    }
+    std::sort(by_deg.begin(), by_deg.end(),
+              [](const std::pair<size_t, size_t>& a, const std::pair<size_t, size_t>& b) {
+                  return a.first == b.first ? a.second < b.second : a.first > b.first;
+              });
+
+    std::map<std::pair<uint64_t, uint64_t>, std::vector<size_t>> by_bg;
+    for (const auto& kv : by_deg) {
+        const size_t idx = kv.second;
+        uint64_t pa = 0;
+        for (auto a : banks[idx]) if (orig_reg.contains(a)) { pa = a; break; }
+        const uint64_t adj = orig_reg.addr_offset.apply(pa);
+        const uint64_t ch = (orig_reg.interleave.enabled() && !orig_reg.interleave.has_channel)
+                                ? orig_reg.interleave.channel_of(adj) : 0;
+        const uint64_t local_code = drama::eval_masks(orig_reg.interleave.transform(adj),
+                                                      bg_res.nested_functions);
+        const uint64_t bg_code = local_code >> within_bits;
+        auto& vec = by_bg[std::make_pair(ch, bg_code)];
+        if (vec.size() < reps_per_bg) vec.push_back(idx);
+    }
+
+    if (by_bg.size() < 4 || by_bg.size() > 128) return;
+    std::vector<std::pair<std::pair<uint64_t, uint64_t>, size_t>> reps;
+    for (const auto& kv : by_bg)
+        for (size_t idx : kv.second) reps.push_back(std::make_pair(kv.first, idx));
+
+    logInfo("Region %zu: dense x86 movntdq L2 probe (%zu reps across %zu bank groups, CPUs %d,%d)...\n",
+            region_idx, reps.size(), by_bg.size(), pool.cpu0, pool.cpu1);
+    for (size_t a = 0; a < reps.size(); ++a) {
+        for (size_t b = a + 1; b < reps.size(); ++b) {
+            if (reps[a].first.first != reps[b].first.first) continue;
+            if (reps[a].first.second == reps[b].first.second) continue;
+            const size_t ia = reps[a].second, ib = reps[b].second;
+            if (nt_timings[ia][ib] > 0.0) continue;
+            const double t = measure_nt_pair(pool, bundles, ia, ib);
+            nt_timings[ia][ib] = nt_timings[ib][ia] = t;
+        }
+    }
 }
 
 // Collect PA-sorted cache-line pointers (up to `target_lines` per bank, ~512 KB)
@@ -1166,18 +1238,38 @@ static std::vector<drama::HierarchyResult> run_hierarchy_recovery(
         if (phys_cpus.size() >= 2 && mapping != nullptr && mapping_size >= g_page_size) {
             X86DualCorePool pool;
             if (pool.start(phys_cpus[0], phys_cpus[1])) {
-                std::vector<std::vector<double>> ch_timings;
+                std::vector<std::vector<double>> nt_timings;
+                std::vector<bool> nt_is_bg(regions.size(), false);
                 std::vector<std::vector<uint64_t>> known_ch_masks(regions.size());
                 if (any_ch) {
-                    ch_timings = probe_x86_channels_nt(
-                        pool, live_sets, banks, orig_regions, region_banks, needs_ch);
+                    const auto nt_bundles = build_nt_bundles(live_sets, orig_regions);
+                    nt_timings = probe_x86_channels_nt(
+                        pool, nt_bundles, orig_regions, region_banks, needs_ch);
                     const std::vector<std::vector<double>> empty_t(
                         banks.size(), std::vector<double>(banks.size(), 0.0));
                     for (size_t r = 0; r < regions.size(); ++r) {
                         if (!needs_ch[r]) continue;
+                        // Classify what movntdq saturated:
+                        //   - k <= 4 (e.g. DDR5 4 banks/BG): movntdq saturated tCCD_L (Bank Groups),
+                        //     NOT channels! Run a dense BG-rep pass when sparse so L2 can inspect
+                        //     cross-BG pairs for sub-channels/channels, and skip Stage-2 BG reads.
+                        //   - k >= 8 (e.g. DDR4 16 banks/ch): movntdq saturated the shared Channel;
+                        //     extract known_ch_masks so Stage-2 streaming reads run intra-channel.
+                        const auto bg_chk = drama::recover_region_bank_groups(
+                            banks, orig_regions[r], nt_timings);
+                        if (bg_chk.found && bg_chk.banks_per_group <= 4) {
+                            nt_is_bg[r] = true;
+                            needs_bg[r] = false;
+                            if (region_banks[r].size() > 128) {
+                                probe_x86_nt_bg_dense(
+                                    pool, nt_bundles, banks, orig_regions[r],
+                                    region_banks[r], bg_chk, r, nt_timings);
+                            }
+                            continue;
+                        }
                         const auto ch_only = drama::recover_region_hierarchy(
                             banks, orig_regions[r], empty_t, drama::BankGroupOptions(),
-                            nullptr, nullptr, &ch_timings);
+                            nullptr, nullptr, &nt_timings);
                         if (ch_only.channel_found && ch_only.channel_bits > 0 &&
                             ch_only.nested_functions.size() >= ch_only.channel_bits) {
                             known_ch_masks[r].assign(
@@ -1198,6 +1290,8 @@ static std::vector<drama::HierarchyResult> run_hierarchy_recovery(
                     }
                 }
 
+                any_bg = false;
+                for (bool b : needs_bg) if (b) any_bg = true;
                 std::vector<std::vector<double>> x86_bg_timings;
                 if (any_bg) {
                     x86_bg_timings = probe_x86_bank_groups_read(
@@ -1208,9 +1302,9 @@ static std::vector<drama::HierarchyResult> run_hierarchy_recovery(
                 bool updated = false;
                 for (size_t r = 0; r < regions.size(); ++r) {
                     if (!needs_ch[r] && !needs_bg[r]) continue;
-                    const auto& eff_bg = needs_bg[r] ? x86_bg_timings : bg_timings;
-                    const auto* eff_ch = needs_ch[r] ? &ch_timings : nullptr;
-                    const auto* eff_lats = needs_ch[r] ? nullptr : &bank_lat_vecs;
+                    const auto& eff_bg = nt_is_bg[r] ? nt_timings : (needs_bg[r] ? x86_bg_timings : bg_timings);
+                    const auto* eff_ch = (needs_ch[r] && !nt_is_bg[r]) ? &nt_timings : nullptr;
+                    const auto* eff_lats = (needs_ch[r] && !nt_is_bg[r]) ? nullptr : &bank_lat_vecs;
                     auto res = drama::recover_region_hierarchy(
                         banks, orig_regions[r], eff_bg, drama::BankGroupOptions(),
                         nullptr, eff_lats, eff_ch);
