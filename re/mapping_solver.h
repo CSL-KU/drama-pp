@@ -1691,6 +1691,7 @@ struct PairwiseSubspace {
     size_t group_size = 0;
     double in_min = 0.0;
     double in_med = 0.0;
+    double in_max = 0.0;
     double out_max = 0.0;
     double out_med = 0.0;
     double pair_sep = 0.0;
@@ -1702,7 +1703,8 @@ struct PairwiseSubspace {
 // deltas are uniformly elevated above all out-of-kernel XOR diffs.
 inline PairwiseSubspace detect_pairwise_subspace(
     const std::map<uint64_t, std::vector<double>>& diffs,
-    size_t dim, size_t unit_count, const BankGroupOptions& options) {
+    size_t dim, size_t unit_count, const BankGroupOptions& options,
+    size_t max_kernel_dim = 4) {
     PairwiseSubspace best;
     if (dim < 2 || diffs.size() < 3) return best;
 
@@ -1715,7 +1717,7 @@ inline PairwiseSubspace detect_pairwise_subspace(
                   return a.first == b.first ? a.second < b.second : a.first > b.first;
               });
 
-    const size_t max_r = std::min<size_t>(4, dim - 1);
+    const size_t max_r = std::min<size_t>(max_kernel_dim, dim - 1);
     double best_gap = -1.0;
 
     for (size_t r = 1; r <= max_r; ++r) {
@@ -1815,6 +1817,7 @@ inline PairwiseSubspace detect_pairwise_subspace(
             best.group_size = k;
             best.in_min = in_min;
             best.in_med = in_med;
+            best.in_max = in_max;
             best.out_max = out_max;
             best.out_med = out_med;
             best.pair_sep = in_frac;
@@ -1890,7 +1893,8 @@ struct BaselineChannelSubspace {
 // When D == 1 this reduces identically to the 1D scalar interval check.
 inline BaselineChannelSubspace detect_baseline_channel_subspace_vec(
     const std::map<uint64_t, std::vector<double>>& unit_lat, size_t p,
-    const BankGroupOptions& options, bool allow_zero_kernel = true) {
+    const BankGroupOptions& options, bool allow_zero_kernel = true,
+    const std::vector<double>* min_axis_spread = nullptr) {
     BaselineChannelSubspace res;
     if (p < 1 || p > 16 || unit_lat.size() < 2) return res;
     const size_t expected_units = size_t(1) << p;
@@ -1958,9 +1962,15 @@ inline BaselineChannelSubspace detect_baseline_channel_subspace_vec(
         }
         if (!closed) continue;
 
+        double unit_noise_floor = 0.0;
+        if (min_axis_spread && min_axis_spread->size() == dims) {
+            for (size_t c = 0; c < dims; ++c)
+                unit_noise_floor = std::max(unit_noise_floor, (*min_axis_spread)[c]);
+        }
         const double in_max = (k_nz > 0) ? ranked[k_nz - 1].first : 0.0;
         const double out_min = ranked[k_nz].first;
         if (out_min < options.min_channel_delta) continue;
+        if (k_nz == 0 && unit_noise_floor > 0.0 && out_min < 1.5 * unit_noise_floor) continue;
         if (k_nz > 0 && (out_min <= in_max || (out_min - in_max) < std::max(options.min_channel_delta, 1.5 * in_max)))
             continue;
 
@@ -1983,6 +1993,12 @@ inline BaselineChannelSubspace detect_baseline_channel_subspace_vec(
         boxes.reserve(cosets.size());
         std::vector<double> axis_spread(dims, 0.0);
         double max_spread = 0.0;
+        if (min_axis_spread && min_axis_spread->size() == dims) {
+            for (size_t c = 0; c < dims; ++c) {
+                axis_spread[c] = std::max(axis_spread[c], (*min_axis_spread)[c]);
+                max_spread = std::max(max_spread, axis_spread[c]);
+            }
+        }
         for (const auto& kv : cosets) {
             CosetBox box;
             box.lo.resize(dims, 0.0);
@@ -2280,7 +2296,8 @@ inline HierarchyResult recover_region_hierarchy(
     const std::vector<std::vector<double>>& timings,
     const BankGroupOptions& options = BankGroupOptions(),
     const std::vector<double>* bank_latencies = nullptr,
-    const std::vector<std::vector<double>>* bank_latency_vecs = nullptr) {
+    const std::vector<std::vector<double>>* bank_latency_vecs = nullptr,
+    const std::vector<std::vector<double>>* channel_timings = nullptr) {
     HierarchyResult out;
     const size_t m = region.functions.size();
     if (m < 2 || banks.size() < 4 || timings.size() != banks.size()) return out;
@@ -2366,8 +2383,12 @@ inline HierarchyResult recover_region_hierarchy(
             valid_meds.push_back(bank_med[p]);
         }
     }
-    if (valid_meds.size() < 4) return out;
-    const double bank_gmed = median_double(valid_meds);
+    // Note: if only pairwise channel_timings is supplied (timings is empty / all zero),
+    // skip the valid_meds >= 4 bailout so pairwise channel detection still runs.
+    const bool have_channel_timings =
+        channel_timings && channel_timings->size() == banks.size();
+    if (valid_meds.size() < 4 && !have_channel_timings) return out;
+    const double bank_gmed = valid_meds.empty() ? 0.0 : median_double(valid_meds);
 
     // Helper: run Level-3 channel / memory-controller detection on a given unit basis
     // using serialized single-address latency vectors (or pairwise bank medians).
@@ -2407,19 +2428,30 @@ inline HierarchyResult recover_region_hierarchy(
             unit_samples[u].push_back(std::move(lat_vec));
         }
         std::map<uint64_t, std::vector<double>> unit_lat;
+        std::vector<std::vector<double>> per_axis_unit_spreads(dims);
         for (const auto& kv : unit_samples) {
             std::vector<double> med_vec(dims, 0.0);
             for (size_t c = 0; c < dims; ++c) {
                 std::vector<double> col;
                 col.reserve(kv.second.size());
                 for (const auto& v : kv.second) col.push_back(v[c]);
+                std::sort(col.begin(), col.end());
                 med_vec[c] = median_double(col);
+                if (col.size() >= 2) {
+                    const size_t trim = (col.size() >= 6) ? std::max<size_t>(1, col.size() / 10) : 0;
+                    per_axis_unit_spreads[c].push_back(col[col.size() - 1 - trim] - col[trim]);
+                }
             }
             unit_lat[kv.first] = std::move(med_vec);
         }
+        std::vector<double> within_unit_spread(dims, 0.0);
+        for (size_t c = 0; c < dims; ++c) {
+            if (!per_axis_unit_spreads[c].empty())
+                within_unit_spread[c] = median_double(per_axis_unit_spreads[c]);
+        }
 
         const auto ch = detail::detect_baseline_channel_subspace_vec(
-            unit_lat, unit_basis.size(), options, allow_zero_kernel);
+            unit_lat, unit_basis.size(), options, allow_zero_kernel, &within_unit_spread);
         if (!ch.found) {
             if (record_diag && !unit_lat.empty()) {
                 std::ostringstream ds;
@@ -2472,12 +2504,113 @@ inline HierarchyResult recover_region_hierarchy(
          !bank_latency_vecs->empty() && !(*bank_latency_vecs)[0].empty()) ||
         (bank_latencies && bank_latencies->size() == banks.size());
 
-    // Early Level-3 pass on bg_basis when serialized single-address latencies are
-    // available: because serialized latencies have zero pairwise overlap masking,
-    // recovering memory controllers first lets Level-2 sub-channel probing restrict
-    // to same-controller BG pairs, eliminating non-additive max(L1, L2) cross-MC artifacts.
+    // Helper: check whether every mask in `sub` lies in the GF(2) span of `sup`.
+    auto is_gf2_subspace = [](const std::vector<uint64_t>& sub, const std::vector<uint64_t>& sup) -> bool {
+        LinearBasis b;
+        for (uint64_t m : sup) b.add(m);
+        for (uint64_t m : sub)
+            if (b.add(m)) return false;
+        return true;
+    };
+
+    // Helper: detect channels from a pairwise inter-bank bandwidth/contention matrix
+    // (e.g. 2-thread non-temporal streaming stores on symmetric x86 DDR4/DDR5, where
+    // same-channel pairs saturate the shared channel bus while cross-channel pairs do not).
+    auto try_detect_pairwise_channels = [&](std::vector<uint64_t>& out_ch_basis) -> bool {
+        if (!channel_timings || channel_timings->size() != banks.size()) return false;
+        for (const auto& row : *channel_timings)
+            if (row.size() != banks.size()) return false;
+        auto ch_timing_of = [&](size_t a, size_t b) -> double {
+            const double t = (*channel_timings)[a][b];
+            return (t > 0.0) ? t : (*channel_timings)[b][a];
+        };
+        // Use the 25th percentile per bank as baseline so even C=2 channels (50% same-ch,
+        // 50% diff-ch) keep every bank's baseline strictly in the diff-channel lower half.
+        std::vector<double> ch_base(r_banks.size(), 0.0);
+        std::vector<bool> ch_has_base(r_banks.size(), false);
+        std::vector<double> valid_bases;
+        for (size_t p = 0; p < r_banks.size(); ++p) {
+            std::vector<double> vals;
+            for (size_t q = 0; q < r_banks.size(); ++q) {
+                if (p == q) continue;
+                if (r_banks[p].channel != r_banks[q].channel) continue;
+                const double t = ch_timing_of(r_banks[p].index, r_banks[q].index);
+                if (t > 0.0) vals.push_back(t);
+            }
+            if (!vals.empty()) {
+                std::sort(vals.begin(), vals.end());
+                ch_base[p] = vals[vals.size() / 4];
+                ch_has_base[p] = true;
+                valid_bases.push_back(ch_base[p]);
+            }
+        }
+        if (valid_bases.size() < 4) return false;
+        const double gbase = median_double(valid_bases);
+
+        std::map<uint64_t, std::vector<double>> ch_diffs;
+        for (size_t p = 0; p < r_banks.size(); ++p) {
+            if (!ch_has_base[p]) continue;
+            for (size_t q = p + 1; q < r_banks.size(); ++q) {
+                if (!ch_has_base[q]) continue;
+                if (r_banks[p].channel != r_banks[q].channel) continue;
+                const uint64_t d = r_banks[p].code ^ r_banks[q].code;
+                if (d == 0) continue;
+                const double t = ch_timing_of(r_banks[p].index, r_banks[q].index);
+                if (t <= 0.0) continue;
+                const double delta = t - (ch_base[p] + ch_base[q] - gbase);
+                ch_diffs[d].push_back(delta);
+            }
+        }
+        const size_t max_ch_kdim = std::min<size_t>(6, m - 1);
+        const auto sub = detail::detect_pairwise_subspace(
+            ch_diffs, m, r_banks.size(), options, max_ch_kdim);
+        if (!sub.found) {
+            if (!ch_diffs.empty()) {
+                std::vector<std::pair<double, uint64_t>> ranked;
+                ranked.reserve(ch_diffs.size());
+                for (const auto& kv : ch_diffs)
+                    ranked.push_back(std::make_pair(median_double(kv.second), kv.first));
+                std::sort(ranked.begin(), ranked.end(),
+                          [](const std::pair<double, uint64_t>& a, const std::pair<double, uint64_t>& b) {
+                              return a.first == b.first ? a.second < b.second : a.first > b.first;
+                          });
+                std::ostringstream ds;
+                ds << "L3(ch-bw) banks=" << r_banks.size() << " diffs=" << ch_diffs.size()
+                   << " gbase=" << std::fixed << std::setprecision(1) << gbase << " top diffs:";
+                for (size_t i = 0; i < ranked.size() && i < 10; ++i) {
+                    ds << " 0x" << std::hex << ranked[i].second << std::dec
+                       << "=" << std::showpos << std::fixed << std::setprecision(1) << ranked[i].first
+                       << std::noshowpos << "(n=" << ch_diffs[ranked[i].second].size() << ")";
+                }
+                out.diag += ds.str() + "\n";
+                if (!sub.fail_diag.empty()) out.diag += sub.fail_diag;
+            }
+            return false;
+        }
+        const auto orth = detail::orthogonal_masks(work.functions, sub.kernel);
+        if (orth.size() != m - sub.kernel_dim) return false;
+        if (out.bank_group.found && !is_gf2_subspace(orth, bg_basis)) {
+            out.diag += "L3(ch-bw) rejected: recovered channel basis is not a subspace of V_BG\n";
+            return false;
+        }
+        out.channel_found = true;
+        out.channels = uint64_t(1) << orth.size();
+        out.channel_min_gap = sub.in_min - sub.out_max;
+        out.channel_within_spread = sub.in_max - sub.in_min;
+        out_ch_basis = orth;
+        return true;
+    };
+
+    // Early Level-3 pass: prefer explicit pairwise channel contention timings when
+    // supplied (e.g. symmetric x86 DDR4/5 movntdq probe); otherwise run serialized
+    // single-address latencies on bg_basis so Level-2 sub-channel probing can scope
+    // to same-controller BG pairs.
     std::vector<uint64_t> ch_basis;
-    if (can_detect_channels && has_serialized_lats && out.bank_group.found && bg_basis.size() >= 2) {
+    if (can_detect_channels && channel_timings) {
+        try_detect_pairwise_channels(ch_basis);
+    }
+    if (can_detect_channels && !out.channel_found && has_serialized_lats &&
+        out.bank_group.found && bg_basis.size() >= 2) {
         try_detect_channels(bg_basis, true, ch_basis, false);
     }
 
@@ -2723,12 +2856,13 @@ inline std::vector<HierarchyResult> recover_hierarchy(
     const std::vector<std::vector<double>>& timings,
     const BankGroupOptions& options = BankGroupOptions(),
     const std::vector<double>* bank_latencies = nullptr,
-    const std::vector<std::vector<double>>* bank_latency_vecs = nullptr) {
+    const std::vector<std::vector<double>>* bank_latency_vecs = nullptr,
+    const std::vector<std::vector<double>>* channel_timings = nullptr) {
     std::vector<HierarchyResult> results;
     results.reserve(regions.size());
     for (auto& region : regions) {
         HierarchyResult res = recover_region_hierarchy(
-            banks, region, timings, options, bank_latencies, bank_latency_vecs);
+            banks, region, timings, options, bank_latencies, bank_latency_vecs, channel_timings);
         if (!res.nested_functions.empty()) {
             region.functions = res.nested_functions;
             region.bank_group_bits = res.bank_group_bits;

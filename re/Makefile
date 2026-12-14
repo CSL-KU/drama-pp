@@ -4,7 +4,7 @@ CXXFLAGS ?= -g -std=c++11 -O3
 all: measure bank_id row_size
 
 measure: measure.cpp measure.h bank_mapping.h mapping_solver.h
-	$(CXX) $(CXXFLAGS) measure.cpp -o measure
+	$(CXX) $(CXXFLAGS) -pthread measure.cpp -o measure
 
 bank_id: bank_id.cpp bank_mapping.h
 	$(CXX) $(CXXFLAGS) bank_id.cpp -o bank_id
