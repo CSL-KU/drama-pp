@@ -2630,9 +2630,21 @@ inline HierarchyResult recover_region_hierarchy(
 
     // Level 2: Sub-channel detection via cross-BG pairwise contention aggregated
     // per BG pair (boosts SNR by pooling across all bank pairs between two BGs).
+    // Wrapped in a lambda so it can also re-run MC-scoped after Late L3 promotes
+    // a coarser channel-level L2 partition (e.g. DDR5 +16 cyc channel tier above
+    // a +5/+16 cyc dual-rank sub-channel tier).
     std::vector<uint64_t> sc_basis;
-    if (out.bank_group.found && bg_basis.size() >= 2 &&
-        !(out.channel_found && ch_basis.size() == bg_basis.size())) {
+    auto run_l2_subchannel = [&](const std::vector<uint64_t>* scope_ch_basis,
+                                 bool record_diag,
+                                 std::vector<uint64_t>& out_sc_basis,
+                                 size_t& out_groups_per_sc,
+                                 uint64_t& out_num_sc,
+                                 double& out_delta,
+                                 double& out_max_val) -> bool {
+        if (!out.bank_group.found || bg_basis.size() < 2) return false;
+        const bool scoped = (scope_ch_basis != nullptr && !scope_ch_basis->empty());
+        if (scoped && scope_ch_basis->size() >= bg_basis.size()) return false;
+
         std::set<std::pair<uint64_t, uint64_t>> all_bgs;
         for (size_t p = 0; p < r_banks.size(); ++p)
             all_bgs.insert(std::make_pair(r_banks[p].channel, bg_code_of(r_banks[p])));
@@ -2645,33 +2657,30 @@ inline HierarchyResult recover_region_hierarchy(
         }
         const bool use_dense_only = (expected_bgs >= 4 && dense_bgs.size() * 4 >= expected_bgs * 3);
 
-        // Compute per-bank MC ID when Level 3 already resolved channels on bg_basis.
         std::vector<uint64_t> bank_mc(r_banks.size(), 0);
-        if (out.channel_found) {
+        if (scoped) {
             for (size_t p = 0; p < r_banks.size(); ++p) {
                 uint64_t pa = 0;
                 for (auto a : banks[r_banks[p].index]) {
                     if (work.contains(a)) { pa = a; break; }
                 }
-                bank_mc[p] = eval_masks(work.transform(pa), ch_basis);
+                bank_mc[p] = eval_masks(work.transform(pa), *scope_ch_basis);
             }
         }
 
-        std::vector<bool> l2_ok(r_banks.size(), false);
         std::vector<size_t> active_p;
         for (size_t p = 0; p < r_banks.size(); ++p) {
             if (!bank_has_med[p]) continue;
             if (use_dense_only && bank_deg[p] < dense_threshold) continue;
-            l2_ok[p] = true;
             active_p.push_back(p);
         }
 
         using BgPairKey = std::pair<uint64_t, std::pair<uint64_t, uint64_t>>; // (ch, (g1, g2))
         std::map<BgPairKey, std::vector<double>> pair_deltas;
 
-        if (out.channel_found && bg_basis.size() > ch_basis.size() + 1) {
+        if (scoped && bg_basis.size() > scope_ch_basis->size() + 1) {
             // Restrict to same-MC cross-BG pairs so L1 == L2 (zero max(L1, L2) overlap skew),
-            // subtracting each MC's own median cross-BG pairwise latency.
+            // subtracting each MC's 25th-percentile cross-BG pairwise latency.
             std::map<uint64_t, std::vector<double>> mc_pair_vals;
             for (size_t p : active_p) {
                 for (size_t q : active_p) {
@@ -2687,9 +2696,6 @@ inline HierarchyResult recover_region_hierarchy(
             for (auto& kv : mc_pair_vals) {
                 auto& vals = kv.second;
                 std::sort(vals.begin(), vals.end());
-                // Use the 25th percentile (middle of the lower diff-SC majority) rather
-                // than the 50th percentile, which sits right on the 57%/43% boundary
-                // between diff-SC and same-SC pairs inside an 8-BG controller.
                 mc_base[kv.first] = vals[vals.size() / 4];
             }
 
@@ -2769,14 +2775,14 @@ inline HierarchyResult recover_region_hierarchy(
         if (sc.found) {
             const auto orth = detail::orthogonal_masks(bg_basis, sc.kernel);
             if (orth.size() == bg_basis.size() - sc.kernel_dim) {
-                out.subchannel_found = true;
-                out.groups_per_subchannel = sc.group_size;
-                out.subchannels = out.bank_group.bank_groups / sc.group_size;
-                out.subchannel_delta = sc.in_med;
-                out.subchannel_out_max = sc.out_max;
-                sc_basis = orth;
+                out_groups_per_sc = sc.group_size;
+                out_num_sc = out.bank_group.bank_groups / sc.group_size;
+                out_delta = sc.in_med;
+                out_max_val = sc.out_max;
+                out_sc_basis = orth;
+                return true;
             }
-        } else {
+        } else if (record_diag) {
             std::vector<std::pair<double, uint64_t>> ranked;
             for (const auto& kv : bg_diffs)
                 ranked.push_back(std::make_pair(median_double(kv.second), kv.first));
@@ -2787,7 +2793,7 @@ inline HierarchyResult recover_region_hierarchy(
             std::ostringstream ds;
             ds << "L2(sc) top bg_diffs (bgs=" << seen_bgs.size()
                << ", dense=" << (use_dense_only ? "yes" : "no")
-               << ", mc_scoped=" << (out.channel_found ? "yes" : "no") << "):";
+               << ", mc_scoped=" << (scoped ? "yes" : "no") << "):";
             for (size_t i = 0; i < ranked.size() && i < 10; ++i) {
                 ds << " 0x" << std::hex << ranked[i].second << std::dec
                    << "=" << std::fixed << std::setprecision(1) << ranked[i].first
@@ -2795,6 +2801,16 @@ inline HierarchyResult recover_region_hierarchy(
             }
             out.diag += ds.str() + "\n";
             if (!sc.fail_diag.empty()) out.diag += sc.fail_diag;
+        }
+        return false;
+    };
+
+    if (out.bank_group.found && bg_basis.size() >= 2 &&
+        !(out.channel_found && ch_basis.size() == bg_basis.size())) {
+        if (run_l2_subchannel(out.channel_found ? &ch_basis : nullptr, true,
+                              sc_basis, out.groups_per_subchannel, out.subchannels,
+                              out.subchannel_delta, out.subchannel_out_max)) {
+            out.subchannel_found = true;
         }
     }
 
@@ -2811,17 +2827,51 @@ inline HierarchyResult recover_region_hierarchy(
 
     // Tier promotion: if every unit of the coarsest pairwise tier has its own
     // distinct memory controller, promote that tier directly to channels instead
-    // of duplicating it (e.g., LPDDR4 channels without bank groups).
+    // of duplicating it (e.g., LPDDR4 channels without bank groups, or DDR5 where
+    // unscoped L2 first latched onto the channel tier before Late L3 confirmed it).
+    // When a channel-level L2 partition is promoted and finer BG bits remain,
+    // re-run L2 MC-scoped inside each channel to recover sub-channels!
     if (out.channel_found) {
         if (out.subchannel_found && ch_basis.size() == sc_basis.size()) {
             out.subchannel_found = false;
             out.subchannels = 0;
             out.groups_per_subchannel = 0;
             sc_basis.clear();
+            if (out.bank_group.found && bg_basis.size() > ch_basis.size() + 1) {
+                if (run_l2_subchannel(&ch_basis, true, sc_basis,
+                                      out.groups_per_subchannel, out.subchannels,
+                                      out.subchannel_delta, out.subchannel_out_max)) {
+                    out.subchannel_found = true;
+                }
+            }
         } else if (!out.subchannel_found && out.bank_group.found &&
                    ch_basis.size() == bg_basis.size()) {
             out.bank_group = BankGroupResult();
             bg_basis.clear();
+        }
+    } else if (can_detect_channels && out.subchannel_found && out.bank_group.found &&
+               bg_basis.size() > sc_basis.size() + 1) {
+        // Pure pairwise nested L2 -> (Channel, Sub-channel) recovery when no latency
+        // skew exists (e.g. single-CCD symmetric DDR5): if a strictly finer sub-tier
+        // exists inside each L2 coset, promote the coarse L2 tier to Channel and keep
+        // the finer tier as Sub-channel.
+        std::vector<uint64_t> inner_sc;
+        size_t inner_gps = 0;
+        uint64_t inner_cnt = 0;
+        double inner_delta = 0.0, inner_out_max = 0.0;
+        if (run_l2_subchannel(&sc_basis, false, inner_sc,
+                              inner_gps, inner_cnt, inner_delta, inner_out_max) &&
+            inner_sc.size() > sc_basis.size()) {
+            out.channel_found = true;
+            out.channels = out.subchannels;
+            out.channel_min_gap = out.subchannel_delta - out.subchannel_out_max;
+            out.channel_within_spread = 0.0;
+            ch_basis = sc_basis;
+            sc_basis = std::move(inner_sc);
+            out.groups_per_subchannel = inner_gps;
+            out.subchannels = inner_cnt;
+            out.subchannel_delta = inner_delta;
+            out.subchannel_out_max = inner_out_max;
         }
     }
 
