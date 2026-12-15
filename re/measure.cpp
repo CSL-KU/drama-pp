@@ -1394,7 +1394,7 @@ static size_t report_hierarchy_results(const std::vector<drama::HierarchyResult>
 static int solve_mapping(const drama::BankSets& banks,
                          const std::vector<drama::Region>& ranges, bool automatic,
                          const std::vector<std::vector<addrpair>>* live_sets = nullptr,
-                         bool detect_bank_groups = false) {
+                         bool detect_hierarchy = false) {
     try {
         drama::SolverOptions options;
         options.low = g_start_bit;
@@ -1427,7 +1427,7 @@ static int solve_mapping(const drama::BankSets& banks,
             fprintf(stderr, "Note: strict recovery failed; recovered mapping with %zu/%zu (%.2f%%) "
                             "timing outliers excluded.\n", stats.first, stats.second, pct);
         }
-        if (detect_bank_groups && live_sets && live_sets->size() == banks.size() && banks.size() >= 4) {
+        if (detect_hierarchy && live_sets && live_sets->size() == banks.size() && banks.size() >= 4) {
             const auto hier_results = run_hierarchy_recovery(banks, *live_sets, recovered);
             if (report_hierarchy_results(hier_results) == 0) {
                 printf("DRAM hierarchy timing separation not detected; writing bank mapping only.\n");
@@ -1597,7 +1597,7 @@ void usage()
     printf("  -I <file|dir>       Solve saved same-bank set files or a directory of set*.txt without measuring (repeatable; accepts trailing files/globs)\n");
     printf("  -L                  Disable same-L1D-set filtering\n");
     printf("  -V                  Disable set validation\n");
-    printf("  -G                  Disable bank-group / channel hierarchy detection\n");
+    printf("  -H                  Enable bank-group / sub-channel / channel hierarchy detection\n");
     printf("  -P <map_file>       Probe DRAM hierarchy directly using an existing map file\n");
 }
 
@@ -1619,7 +1619,7 @@ int main(int argc, char *argv[]) {
     int validation_tolerance = -1; // -1: auto (2% of threshold, min 1), >=0: cycles below threshold
     bool validate_sets = true;
     bool duplicate_check = true;
-    bool detect_bank_groups = true;
+    bool detect_hierarchy = false;
     bool automatic_regions = false;
     std::vector<drama::Region> physical_ranges;
     std::vector<std::string> input_sets;
@@ -1632,7 +1632,7 @@ int main(int argc, char *argv[]) {
     }
     printf("\n");
 
-    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:T:v:f:n:R:I:P:ALVDGh")) != -1) {
+    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:T:v:f:n:R:I:P:ALVDHh")) != -1) {
         switch (c) {
         case 'b':
             g_start_bit = atoi(optarg);
@@ -1721,8 +1721,8 @@ int main(int argc, char *argv[]) {
         case 'D':
             duplicate_check = false;
             break;
-        case 'G':
-            detect_bank_groups = false;
+        case 'H':
+            detect_hierarchy = true;
             break;
         case 'h':
             usage();
@@ -2248,7 +2248,7 @@ int main(int argc, char *argv[]) {
         banks.push_back(std::move(bank));
     }
     const int result = solve_mapping(banks, physical_ranges, automatic_regions,
-                                     &sets, detect_bank_groups);
+                                     &sets, detect_hierarchy);
     munmap(mapping, mapping_size);
     close(g_pagemap_fd);
     return result;

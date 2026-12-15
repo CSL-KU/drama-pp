@@ -65,7 +65,7 @@ flowchart TD
 
 ### 3.2 Phase 1: Inter-Bank Pairwise Probing (`probe_bank_groups`)
 
-Implemented in [measure.cpp](measure.cpp#L268-L345), immediately after bank recovery while the memory mapping is still resident:
+Implemented in [measure.cpp](measure.cpp#L268-L345) and invoked when hierarchy detection is enabled via `-H` (immediately after bank recovery while the memory mapping is still resident) or standalone via `-P <map_file>`:
 
 1. **DVFS Warmup (250 ms):** Runs uncached reads for 250 ms (`CLOCK_MONOTONIC`) so CPU and DRAM/EMC frequency governors settle at steady state (without warmup on Jetson Orin Nano, initial measurements ran ~4× slower during clock ramp-up).
 2. **Amplified Unscaled Timing (`getTimingUnscaled`):** Executes the back-to-back alternating uncached read loop ([measure.cpp](measure.cpp#L189-L215)) with `inner = max(num_reads_inner, 50)` and `outer = 2`, without dividing by `g_scale_factor`. Because no barrier sits between `*f` and `*s`, the two misses arrive back-to-back at the memory controller and trigger bank-group (`tCCD_L` / `tRRD_L`) and sub-channel contention.
@@ -226,7 +226,7 @@ On a Gigabyte X99-Gaming 5 with 4×4 GiB single-rank DDR4-2133 DIMMs (64 banks a
 
 | Hierarchy Level | Count | Bits | Detection Method | Measured Signal |
 | :--- | :---: | :---: | :--- | :--- |
-| **Banks** | 64 | 6 | Row-buffer conflict (`measure -s 64`) | 64 sets, 7,702 addresses |
+| **Banks** | 64 | 6 | Row-buffer conflict (`measure -s 64 -H`) | 64 sets, 7,702 addresses |
 | **Bank groups** | 16 | 4 | Stage 2 pre-flushed 2-thread streaming reads (480 intra-channel pairs) | `same-BG delta +3.9` vs. `diff-BG max -0.1` (`96.9%` pair sep) |
 | **Channels** | 4 | 2 | Stage 1 2-thread `movntdq` writes (`64 × 64` pairs) | `min controller gap 13.0` vs. `within-controller spread 0.1` (`130:1`) |
 

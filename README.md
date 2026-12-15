@@ -51,7 +51,7 @@ measurements.
 Measure DRAM bank functions and save them to `map.txt`:
 
 ```
-./measure [-A] [-R <physical start:end>] [-I <file|dir>] [-P <map file>] [-b <start bit>] [-e <end bit>] [-c <cpu core>] [-r <scale factor>] [-m <memory size in MB>] [-g <memory size in GB>] [-i <outer loops>] [-j <inner loops>] [-s <expected sets>] [-q <sets for early quit>] [-t <threshold cycles>] [-T <val tolerance>] [-v <verbosity>] [-f <output file>] [-n <max noise pct>] [-L] [-V] [-D] [-G]
+./measure [-A] [-R <physical start:end>] [-I <file|dir>] [-P <map file>] [-b <start bit>] [-e <end bit>] [-c <cpu core>] [-r <scale factor>] [-m <memory size in MB>] [-g <memory size in GB>] [-i <outer loops>] [-j <inner loops>] [-s <expected sets>] [-q <sets for early quit>] [-t <threshold cycles>] [-T <val tolerance>] [-v <verbosity>] [-f <output file>] [-n <max noise pct>] [-L] [-V] [-D] [-H]
 ```
 
 Notes:
@@ -89,7 +89,9 @@ Notes:
 - `-L`: disable same-L1D-set filtering (enabled by default).
 - `-V`: disable validation of discovered set members (enabled by default).
 - `-D`: disable duplicate base-address checking across found sets.
-- `-G`: disable bank-group / sub-channel / channel hierarchy detection.
+- `-H`: enable bank-group / sub-channel / channel hierarchy detection at the
+  end of `measure` (disabled by default; can also be run standalone via
+  `-P <map_file>`).
 
 When enabled, the same-L1D-set filter derives its address mask from the
 selected CPU's L1 data (or unified) cache line size and number of sets in Linux
