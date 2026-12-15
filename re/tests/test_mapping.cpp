@@ -1727,6 +1727,124 @@ int main() {
                 assert(rec_p2[0].functions.back() == ch0);
             }
         }
+
+        // 6. Symmetric dual-channel DDR4 (Coffee Lake i7-8700K 32-bank layout) where
+        //    a single pairwise matrix exposes L1 (BG) + L2 (Channel) with zero latency
+        //    skew: lone L2 tier must promote to Channel / memory controller, not Subchannel.
+        {
+            const uint64_t cfl_ba0 = bits({16, 19});
+            const uint64_t cfl_ba1 = bits({17, 20});
+            const uint64_t cfl_bg0 = bits({7, 14});
+            const uint64_t cfl_bg1 = bits({15, 18});
+            const uint64_t cfl_ch0 = bits({8, 9, 12, 13, 18, 19});
+            Region cfl;
+            cfl.first = 0x100000000ULL;
+            cfl.last  = 0x8ffffffffULL;
+            cfl.functions = {cfl_ba0, cfl_ba1, cfl_bg0, cfl_bg1, cfl_ch0};
+            const auto sets32 = samples({cfl}, 24, 87001);
+            SolverOptions opt;
+            opt.low = 6;
+            opt.high = 32;
+            auto rec32 = recover(sets32, {}, opt);
+            assert(rec32.size() == 1 && rec32[0].functions.size() == 5);
+
+            const size_t N = sets32.size();
+            std::vector<std::vector<double>> nt_t(N, std::vector<double>(N, 0.0));
+            std::mt19937_64 rng(87002);
+            std::normal_distribution<double> noise(0.0, 0.25);
+            for (size_t i = 0; i < N; ++i) {
+                const uint64_t ai = sets32[i].front();
+                const uint64_t chi = parity(ai & cfl_ch0);
+                const uint64_t bgi = parity(ai & cfl_bg0) | (parity(ai & cfl_bg1) << 1);
+                for (size_t j = i + 1; j < N; ++j) {
+                    const uint64_t aj = sets32[j].front();
+                    const uint64_t chj = parity(aj & cfl_ch0);
+                    const uint64_t bgj = parity(aj & cfl_bg0) | (parity(aj & cfl_bg1) << 1);
+                    double t = 24.0 + noise(rng);
+                    if (chi == chj) t += (bgi == bgj ? 22.0 : 7.0);
+                    nt_t[i][j] = nt_t[j][i] = t;
+                }
+            }
+            const auto hres = recover_hierarchy(sets32, rec32, nt_t);
+            assert(hres.size() == 1);
+            assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 8 &&
+                   hres[0].bank_group.banks_per_group == 4);
+            assert(hres[0].channel_found && hres[0].channel_from_pairwise && hres[0].channels == 2);
+            assert(!hres[0].subchannel_found);
+            assert(rec32[0].bank_group_bits == 3 && rec32[0].subchannel_bits == 0 &&
+                   rec32[0].channel_bits == 1);
+            assert(rec32[0].functions.back() == cfl_ch0);
+
+            std::ostringstream out;
+            write_map(out, rec32, false);
+            assert(out.str().find("# BG-within-channel (2 bits)") != std::string::npos);
+            assert(out.str().find("# Channel / memory controller (1 bit)") != std::string::npos);
+            assert(out.str().find("Subchannel") == std::string::npos);
+        }
+
+        // 7. 3-channel interleaved DDR5 (96 banks = 3 interleaved channels x 2 subchannels
+        //    x 4 BGs x 4 banks): because interleave already encodes the 3 channels, L2
+        //    must stay Subchannel and must NOT be promoted to Channel.
+        {
+            const uint64_t i_ba0 = bits({18, 22});
+            const uint64_t i_ba1 = bits({19, 23});
+            const uint64_t i_bg0 = bits({6, 20});
+            const uint64_t i_bg1 = bits({17, 21});
+            const uint64_t i_sc0 = bits({15, 24});
+            Region ddr5_3ch;
+            ddr5_3ch.first = 0x100000000ULL;
+            ddr5_3ch.last  = 0x4ffffffffULL;
+            ddr5_3ch.interleave = Interleave(3, 6, 0);
+            ddr5_3ch.functions = {i_ba0, i_ba1, i_bg0, i_bg1, i_sc0};
+            const auto sets96 = samples({ddr5_3ch}, 24, 35001);
+            SolverOptions opt;
+            opt.low = 6;
+            opt.high = 32;
+            auto rec96 = recover(sets96, {}, opt);
+            assert(rec96.size() == 1 && rec96[0].interleave.ways == 3 &&
+                   rec96[0].functions.size() == 5);
+
+            const size_t N = sets96.size();
+            std::vector<std::vector<double>> t96(N, std::vector<double>(N, 0.0));
+            std::mt19937_64 rng(35002);
+            std::normal_distribution<double> noise(0.0, 0.25);
+            for (size_t i = 0; i < N; ++i) {
+                const uint64_t ai = sets96[i].front();
+                const uint64_t chi = ddr5_3ch.interleave.channel_of(ai);
+                const uint64_t ti = ddr5_3ch.interleave.transform(ai);
+                const uint64_t sci = parity(ti & i_sc0);
+                const uint64_t bgi = parity(ti & i_bg0) | (parity(ti & i_bg1) << 1);
+                for (size_t j = i + 1; j < N; ++j) {
+                    const uint64_t aj = sets96[j].front();
+                    const uint64_t chj = ddr5_3ch.interleave.channel_of(aj);
+                    const uint64_t tj = ddr5_3ch.interleave.transform(aj);
+                    const uint64_t scj = parity(tj & i_sc0);
+                    const uint64_t bgj = parity(tj & i_bg0) | (parity(tj & i_bg1) << 1);
+                    double t = 24.0 + noise(rng);
+                    if (chi == chj) {
+                        if (sci == scj && bgi == bgj) t += 22.0;
+                        else if (sci == scj) t += 7.0;
+                    }
+                    t96[i][j] = t96[j][i] = t;
+                }
+            }
+            const auto hres = recover_hierarchy(sets96, rec96, t96);
+            assert(hres.size() == 1);
+            assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 24 &&
+                   hres[0].bank_group.banks_per_group == 4);
+            assert(hres[0].subchannel_found && hres[0].subchannels == 6 &&
+                   hres[0].groups_per_subchannel == 4);
+            assert(!hres[0].channel_found);
+            assert(rec96[0].bank_group_bits == 3 && rec96[0].subchannel_bits == 1 &&
+                   rec96[0].channel_bits == 0);
+            assert(rec96[0].has_channels() && rec96[0].channel_count() == 3);
+            assert(rec96[0].has_subchannels() && rec96[0].subchannel_count() == 6);
+
+            std::ostringstream out;
+            write_map(out, rec96, true);
+            assert(out.str().find("# BG-within-subchannel (2 bits)") != std::string::npos);
+            assert(out.str().find("# Subchannel (1 bit)") != std::string::npos);
+        }
     }
 
     std::cout << "Mapping solver and format tests passed\n";

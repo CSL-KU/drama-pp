@@ -2853,30 +2853,44 @@ inline HierarchyResult recover_region_hierarchy(
             out.bank_group = BankGroupResult();
             bg_basis.clear();
         }
-    } else if (can_detect_channels && out.subchannel_found && out.bank_group.found &&
-               bg_basis.size() > sc_basis.size() + 1) {
-        // Pure pairwise nested L2 -> (Channel, Sub-channel) recovery when no latency
-        // skew exists (e.g. single-CCD symmetric DDR5): if a strictly finer sub-tier
-        // exists inside each L2 coset, promote the coarse L2 tier to Channel and keep
-        // the finer tier as Sub-channel.
+    } else if (!work.interleave.enabled() && out.subchannel_found && out.bank_group.found) {
+        // Pure pairwise L2 promotion when no latency skew exists:
+        //   - If a strictly finer sub-tier exists inside each L2 coset (e.g.
+        //     single-CCD symmetric DDR5), promote the coarse L2 tier to Channel
+        //     and keep the finer tier as Sub-channel.
+        //   - Otherwise (e.g. symmetric multi-channel DDR4 where L1 recovered BGs
+        //     and L2 recovered the channels), promote the lone L2 tier directly
+        //     to Channel / memory controller rather than reporting a sub-channel
+        //     without a parent channel.
         std::vector<uint64_t> inner_sc;
         size_t inner_gps = 0;
         uint64_t inner_cnt = 0;
         double inner_delta = 0.0, inner_out_max = 0.0;
-        if (run_l2_subchannel(&sc_basis, false, inner_sc,
+        const bool has_inner =
+            (bg_basis.size() > sc_basis.size() + 1) &&
+            run_l2_subchannel(&sc_basis, false, inner_sc,
                               inner_gps, inner_cnt, inner_delta, inner_out_max) &&
-            inner_sc.size() > sc_basis.size()) {
-            out.channel_found = true;
-            out.channel_from_pairwise = true;
-            out.channels = out.subchannels;
-            out.channel_min_gap = out.subchannel_delta - out.subchannel_out_max;
-            out.channel_within_spread = 0.0;
-            ch_basis = sc_basis;
+            inner_sc.size() > sc_basis.size();
+
+        out.channel_found = true;
+        out.channel_from_pairwise = true;
+        out.channels = out.subchannels;
+        out.channel_min_gap = out.subchannel_delta - out.subchannel_out_max;
+        out.channel_within_spread = 0.0;
+        ch_basis = std::move(sc_basis);
+        if (has_inner) {
             sc_basis = std::move(inner_sc);
             out.groups_per_subchannel = inner_gps;
             out.subchannels = inner_cnt;
             out.subchannel_delta = inner_delta;
             out.subchannel_out_max = inner_out_max;
+        } else {
+            out.subchannel_found = false;
+            out.subchannels = 0;
+            out.groups_per_subchannel = 0;
+            out.subchannel_delta = 0.0;
+            out.subchannel_out_max = 0.0;
+            sc_basis.clear();
         }
     } else if (can_detect_channels && !out.subchannel_found && out.bank_group.found &&
                out.bank_group.banks_per_group >= 16) {
