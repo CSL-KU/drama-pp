@@ -321,8 +321,7 @@ PCI/MMIO holes and base offsets, N-way modulo channel interleaving, and
 single-bit or multi-bit linear XOR selectors; arbitrary nonlinear selectors and
 excessively noisy or mislabeled timing sets may prevent recovery. The map is
 validated against supplied samples, so sufficient address diversity and coverage
-remain necessary. The standalone Python `gf2_bank_solver.py` remains a
-uniform-mapping solver; use `measure -A -I` for asymmetric offline recovery.
+remain necessary.
 
 ## Citation
 
