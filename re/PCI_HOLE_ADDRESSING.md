@@ -233,7 +233,7 @@ def pa_to_bank(pa: int, hole_first: int = 0x80000000, hole_last: int = 0xFFFFFFF
 
 ## 5. Representation & Usage in `drama++`
 
-### Map Directives ([bank_mapping.h](bank_mapping.h#L48-L140))
+### Map Directives ([bank_mapping.h](bank_mapping.h#L48-L71))
 
 `drama++` represents address normalization with `AddressOffset` on each `Region`, serialized directly after the `[first-last]` region header:
 
@@ -247,7 +247,7 @@ def pa_to_bank(pa: int, hole_first: int = 0x80000000, hole_last: int = 0xFFFFFFF
 
 ### Automatic Recovery & CLI Tools
 
-No extra flags are needed—`try_address_offset()` in [mapping_solver.h](mapping_solver.h#L717-L858) runs automatically inside `discover()` whenever raw-`PA` GF(2) recovery fails:
+No extra flags are needed—`try_address_offset()` in [mapping_solver.h](mapping_solver.h#L718-L859) runs automatically inside `discover()` whenever raw-`PA` GF(2) recovery fails:
 
 ```bash
 # Online measurement + automatic hole/offset recovery:

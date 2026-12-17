@@ -1649,6 +1649,7 @@ struct BankGroupResult {
     uint64_t bank_groups = 0;
     double in_group_min = 0.0;
     double in_group_median = 0.0;
+    double in_group_max = 0.0;
     double out_group_max = 0.0;
     double out_group_median = 0.0;
     double pair_separation = 0.0;
@@ -1666,6 +1667,7 @@ struct HierarchyResult {
     double subchannel_delta = 0.0;
     double subchannel_out_max = 0.0;
     bool channel_found = false;
+    bool channel_from_pairwise = false;
     uint64_t channels = 0;
     double channel_min_gap = 0.0;
     double channel_within_spread = 0.0;
@@ -2261,6 +2263,7 @@ inline BankGroupResult recover_region_bank_groups(
     best.bank_groups = region.bank_count() / sub.group_size;
     best.in_group_min = sub.in_min;
     best.in_group_median = sub.in_med;
+    best.in_group_max = sub.in_max;
     best.out_group_max = sub.out_max;
     best.out_group_median = sub.out_med;
     best.pair_separation = sub.pair_sep;
@@ -2608,6 +2611,7 @@ inline HierarchyResult recover_region_hierarchy(
             return false;
         }
         out.channel_found = true;
+        out.channel_from_pairwise = true;
         out.channels = uint64_t(1) << orth.size();
         out.channel_min_gap = sub.in_min - sub.out_max;
         out.channel_within_spread = sub.in_max - sub.in_min;
@@ -2849,30 +2853,60 @@ inline HierarchyResult recover_region_hierarchy(
             out.bank_group = BankGroupResult();
             bg_basis.clear();
         }
-    } else if (can_detect_channels && out.subchannel_found && out.bank_group.found &&
-               bg_basis.size() > sc_basis.size() + 1) {
-        // Pure pairwise nested L2 -> (Channel, Sub-channel) recovery when no latency
-        // skew exists (e.g. single-CCD symmetric DDR5): if a strictly finer sub-tier
-        // exists inside each L2 coset, promote the coarse L2 tier to Channel and keep
-        // the finer tier as Sub-channel.
+    } else if (!work.interleave.enabled() && out.subchannel_found && out.bank_group.found) {
+        // Pure pairwise L2 promotion when no latency skew exists:
+        //   - If a strictly finer sub-tier exists inside each L2 coset (e.g.
+        //     single-CCD symmetric DDR5), promote the coarse L2 tier to Channel
+        //     and keep the finer tier as Sub-channel.
+        //   - Otherwise (e.g. symmetric multi-channel DDR4 where L1 recovered BGs
+        //     and L2 recovered the channels), promote the lone L2 tier directly
+        //     to Channel / memory controller rather than reporting a sub-channel
+        //     without a parent channel.
         std::vector<uint64_t> inner_sc;
         size_t inner_gps = 0;
         uint64_t inner_cnt = 0;
         double inner_delta = 0.0, inner_out_max = 0.0;
-        if (run_l2_subchannel(&sc_basis, false, inner_sc,
+        const bool has_inner =
+            (bg_basis.size() > sc_basis.size() + 1) &&
+            run_l2_subchannel(&sc_basis, false, inner_sc,
                               inner_gps, inner_cnt, inner_delta, inner_out_max) &&
-            inner_sc.size() > sc_basis.size()) {
-            out.channel_found = true;
-            out.channels = out.subchannels;
-            out.channel_min_gap = out.subchannel_delta - out.subchannel_out_max;
-            out.channel_within_spread = 0.0;
-            ch_basis = sc_basis;
+            inner_sc.size() > sc_basis.size();
+
+        out.channel_found = true;
+        out.channel_from_pairwise = true;
+        out.channels = out.subchannels;
+        out.channel_min_gap = out.subchannel_delta - out.subchannel_out_max;
+        out.channel_within_spread = 0.0;
+        ch_basis = std::move(sc_basis);
+        if (has_inner) {
             sc_basis = std::move(inner_sc);
             out.groups_per_subchannel = inner_gps;
             out.subchannels = inner_cnt;
             out.subchannel_delta = inner_delta;
             out.subchannel_out_max = inner_out_max;
+        } else {
+            out.subchannel_found = false;
+            out.subchannels = 0;
+            out.groups_per_subchannel = 0;
+            out.subchannel_delta = 0.0;
+            out.subchannel_out_max = 0.0;
+            sc_basis.clear();
         }
+    } else if (can_detect_channels && !out.subchannel_found && out.bank_group.found &&
+               out.bank_group.banks_per_group >= 16) {
+        // No JEDEC DRAM architecture has >= 16 banks inside a single bank group
+        // (DDR4/DDR5/LPDDR5/HBM all use 4 banks/BG). A >= 16-bank pairwise
+        // contention subspace without a coarser channel tier reflects same-channel
+        // contention (e.g., dual-rank DDR3 with 16 banks/channel or symmetric
+        // paired-BL16 LPDDR4), so promote it directly to Channel.
+        out.channel_found = true;
+        out.channel_from_pairwise = true;
+        out.channels = out.bank_group.bank_groups;
+        out.channel_min_gap = out.bank_group.in_group_min - out.bank_group.out_group_max;
+        out.channel_within_spread = out.bank_group.in_group_max - out.bank_group.in_group_min;
+        ch_basis = std::move(bg_basis);
+        out.bank_group = BankGroupResult();
+        bg_basis.clear();
     }
 
     if (!out.bank_group.found && !out.subchannel_found && !out.channel_found) return out;

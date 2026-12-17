@@ -83,6 +83,14 @@ class CliTests(unittest.TestCase):
             self.run_cli("measure", "-n", "50", ok=False)
             self.run_cli("measure", "-T", "-1", ok=False)
             self.run_cli("measure", "-T", "abc", ok=False)
+            help_out = self.run_cli("measure", "-h").stdout
+            self.assertIn("  -H                  Disable bank-group / sub-channel / channel hierarchy detection", help_out)
+            self.assertIn("-M", help_out)
+            self.assertIn("auto-detect", help_out)
+            self.assertNotIn("  -G ", help_out)
+            self.run_cli("measure", "-G", ok=False)
+            self.run_cli("measure", "-s", "0", ok=False)
+            self.run_cli("measure", "-s", "1", ok=False)
 
     def test_three_channel_interleave(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -16,7 +16,8 @@ This code is based on [DRAMA](https://github.com/isec-tugraz/drama) and includes
   normalization (`hole` / `offset`) for power-of-two linear regions, with
   optional timing-outlier tolerance.
 - Added multi-level DRAM hierarchy recovery (bank groups, sub-channels, and
-  memory controllers) and a `row_size` detector.
+  memory controllers), automatic memory-type / expected-bank-count detection
+  (SPD, SMBIOS/DMI, EDAC), and a `row_size` detector.
 - Additional changes for improved functionality, usability, reliability, and portability.
 
 To see all changes, run:
@@ -51,17 +52,20 @@ measurements.
 Measure DRAM bank functions and save them to `map.txt`:
 
 ```
-./measure [-A] [-R <physical start:end>] [-I <file|dir>] [-P <map file>] [-b <start bit>] [-e <end bit>] [-c <cpu core>] [-r <scale factor>] [-m <memory size in MB>] [-g <memory size in GB>] [-i <outer loops>] [-j <inner loops>] [-s <expected sets>] [-q <sets for early quit>] [-t <threshold cycles>] [-T <val tolerance>] [-v <verbosity>] [-f <output file>] [-n <max noise pct>] [-L] [-V] [-D] [-G]
+./measure [-A] [-R <physical start:end>] [-I <file|dir>] [-P <map file>] [-b <start bit>] [-e <end bit>] [-c <cpu core>] [-r <scale factor>] [-m <memory size in MB>] [-g <memory size in GB>] [-i <outer loops>] [-j <inner loops>] [-k <samples per set>] [-s <expected sets>] [-q <sets for early quit>] [-t <threshold cycles>] [-T <val tolerance>] [-v <verbosity>] [-f <output file>] [-n <max noise pct>] [-L] [-V] [-D] [-H] [-M]
 ```
 
 Notes:
 - `-s`: expected sets = sum of ranks × banks over installed DIMMs
   (e.g., two 4GB single-rank DIMMs plus one 8GB dual-rank DIMM, each with
-  eight banks per rank: 8 + 8 + 16 = 32).
+  eight banks per rank: 8 + 8 + 16 = 32). When omitted, `measure`
+  auto-detects the memory type and expected bank count from Linux SPD EEPROMs,
+  SMBIOS/DMI tables, or EDAC sysfs (falling back to 16 if unavailable).
 - `-m`/`-g`: memory to map. (e.g., `-m 1024` or `-g 1` for 1024MB or 1GB, respectively).
 - `-c`: pin to a CPU core (you can also use `taskset`).
 - `-r`: timing scale factor (advanced tuning).
 - `-i`/`-j`: outer/inner loop counts; ARM64 may benefit from a higher `-j`.
+- `-k`: target number of addresses to sample per set (default: `125`).
 - `-t`: timing threshold (cycles) to override auto gap detection.
 - `-T`: validation tolerance in cycles below threshold (`0` for strict
   `timing >= threshold`; default: auto `max(1, threshold / 50)` ≈ 2%).
@@ -89,7 +93,11 @@ Notes:
 - `-L`: disable same-L1D-set filtering (enabled by default).
 - `-V`: disable validation of discovered set members (enabled by default).
 - `-D`: disable duplicate base-address checking across found sets.
-- `-G`: disable bank-group / sub-channel / channel hierarchy detection.
+- `-H`: disable bank-group / sub-channel / channel hierarchy detection at the
+  end of `measure` (enabled by default; can also be run standalone via
+  `-P <map_file>`).
+- `-M`: auto-detect system memory type and expected bank count, print a
+  per-device summary, and exit.
 
 When enabled, the same-L1D-set filter derives its address mask from the
 selected CPU's L1 data (or unified) cache line size and number of sets in Linux
@@ -101,8 +109,11 @@ filter.
 ### Outputs
 
 - `setN.txt`: physical addresses of each discovered same-bank set.
-- `map.txt`: one line per XOR function with the physical address bit indices.
-  With `-A` or `-R`, functions are grouped under inclusive physical range headers.
+- `map.txt`: one line per XOR function with the physical address bit indices
+  (grouped under `# Bank-within-BG`, `# BG-within-subchannel`,
+  `# Subchannel-within-channel`, and `# Channel / memory controller` section
+  comments when hierarchy detection succeeds). With `-A` or `-R`, functions are
+  grouped under inclusive physical range headers.
 
 ### Example
 
@@ -319,8 +330,7 @@ PCI/MMIO holes and base offsets, N-way modulo channel interleaving, and
 single-bit or multi-bit linear XOR selectors; arbitrary nonlinear selectors and
 excessively noisy or mislabeled timing sets may prevent recovery. The map is
 validated against supplied samples, so sufficient address diversity and coverage
-remain necessary. The standalone Python `gf2_bank_solver.py` remains a
-uniform-mapping solver; use `measure -A -I` for asymmetric offline recovery.
+remain necessary.
 
 ## Citation
 

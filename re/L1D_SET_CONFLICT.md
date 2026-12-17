@@ -71,7 +71,7 @@ $$
 
 Because consecutive same-L1D-set lines are 16 KiB apart, `Contiguous same-row` collapses from `1 KiB` to `64 B`.
 
-**3. Stage 2b (misclassifying L1D conflicts as "row hits"):** Fixing L1D set bits `[13:6]` leaves 7 varying bits `{14..20}` inside the 2 MiB window. Projecting TX2's 5 intra-window DRAM bank XOR functions ([map.txt](map.txt#L2-L6)) onto `{14..20}` retains full GF(2) rank 5 ($`2^5 = 32`$ banks), so exactly:
+**3. Stage 2b (misclassifying L1D conflicts as "row hits"):** Fixing L1D set bits `[13:6]` leaves 7 varying bits `{14..20}` inside the 2 MiB window. Projecting TX2's 5 intra-window DRAM bank XOR functions ([Found-DRAM-BankMap.md](../Found-DRAM-BankMap.md#L114-L118)) onto `{14..20}` retains full GF(2) rank 5 ($`2^5 = 32`$ banks), so exactly:
 
 $$
 \frac{128}{32} = 4\text{ lines}
@@ -115,11 +115,11 @@ If sysfs geometry is unavailable or non-power-of-two, the filter gracefully disa
 
 ### 3.2 Filtering in `measure.cpp`
 
-`measure.cpp` initializes `l1d_set_mask` in `init_l1d_set_mask()` ([measure.cpp](measure.cpp#L723-L769)) and applies `same_l1d_set(pa1, pa2)` at all three pairwise timing sites:
+`measure.cpp` initializes `l1d_set_mask` in `init_l1d_set_mask()` ([measure.cpp](measure.cpp#L1529-L1570)) and applies `same_l1d_set(pa1, pa2)` at all three pairwise timing sites:
 
-1. **Same-bank set discovery ([measure.cpp](measure.cpp#L1231-L1235)):** When scanning `addr_pool` against `base`, any candidate sharing `base`'s L1D set is skipped and **left in `addr_pool`** so it can still be discovered later by another base in a different L1D set.
-2. **Duplicate-base verification ([measure.cpp](measure.cpp#L1166-L1187)):** When checking whether a freshly picked `base` belongs to an already-discovered set `sets[s]`, up to 3 candidate members of `sets[s]` are tested, skipping any member with `same_l1d_set(base_phys, cand.second)` (falling back to index 0 only if all 3 collide).
-3. **Inter-bank hierarchy probing ([measure.cpp](measure.cpp#L387-L396)):** In `probe_bank_groups()`, for each bank pair `(a, b)`, `measure_banks()` scans `live_sets[b]` to select a partner address with `!same_l1d_set(sa[ia].second, sb[ib].second)` before measuring `getTimingUnscaled()`.
+1. **Same-bank set discovery ([measure.cpp](measure.cpp#L2095-L2099)):** When scanning `addr_pool` against `base`, any candidate sharing `base`'s L1D set is skipped and **left in `addr_pool`** so it can still be discovered later by another base in a different L1D set.
+2. **Duplicate-base verification ([measure.cpp](measure.cpp#L2022-L2051)):** When checking whether a freshly picked `base` belongs to an already-discovered set `sets[s]`, up to 3 candidate members of `sets[s]` are tested, skipping any member with `same_l1d_set(base_phys, cand.second)` (falling back to index 0 only if all 3 collide).
+3. **Inter-bank hierarchy probing ([measure.cpp](measure.cpp#L383-L406)):** In `probe_bank_groups()`, for each bank pair `(a, b)`, `measure_banks()` scans `live_sets[b]` to select a partner address with `!same_l1d_set(sa[ia].second, sb[ib].second)` before measuring `getTimingUnscaled()`.
 
 ### 3.3 Zero-Drop Filtering in `row_size.cpp`
 
@@ -159,7 +159,7 @@ All measurements below were collected on NVIDIA Jetson TX2 (`devboard-tx2`, 64 M
 
 **Result:** With L1D-set filtering enabled, unprivileged standalone `./row_size` (no `sudo`, no `map.txt`) matches the map-guided ground truth **to the exact single cache line** (`64` hits, `960` conflicts, `1024` same-bank lines, `1 KiB` contiguous run, `~32.0` intra-window banks across all 3/3 trials).
 
-*(Note: Jetson TX2's 4 × `K4F6E304HB-MGCJ` LPDDR4 packages have 2 KiB pages per 16-bit sub-channel—1,024 columns × 2 B per JESD209-4—so paired 32-bit BL16 lockstep channels yield a `2 × 2 KiB = 4 KiB` effective row size. Only 32 of the 64 logical banks appear inside a single 2 MiB window because the rank function `31 32` in [map.txt](map.txt#L1) is constant across bits `0..20`.)*
+*(Note: Jetson TX2's 4 × `K4F6E304HB-MGCJ` LPDDR4 packages have 2 KiB pages per 16-bit sub-channel—1,024 columns × 2 B per JESD209-4—so paired 32-bit BL16 lockstep channels yield a `2 × 2 KiB = 4 KiB` effective row size. Only 32 of the 64 logical banks appear inside a single 2 MiB window because the rank function `31 32` in [Found-DRAM-BankMap.md](../Found-DRAM-BankMap.md#L113) is constant across bits `0..20`.)*
 
 ---
 

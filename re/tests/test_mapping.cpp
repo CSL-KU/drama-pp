@@ -1,8 +1,13 @@
 #include "../mapping_solver.h"
 #include "../measure.h"
+#include "../memory_info.h"
 #include <cassert>
+#include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <random>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace drama;
 
@@ -1592,6 +1597,613 @@ int main() {
                 std::vector<uint64_t> rec_sc(rec_b[0].functions.end() - 2, rec_b[0].functions.end());
                 assert(same_gf2_span(rec_sc, {r_sc, r_ch}));
             }
+        }
+
+        // 5. Dual-channel DDR3 (no bank groups, symmetric IMC with zero latency skew):
+        //    5A: 2R DDR3 (32 banks = 2 CH x 16 banks/CH): pairwise same-channel contention
+        //        alone must promote directly to 2 Channels (never mislabel as Bank-group).
+        //    5B: 1R DDR3 (16 banks = 2 CH x 8 banks/CH): pairwise + movntdq channel timings
+        //        must promote cleanly to 2 Channels with zero Bank-groups.
+        //    5C: 1R DDR4 (32 banks = 2 CH x 4 BG x 4 banks) where Pass 1 latched onto
+        //        16-bank channels: Pass 1 promotes to Channel (channel_from_pairwise=true),
+        //        and re-running with Stage-2 intra-channel reads + Pass-1 timings as
+        //        channel_timings recovers both Bank-groups and Channels.
+        {
+            const uint64_t d3_b0 = bits({14, 18});
+            const uint64_t d3_b1 = bits({15, 19});
+            const uint64_t d3_b2 = bits({16, 20});
+            const uint64_t d3_rk = bits({17, 21, 34});
+            const uint64_t d3_ch = bits({7, 8, 9, 12, 13, 18, 19});
+
+            // 5A: 2R dual-channel DDR3 (32 banks, 16 banks/channel)
+            {
+                Region ddr3_2r;
+                ddr3_2r.first = 0x100000000ULL;
+                ddr3_2r.last  = 0x4ffffffffULL;
+                ddr3_2r.functions = {d3_b0, d3_b1, d3_b2, d3_rk, d3_ch};
+                const auto sets32 = samples({ddr3_2r}, 24, 30301);
+                SolverOptions opt;
+                opt.low = 6;
+                opt.high = 35;
+                auto rec32 = recover(sets32, {}, opt);
+                assert(rec32.size() == 1 && rec32[0].functions.size() == 5);
+
+                const size_t N = sets32.size();
+                std::vector<std::vector<double>> pw_t(N, std::vector<double>(N, 0.0));
+                std::mt19937_64 rng(30302);
+                std::normal_distribution<double> noise(0.0, 0.3);
+                for (size_t i = 0; i < N; ++i) {
+                    const uint64_t chi = parity(sets32[i].front() & d3_ch);
+                    for (size_t j = i + 1; j < N; ++j) {
+                        const uint64_t chj = parity(sets32[j].front() & d3_ch);
+                        pw_t[i][j] = pw_t[j][i] = 240.0 + (chi == chj ? 9.8 : 0.0) + noise(rng);
+                    }
+                }
+                const auto hres = recover_hierarchy(sets32, rec32, pw_t);
+                assert(hres.size() == 1);
+                assert(!hres[0].bank_group.found && !hres[0].subchannel_found);
+                assert(hres[0].channel_found && hres[0].channel_from_pairwise && hres[0].channels == 2);
+                assert(rec32[0].bank_group_bits == 0 && rec32[0].subchannel_bits == 0 &&
+                       rec32[0].channel_bits == 1);
+                assert(rec32[0].functions.back() == d3_ch);
+                std::ostringstream out;
+                write_map(out, rec32, false);
+                assert(out.str().find("# Bank-within-channel (4 bits)") != std::string::npos);
+                assert(out.str().find("# Channel / memory controller (1 bit)") != std::string::npos);
+                assert(out.str().find("Bank-group") == std::string::npos);
+            }
+
+            // 5B: 1R dual-channel DDR3 (16 banks, 8 banks/channel)
+            {
+                Region ddr3_1r;
+                ddr3_1r.first = 0x100000000ULL;
+                ddr3_1r.last  = 0x2ffffffffULL;
+                ddr3_1r.functions = {d3_b0, d3_b1, d3_b2, d3_ch};
+                const auto sets16 = samples({ddr3_1r}, 24, 30303);
+                SolverOptions opt;
+                opt.low = 6;
+                opt.high = 32;
+                auto rec16 = recover(sets16, {}, opt);
+                assert(rec16.size() == 1 && rec16[0].functions.size() == 4);
+
+                const size_t N = sets16.size();
+                std::vector<std::vector<double>> pw_t(N, std::vector<double>(N, 0.0));
+                std::vector<std::vector<double>> nt_t(N, std::vector<double>(N, 0.0));
+                std::mt19937_64 rng(30304);
+                std::normal_distribution<double> noise(0.0, 0.3);
+                for (size_t i = 0; i < N; ++i) {
+                    const uint64_t chi = parity(sets16[i].front() & d3_ch);
+                    for (size_t j = i + 1; j < N; ++j) {
+                        const uint64_t chj = parity(sets16[j].front() & d3_ch);
+                        pw_t[i][j] = pw_t[j][i] = 240.0 + (chi == chj ? 9.8 : 0.0) + noise(rng);
+                        nt_t[i][j] = nt_t[j][i] = (chi == chj ? 38.0 : 24.0) + noise(rng);
+                    }
+                }
+                const auto hres = recover_hierarchy(
+                    sets16, rec16, pw_t, BankGroupOptions(), nullptr, nullptr, &nt_t);
+                assert(hres.size() == 1);
+                assert(!hres[0].bank_group.found && !hres[0].subchannel_found);
+                assert(hres[0].channel_found && hres[0].channels == 2);
+                assert(rec16[0].bank_group_bits == 0 && rec16[0].channel_bits == 1);
+                assert(rec16[0].functions.back() == d3_ch);
+            }
+
+            // 5C: Dual-channel DDR4 where Pass 1 latched onto 16-bank channels
+            {
+                Region dual;
+                dual.first = 0x100000000ULL;
+                dual.last  = 0x2ffffffffULL;
+                dual.functions = {ba0, ba1, bg0, bg1, ch0};
+                const auto sets32 = samples({dual}, 24, 30305);
+                SolverOptions opt;
+                opt.low = 6;
+                opt.high = 32;
+                auto rec32 = recover(sets32, {}, opt);
+
+                const size_t N = sets32.size();
+                std::vector<std::vector<double>> pass1_ch(N, std::vector<double>(N, 0.0));
+                std::vector<std::vector<double>> stage2_bg(N, std::vector<double>(N, 0.0));
+                std::mt19937_64 rng(30306);
+                std::normal_distribution<double> noise(0.0, 0.3);
+                for (size_t i = 0; i < N; ++i) {
+                    const uint64_t ai = sets32[i].front();
+                    const uint64_t chi = parity(ai & ch0);
+                    const uint64_t bgi = parity(ai & bg0) | (parity(ai & bg1) << 1);
+                    for (size_t j = i + 1; j < N; ++j) {
+                        const uint64_t aj = sets32[j].front();
+                        const uint64_t chj = parity(aj & ch0);
+                        const uint64_t bgj = parity(aj & bg0) | (parity(aj & bg1) << 1);
+                        pass1_ch[i][j] = pass1_ch[j][i] = 240.0 + (chi == chj ? 10.0 : 0.0) + noise(rng);
+                        if (chi == chj)
+                            stage2_bg[i][j] = stage2_bg[j][i] = (bgi == bgj ? 40.6 : 29.7) + noise(rng);
+                    }
+                }
+                auto rec_p1 = rec32;
+                const auto h_p1 = recover_hierarchy(sets32, rec_p1, pass1_ch);
+                assert(h_p1.size() == 1 && !h_p1[0].bank_group.found &&
+                       h_p1[0].channel_found && h_p1[0].channel_from_pairwise && h_p1[0].channels == 2);
+
+                auto rec_p2 = rec32;
+                const auto h_p2 = recover_hierarchy(
+                    sets32, rec_p2, stage2_bg, BankGroupOptions(), nullptr, nullptr, &pass1_ch);
+                assert(h_p2.size() == 1 && h_p2[0].bank_group.found &&
+                       h_p2[0].bank_group.bank_groups == 8 && h_p2[0].bank_group.banks_per_group == 4 &&
+                       h_p2[0].channel_found && h_p2[0].channels == 2 && !h_p2[0].subchannel_found);
+                assert(rec_p2[0].functions.back() == ch0);
+            }
+        }
+
+        // 6. Symmetric dual-channel DDR4 (Coffee Lake i7-8700K 32-bank layout) where
+        //    a single pairwise matrix exposes L1 (BG) + L2 (Channel) with zero latency
+        //    skew: lone L2 tier must promote to Channel / memory controller, not Subchannel.
+        {
+            const uint64_t cfl_ba0 = bits({16, 19});
+            const uint64_t cfl_ba1 = bits({17, 20});
+            const uint64_t cfl_bg0 = bits({7, 14});
+            const uint64_t cfl_bg1 = bits({15, 18});
+            const uint64_t cfl_ch0 = bits({8, 9, 12, 13, 18, 19});
+            Region cfl;
+            cfl.first = 0x100000000ULL;
+            cfl.last  = 0x8ffffffffULL;
+            cfl.functions = {cfl_ba0, cfl_ba1, cfl_bg0, cfl_bg1, cfl_ch0};
+            const auto sets32 = samples({cfl}, 24, 87001);
+            SolverOptions opt;
+            opt.low = 6;
+            opt.high = 32;
+            auto rec32 = recover(sets32, {}, opt);
+            assert(rec32.size() == 1 && rec32[0].functions.size() == 5);
+
+            const size_t N = sets32.size();
+            std::vector<std::vector<double>> nt_t(N, std::vector<double>(N, 0.0));
+            std::mt19937_64 rng(87002);
+            std::normal_distribution<double> noise(0.0, 0.25);
+            for (size_t i = 0; i < N; ++i) {
+                const uint64_t ai = sets32[i].front();
+                const uint64_t chi = parity(ai & cfl_ch0);
+                const uint64_t bgi = parity(ai & cfl_bg0) | (parity(ai & cfl_bg1) << 1);
+                for (size_t j = i + 1; j < N; ++j) {
+                    const uint64_t aj = sets32[j].front();
+                    const uint64_t chj = parity(aj & cfl_ch0);
+                    const uint64_t bgj = parity(aj & cfl_bg0) | (parity(aj & cfl_bg1) << 1);
+                    double t = 24.0 + noise(rng);
+                    if (chi == chj) t += (bgi == bgj ? 22.0 : 7.0);
+                    nt_t[i][j] = nt_t[j][i] = t;
+                }
+            }
+            const auto hres = recover_hierarchy(sets32, rec32, nt_t);
+            assert(hres.size() == 1);
+            assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 8 &&
+                   hres[0].bank_group.banks_per_group == 4);
+            assert(hres[0].channel_found && hres[0].channel_from_pairwise && hres[0].channels == 2);
+            assert(!hres[0].subchannel_found);
+            assert(rec32[0].bank_group_bits == 3 && rec32[0].subchannel_bits == 0 &&
+                   rec32[0].channel_bits == 1);
+            assert(rec32[0].functions.back() == cfl_ch0);
+
+            std::ostringstream out;
+            write_map(out, rec32, false);
+            assert(out.str().find("# BG-within-channel (2 bits)") != std::string::npos);
+            assert(out.str().find("# Channel / memory controller (1 bit)") != std::string::npos);
+            assert(out.str().find("Subchannel") == std::string::npos);
+        }
+
+        // 7. 3-channel interleaved DDR5 (96 banks = 3 interleaved channels x 2 subchannels
+        //    x 4 BGs x 4 banks): because interleave already encodes the 3 channels, L2
+        //    must stay Subchannel and must NOT be promoted to Channel.
+        {
+            const uint64_t i_ba0 = bits({18, 22});
+            const uint64_t i_ba1 = bits({19, 23});
+            const uint64_t i_bg0 = bits({6, 20});
+            const uint64_t i_bg1 = bits({17, 21});
+            const uint64_t i_sc0 = bits({15, 24});
+            Region ddr5_3ch;
+            ddr5_3ch.first = 0x100000000ULL;
+            ddr5_3ch.last  = 0x4ffffffffULL;
+            ddr5_3ch.interleave = Interleave(3, 6, 0);
+            ddr5_3ch.functions = {i_ba0, i_ba1, i_bg0, i_bg1, i_sc0};
+            const auto sets96 = samples({ddr5_3ch}, 24, 35001);
+            SolverOptions opt;
+            opt.low = 6;
+            opt.high = 32;
+            auto rec96 = recover(sets96, {}, opt);
+            assert(rec96.size() == 1 && rec96[0].interleave.ways == 3 &&
+                   rec96[0].functions.size() == 5);
+
+            const size_t N = sets96.size();
+            std::vector<std::vector<double>> t96(N, std::vector<double>(N, 0.0));
+            std::mt19937_64 rng(35002);
+            std::normal_distribution<double> noise(0.0, 0.25);
+            for (size_t i = 0; i < N; ++i) {
+                const uint64_t ai = sets96[i].front();
+                const uint64_t chi = ddr5_3ch.interleave.channel_of(ai);
+                const uint64_t ti = ddr5_3ch.interleave.transform(ai);
+                const uint64_t sci = parity(ti & i_sc0);
+                const uint64_t bgi = parity(ti & i_bg0) | (parity(ti & i_bg1) << 1);
+                for (size_t j = i + 1; j < N; ++j) {
+                    const uint64_t aj = sets96[j].front();
+                    const uint64_t chj = ddr5_3ch.interleave.channel_of(aj);
+                    const uint64_t tj = ddr5_3ch.interleave.transform(aj);
+                    const uint64_t scj = parity(tj & i_sc0);
+                    const uint64_t bgj = parity(tj & i_bg0) | (parity(tj & i_bg1) << 1);
+                    double t = 24.0 + noise(rng);
+                    if (chi == chj) {
+                        if (sci == scj && bgi == bgj) t += 22.0;
+                        else if (sci == scj) t += 7.0;
+                    }
+                    t96[i][j] = t96[j][i] = t;
+                }
+            }
+            const auto hres = recover_hierarchy(sets96, rec96, t96);
+            assert(hres.size() == 1);
+            assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 24 &&
+                   hres[0].bank_group.banks_per_group == 4);
+            assert(hres[0].subchannel_found && hres[0].subchannels == 6 &&
+                   hres[0].groups_per_subchannel == 4);
+            assert(!hres[0].channel_found);
+            assert(rec96[0].bank_group_bits == 3 && rec96[0].subchannel_bits == 1 &&
+                   rec96[0].channel_bits == 0);
+            assert(rec96[0].has_channels() && rec96[0].channel_count() == 3);
+            assert(rec96[0].has_subchannels() && rec96[0].subchannel_count() == 6);
+
+            std::ostringstream out;
+            write_map(out, rec96, true);
+            assert(out.str().find("# BG-within-subchannel (2 bits)") != std::string::npos);
+            assert(out.str().find("# Subchannel (1 bit)") != std::string::npos);
+        }
+    }
+
+    // Memory type & expected bank count auto-detection tests.
+    {
+        auto push_le16 = [](std::vector<uint8_t>& b, uint16_t v) {
+            b.push_back(static_cast<uint8_t>(v & 0xFFu));
+            b.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        };
+        auto push_le32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+        };
+        auto push_le64 = [](std::vector<uint8_t>& b, uint64_t v) {
+            for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+        };
+        auto append_type16 = [&](std::vector<uint8_t>& tbl, uint16_t handle, uint8_t use) {
+            tbl.push_back(16);
+            tbl.push_back(23);
+            push_le16(tbl, handle);
+            tbl.push_back(0x03); // Location: System Board
+            tbl.push_back(use);  // Use: 0x03 = System Memory
+            for (int i = 6; i < 23; ++i) tbl.push_back(0);
+            tbl.push_back(0);
+            tbl.push_back(0);
+        };
+        auto append_type17 = [&](std::vector<uint8_t>& tbl, uint16_t handle, uint16_t array_handle,
+                                 uint16_t total_w, uint16_t data_w, uint64_t size_mib,
+                                 uint8_t mem_type, uint8_t ranks,
+                                 const std::string& locator, const std::string& part,
+                                 uint64_t vol_size = UINT64_MAX, uint64_t nv_size = UINT64_MAX) {
+            const bool extended_hdr = (vol_size != UINT64_MAX || nv_size != UINT64_MAX);
+            const uint8_t slen = extended_hdr ? 0x44 : 0x28;
+            const size_t start = tbl.size();
+            tbl.resize(start + slen, 0);
+            tbl[start + 0] = 17;
+            tbl[start + 1] = slen;
+            tbl[start + 2] = static_cast<uint8_t>(handle & 0xFFu);
+            tbl[start + 3] = static_cast<uint8_t>(handle >> 8);
+            tbl[start + 4] = static_cast<uint8_t>(array_handle & 0xFFu);
+            tbl[start + 5] = static_cast<uint8_t>(array_handle >> 8);
+            tbl[start + 8] = static_cast<uint8_t>(total_w & 0xFFu);
+            tbl[start + 9] = static_cast<uint8_t>(total_w >> 8);
+            tbl[start + 10] = static_cast<uint8_t>(data_w & 0xFFu);
+            tbl[start + 11] = static_cast<uint8_t>(data_w >> 8);
+            if (size_mib >= 0x7FFFULL) {
+                tbl[start + 12] = 0xFF;
+                tbl[start + 13] = 0x7F;
+                tbl[start + 0x1C] = static_cast<uint8_t>(size_mib & 0xFFu);
+                tbl[start + 0x1D] = static_cast<uint8_t>((size_mib >> 8) & 0xFFu);
+                tbl[start + 0x1E] = static_cast<uint8_t>((size_mib >> 16) & 0xFFu);
+                tbl[start + 0x1F] = static_cast<uint8_t>((size_mib >> 24) & 0xFFu);
+            } else {
+                tbl[start + 12] = static_cast<uint8_t>(size_mib & 0xFFu);
+                tbl[start + 13] = static_cast<uint8_t>(size_mib >> 8);
+            }
+            tbl[start + 0x0E] = 0x09; // DIMM
+            tbl[start + 0x12] = mem_type;
+            tbl[start + 0x1B] = ranks & 0x0Fu;
+            if (extended_hdr) {
+                for (int i = 0; i < 8; ++i) {
+                    tbl[start + 0x34 + i] = static_cast<uint8_t>((vol_size >> (8 * i)) & 0xFFu);
+                    tbl[start + 0x3C + i] = static_cast<uint8_t>((nv_size >> (8 * i)) & 0xFFu);
+                }
+            }
+            uint8_t next_str = 1;
+            std::vector<std::string> strs;
+            if (!locator.empty()) { tbl[start + 0x10] = next_str++; strs.push_back(locator); }
+            if (!part.empty()) { tbl[start + 0x1A] = next_str++; strs.push_back(part); }
+            if (strs.empty()) {
+                tbl.push_back(0);
+                tbl.push_back(0);
+            } else {
+                for (size_t i = 0; i < strs.size(); ++i) {
+                    tbl.insert(tbl.end(), strs[i].begin(), strs[i].end());
+                    tbl.push_back(0);
+                }
+                tbl.push_back(0);
+            }
+        };
+        auto append_type127 = [&](std::vector<uint8_t>& tbl) {
+            tbl.push_back(127);
+            tbl.push_back(4);
+            push_le16(tbl, 0xFEFF);
+            tbl.push_back(0);
+            tbl.push_back(0);
+        };
+        (void)push_le32;
+        (void)push_le64;
+
+        // 1. 2x 16 GiB 1R DDR4 + 2 empty slots (matches log.txt -> 32 exact banks).
+        {
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x003A, 0x03);
+            append_type17(dmi, 0x003B, 0x003A, 64, 64, 16384, 0x1A, 1, "ChannelA-DIMM0", "CP16G4DFRA32A.C8FF");
+            append_type17(dmi, 0x003C, 0x003A, 0xFFFF, 0xFFFF, 0, 0x02, 0, "ChannelA-DIMM1", "");
+            append_type17(dmi, 0x003D, 0x003A, 64, 64, 16384, 0x1A, 1, "ChannelB-DIMM0", "CP16G4DFRA32A.C8FF");
+            append_type17(dmi, 0x003E, 0x003A, 0xFFFF, 0xFFFF, 0, 0x02, 0, "ChannelB-DIMM1", "");
+            append_type127(dmi);
+
+            const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
+            assert(info.memory_type == MemoryType::DDR4);
+            assert(info.devices.size() == 2);
+            assert(info.total_banks == 32);
+            assert(info.exact);
+            assert(format_memory_summary(info).find("DDR4") != std::string::npos);
+            assert(format_memory_summary(info).find("32 expected banks") != std::string::npos);
+        }
+
+        // 2. Asymmetric DDR4 (16 GiB 1R + 32 GiB 2R via Extended Size 0x7FFF) + ignored Video RAM & Optane.
+        {
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x0010, 0x03); // System Memory
+            append_type16(dmi, 0x0020, 0x05); // Video Memory (must ignore)
+            append_type17(dmi, 0x0011, 0x0010, 72, 64, 16384, 0x1A, 1, "DIMM_A1", "");
+            append_type17(dmi, 0x0012, 0x0010, 72, 64, 32768, 0x1A, 2, "DIMM_B1", "");
+            append_type17(dmi, 0x0013, 0x0010, 72, 64, 131072, 0x1A, 2, "PMEM_0", "", 0, 131072ULL << 20);
+            append_type17(dmi, 0x0021, 0x0020, 64, 64, 8192, 0x1A, 1, "VRAM_0", "");
+            append_type127(dmi);
+
+            const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
+            assert(info.memory_type == MemoryType::DDR4);
+            assert(info.devices.size() == 2);
+            assert(info.devices[1].size_mib == 32768);
+            assert(info.total_banks == 48); // 16 + 32
+        }
+
+        // 3. DDR4 8 GiB 1Rx16 SODIMM recognized via part number hint -> 8 banks/DIMM.
+        {
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x0010, 0x03);
+            append_type17(dmi, 0x0011, 0x0010, 64, 64, 8192, 0x1A, 0, "SODIMM0", "OEM-8GB-1Rx16-3200");
+            append_type127(dmi);
+
+            const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
+            assert(info.memory_type == MemoryType::DDR4);
+            assert(info.devices.size() == 1);
+            assert(info.devices[0].ranks == 1);
+            assert(info.devices[0].device_width == 16);
+            assert(info.total_banks == 8);
+            assert(info.exact);
+        }
+
+        // 4. DDR5 configurations: 2x16GB 1R (128), 2x32GB 2R (256), 2x8GB 1R (64), split 32-bit entries (128).
+        {
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x0010, 0x03);
+            append_type17(dmi, 0x0011, 0x0010, 64, 64, 16384, 0x22, 1, "DIMM_A1", "");
+            append_type17(dmi, 0x0012, 0x0010, 64, 64, 16384, 0x22, 1, "DIMM_B1", "");
+            append_type127(dmi);
+            const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
+            assert(info.memory_type == MemoryType::DDR5 && info.total_banks == 128);
+        }
+        {
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x0010, 0x03);
+            append_type17(dmi, 0x0011, 0x0010, 80, 64, 32768, 0x22, 2, "DIMM_A1", "");
+            append_type17(dmi, 0x0012, 0x0010, 80, 64, 32768, 0x22, 2, "DIMM_B1", "");
+            append_type127(dmi);
+            const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
+            assert(info.memory_type == MemoryType::DDR5 && info.total_banks == 256);
+        }
+        {
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x0010, 0x03);
+            append_type17(dmi, 0x0011, 0x0010, 64, 64, 8192, 0x22, 1, "SODIMM_A", "");
+            append_type17(dmi, 0x0012, 0x0010, 64, 64, 8192, 0x22, 1, "SODIMM_B", "");
+            append_type127(dmi);
+            const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
+            assert(info.memory_type == MemoryType::DDR5 && info.total_banks == 64 && info.exact);
+        }
+        {
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x0010, 0x03);
+            for (int i = 0; i < 4; ++i) {
+                append_type17(dmi, static_cast<uint16_t>(0x11 + i), 0x0010, 32, 32, 8192, 0x22, 1,
+                              "SUBCH_" + std::to_string(i), "");
+            }
+            append_type127(dmi);
+            const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
+            assert(info.memory_type == MemoryType::DDR5 && info.total_banks == 128);
+        }
+
+        // 5. LPDDR5 (Jetson Orin Nano 128-bit -> 128 banks) and LPDDR4 (64-bit -> 32 banks).
+        {
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x0010, 0x03);
+            append_type17(dmi, 0x0011, 0x0010, 128, 128, 8192, 0x23, 1, "LPDDR5-0", "");
+            append_type127(dmi);
+            const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
+            assert(info.memory_type == MemoryType::LPDDR5 && info.total_banks == 128 && info.exact);
+        }
+        {
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x0010, 0x03);
+            append_type17(dmi, 0x0011, 0x0010, 64, 64, 4096, 0x1E, 1, "LPDDR4-0", "");
+            append_type127(dmi);
+            const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
+            assert(info.memory_type == MemoryType::LPDDR4 && info.total_banks == 32 && info.exact);
+        }
+
+        // 6. SPD EEPROM parsing (DDR5 1Rx8, DDR5 1Rx16, DDR5 asym, DDR5 3DS, DDR4 1Rx16, DDR3 2Rx8).
+        {
+            std::vector<uint8_t> spd5(560, 0);
+            spd5[2] = 0x12; // DDR5
+            spd5[4] = 0x04; // 16Gb monolithic
+            spd5[6] = 1 << 5; // x8
+            spd5[7] = (3 << 5) | 2; // 8 BGs x 4 banks = 32
+            spd5[234] = 0 << 3; // 1R symmetrical
+            spd5[235] = (1 << 5) | 2; // 2 subchannels x 32-bit
+            MemoryDeviceInfo dev;
+            assert(parse_spd_eeprom(spd5.data(), spd5.size(), "0-0050", dev));
+            assert(dev.type == MemoryType::DDR5 && dev.size_mib == 16384 &&
+                   dev.expected_banks == 64 && dev.bank_count_exact);
+
+            // Switch to 1Rx16 (4 BGs x 4 banks = 16 -> 32 banks total, 8 GiB).
+            spd5[6] = 2 << 5; // x16
+            spd5[7] = (2 << 5) | 2; // 4 BGs x 4 banks = 16
+            assert(parse_spd_eeprom(spd5.data(), spd5.size(), "0-0050", dev));
+            assert(dev.size_mib == 8192 && dev.expected_banks == 32 && dev.device_width == 16);
+
+            // Asymmetrical 2R DDR5: rank0=32 banks/subch, rank1=16 banks/subch -> 2*(32+16)=96.
+            spd5[6] = 1 << 5;
+            spd5[7] = (3 << 5) | 2;
+            spd5[8] = 0x04;
+            spd5[10] = 2 << 5;
+            spd5[11] = (2 << 5) | 2;
+            spd5[234] = (1 << 6) | (1 << 3); // asym, 2R
+            assert(parse_spd_eeprom(spd5.data(), spd5.size(), "0-0050", dev));
+            assert(dev.expected_banks == 96);
+
+            // 2H 3DS 2R DDR5: 2 subch * 2R * 2H * 32 = 256 banks.
+            spd5[4] = (2 << 5) | 0x04; // 2H 3DS, 16Gb
+            spd5[234] = (1 << 3); // symmetrical, 2R
+            assert(parse_spd_eeprom(spd5.data(), spd5.size(), "0-0050", dev));
+            assert(dev.logical_ranks_per_pkg == 2 && dev.expected_banks == 256);
+
+            // DDR4 8 GiB 1Rx16 (2 BGs x 4 banks = 8 banks).
+            std::vector<uint8_t> spd4(360, 0);
+            spd4[2] = 0x0C; // DDR4
+            spd4[4] = (1 << 6) | (0 << 4) | 6; // 2 BGs, 4 banks/BG, 16Gb die
+            spd4[12] = (0 << 3) | 2; // 1R, x16
+            spd4[13] = 3; // 64-bit
+            assert(parse_spd_eeprom(spd4.data(), spd4.size(), "0-0050", dev));
+            assert(dev.type == MemoryType::DDR4 && dev.size_mib == 8192 &&
+                   dev.expected_banks == 8 && dev.bank_count_exact);
+
+            // DDR3 8 GiB 2Rx8 (8 banks/rank -> 16 banks).
+            std::vector<uint8_t> spd3(256, 0);
+            spd3[2] = 0x0B; // DDR3
+            spd3[4] = (0 << 4) | 4; // 8 banks, 4Gb die
+            spd3[7] = (1 << 3) | 1; // 2R, x8
+            spd3[8] = 3; // 64-bit
+            assert(parse_spd_eeprom(spd3.data(), spd3.size(), "0-0050", dev));
+            assert(dev.type == MemoryType::DDR3 && dev.size_mib == 8192 &&
+                   dev.expected_banks == 16 && dev.bank_count_exact);
+        }
+
+        // 7. End-to-end filesystem source arbitration: SMBIOS+EDAC x16 enrichment & SPD precedence.
+        {
+            char tmpl[] = "/tmp/drama_memtest_XXXXXX";
+            char* tmpdir = mkdtemp(tmpl);
+            assert(tmpdir != nullptr);
+            const std::string root(tmpdir);
+            auto mkd = [](const std::string& p) { assert(mkdir(p.c_str(), 0700) == 0); };
+            auto write_bin = [](const std::string& p, const std::vector<uint8_t>& b) {
+                std::ofstream f(p.c_str(), std::ios::binary);
+                assert(f.good());
+                f.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+            };
+            auto write_txt = [](const std::string& p, const std::string& s) {
+                std::ofstream f(p.c_str());
+                assert(f.good());
+                f << s;
+            };
+
+            // SMBIOS reports 2x 8 GiB 1R DDR4 (unknown width -> assumed 32 banks).
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x0010, 0x03);
+            append_type17(dmi, 0x0011, 0x0010, 64, 64, 8192, 0x1A, 1, "DIMM0", "");
+            append_type17(dmi, 0x0012, 0x0010, 64, 64, 8192, 0x1A, 1, "DIMM1", "");
+            append_type127(dmi);
+            write_bin(root + "/DMI", dmi);
+
+            // EDAC reveals both DIMMs are x16 -> SMBIOS+EDAC should refine to 16 exact banks!
+            mkd(root + "/edac");
+            mkd(root + "/edac/mc0");
+            mkd(root + "/edac/mc0/dimm0");
+            mkd(root + "/edac/mc0/dimm1");
+            write_txt(root + "/edac/mc0/dimm0/size", "8192\n");
+            write_txt(root + "/edac/mc0/dimm0/dimm_mem_type", "Unbuffered-DDR4\n");
+            write_txt(root + "/edac/mc0/dimm0/dimm_dev_type", "x16\n");
+            write_txt(root + "/edac/mc0/dimm1/size", "8192\n");
+            write_txt(root + "/edac/mc0/dimm1/dimm_mem_type", "Unbuffered-DDR4\n");
+            write_txt(root + "/edac/mc0/dimm1/dimm_dev_type", "x16\n");
+
+            MemoryDetectPaths paths;
+            paths.smbios_dmi_path = root + "/DMI";
+            paths.spd_driver_dirs = {root + "/spd"};
+            paths.edac_mc_dir = root + "/edac";
+
+            const auto enriched = detect_system_memory(paths);
+            assert(enriched.source == "SMBIOS+EDAC");
+            assert(enriched.memory_type == MemoryType::DDR4);
+            assert(enriched.total_banks == 16);
+            assert(enriched.exact);
+
+            // Partial SPD (only 1 of 2 DIMMs) must NOT drop the 2nd DIMM.
+            mkd(root + "/spd");
+            mkd(root + "/spd/0-0050");
+            std::vector<uint8_t> spd4(360, 0);
+            spd4[2] = 0x0C;
+            spd4[4] = (1 << 6) | 6; // x16, 8 banks
+            spd4[12] = 2; // 1Rx16
+            spd4[13] = 3; // 64-bit
+            write_bin(root + "/spd/0-0050/eeprom", spd4);
+
+            const auto partial = detect_system_memory(paths);
+            assert(partial.source == "SMBIOS+EDAC");
+            assert(partial.total_banks == 16);
+            assert(!partial.warnings.empty());
+
+            // Full SPD (2 of 2 DIMMs) takes precedence with source == "SPD".
+            mkd(root + "/spd/0-0052");
+            write_bin(root + "/spd/0-0052/eeprom", spd4);
+            const auto full_spd = detect_system_memory(paths);
+            assert(full_spd.source == "SPD");
+            assert(full_spd.total_banks == 16);
+            assert(full_spd.exact);
+
+            // EDAC-only fallback when DMI & SPD are absent.
+            paths.smbios_dmi_path = root + "/missing_DMI";
+            paths.spd_driver_dirs = {root + "/missing_spd"};
+            const auto edac_only = detect_system_memory(paths);
+            assert(edac_only.source == "EDAC");
+            assert(edac_only.memory_type == MemoryType::DDR4);
+            assert(edac_only.total_banks == 16);
+
+            // Clean up temp tree.
+            std::remove((root + "/spd/0-0050/eeprom").c_str());
+            std::remove((root + "/spd/0-0052/eeprom").c_str());
+            rmdir((root + "/spd/0-0050").c_str());
+            rmdir((root + "/spd/0-0052").c_str());
+            rmdir((root + "/spd").c_str());
+            std::remove((root + "/edac/mc0/dimm0/size").c_str());
+            std::remove((root + "/edac/mc0/dimm0/dimm_mem_type").c_str());
+            std::remove((root + "/edac/mc0/dimm0/dimm_dev_type").c_str());
+            std::remove((root + "/edac/mc0/dimm1/size").c_str());
+            std::remove((root + "/edac/mc0/dimm1/dimm_mem_type").c_str());
+            std::remove((root + "/edac/mc0/dimm1/dimm_dev_type").c_str());
+            rmdir((root + "/edac/mc0/dimm0").c_str());
+            rmdir((root + "/edac/mc0/dimm1").c_str());
+            rmdir((root + "/edac/mc0").c_str());
+            rmdir((root + "/edac").c_str());
+            std::remove((root + "/DMI").c_str());
+            rmdir(root.c_str());
         }
     }
 

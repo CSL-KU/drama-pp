@@ -30,6 +30,7 @@
 #endif
 #include "measure.h"
 #include "mapping_solver.h"
+#include "memory_info.h"
 
 
 // ------------ global settings ----------------
@@ -1275,6 +1276,21 @@ static std::vector<drama::HierarchyResult> run_hierarchy_recovery(
                             known_ch_masks[r].assign(
                                 ch_only.nested_functions.end() - static_cast<std::ptrdiff_t>(ch_only.channel_bits),
                                 ch_only.nested_functions.end());
+                            // If Pass 1's pairwise probe latched onto this same channel
+                            // subspace as bank_group (e.g., 1R dual-channel DDR3 with
+                            // 8 banks/ch), tier promotion will clear bank_group; run
+                            // Stage-2 intra-channel reads to check for real bank groups.
+                            if (hier_results[r].bank_group.found && !hier_results[r].subchannel_found &&
+                                !needs_bg[r] && regions[r].bank_group_bits == known_ch_masks[r].size() &&
+                                regions[r].functions.size() >= regions[r].bank_group_bits) {
+                                std::vector<uint64_t> pass1_bg(
+                                    regions[r].functions.end() -
+                                        static_cast<std::ptrdiff_t>(regions[r].bank_group_bits),
+                                    regions[r].functions.end());
+                                if (drama::same_gf2_span(pass1_bg, known_ch_masks[r])) {
+                                    needs_bg[r] = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -1303,12 +1319,18 @@ static std::vector<drama::HierarchyResult> run_hierarchy_recovery(
                 for (size_t r = 0; r < regions.size(); ++r) {
                     if (!needs_ch[r] && !needs_bg[r]) continue;
                     const auto& eff_bg = nt_is_bg[r] ? nt_timings : (needs_bg[r] ? x86_bg_timings : bg_timings);
-                    const auto* eff_ch = (needs_ch[r] && !nt_is_bg[r]) ? &nt_timings : nullptr;
+                    const auto* eff_ch = (needs_ch[r] && !nt_is_bg[r])
+                                             ? &nt_timings
+                                             : (hier_results[r].channel_from_pairwise ? &bg_timings : nullptr);
                     const auto* eff_lats = (needs_ch[r] && !nt_is_bg[r]) ? nullptr : &bank_lat_vecs;
                     auto res = drama::recover_region_hierarchy(
                         banks, orig_regions[r], eff_bg, drama::BankGroupOptions(),
                         nullptr, eff_lats, eff_ch);
-                    if (hierarchy_tier_count(res) > hierarchy_tier_count(hier_results[r]) &&
+                    const size_t new_tiers = hierarchy_tier_count(res);
+                    const size_t old_tiers = hierarchy_tier_count(hier_results[r]);
+                    const bool promoted_to_channel =
+                        (new_tiers == old_tiers) && res.channel_found && !hier_results[r].channel_found;
+                    if ((new_tiers > old_tiers || promoted_to_channel) &&
                         !res.nested_functions.empty()) {
                         regions[r] = orig_regions[r];
                         regions[r].functions = res.nested_functions;
@@ -1373,7 +1395,7 @@ static size_t report_hierarchy_results(const std::vector<drama::HierarchyResult>
 static int solve_mapping(const drama::BankSets& banks,
                          const std::vector<drama::Region>& ranges, bool automatic,
                          const std::vector<std::vector<addrpair>>* live_sets = nullptr,
-                         bool detect_bank_groups = false) {
+                         bool detect_hierarchy = false) {
     try {
         drama::SolverOptions options;
         options.low = g_start_bit;
@@ -1406,7 +1428,7 @@ static int solve_mapping(const drama::BankSets& banks,
             fprintf(stderr, "Note: strict recovery failed; recovered mapping with %zu/%zu (%.2f%%) "
                             "timing outliers excluded.\n", stats.first, stats.second, pct);
         }
-        if (detect_bank_groups && live_sets && live_sets->size() == banks.size() && banks.size() >= 4) {
+        if (detect_hierarchy && live_sets && live_sets->size() == banks.size() && banks.size() >= 4) {
             const auto hier_results = run_hierarchy_recovery(banks, *live_sets, recovered);
             if (report_hierarchy_results(hier_results) == 0) {
                 printf("DRAM hierarchy timing separation not detected; writing bank mapping only.\n");
@@ -1564,7 +1586,8 @@ void usage()
     printf("  -r <scale_factor>   Scale factor for timing results (default: 1)\n");
     printf("  -i <num_reads_outer> Number of outer loop reads for timing (default: 10)\n");
     printf("  -j <num_reads_inner> Number of inner loop reads for timing (default: 1, use higher for ARM64)\n");
-    printf("  -s <expected_sets>  Expected number of sets to find (default: 16)\n");
+    printf("  -k <target_samples> Target number of addresses to sample per set (default: 125)\n");
+    printf("  -s <expected_sets>  Expected number of sets to find (default: auto-detect, fallback 16)\n");
     printf("  -q <quit_sets>      Quit early after finding this many sets (default: -1, meaning find all expected sets)\n");
     printf("  -t <samebank_threshold> Threshold in cycles to separate same-bank from different-bank timings (default: auto-detect)\n");
     printf("  -T <val_tolerance>  Validation tolerance in cycles below threshold (0=strict, default: auto 2%%, min 1)\n");
@@ -1576,7 +1599,9 @@ void usage()
     printf("  -I <file|dir>       Solve saved same-bank set files or a directory of set*.txt without measuring (repeatable; accepts trailing files/globs)\n");
     printf("  -L                  Disable same-L1D-set filtering\n");
     printf("  -V                  Disable set validation\n");
-    printf("  -G                  Disable bank-group / channel hierarchy detection\n");
+    printf("  -D                  Disable duplicate base-address checking\n");
+    printf("  -H                  Disable bank-group / sub-channel / channel hierarchy detection\n");
+    printf("  -M                  Auto-detect memory type and expected banks, print summary, and exit\n");
     printf("  -P <map_file>       Probe DRAM hierarchy directly using an existing map file\n");
 }
 
@@ -1598,7 +1623,9 @@ int main(int argc, char *argv[]) {
     int validation_tolerance = -1; // -1: auto (2% of threshold, min 1), >=0: cycles below threshold
     bool validate_sets = true;
     bool duplicate_check = true;
-    bool detect_bank_groups = true;
+    bool detect_hierarchy = true;
+    bool detect_memory_only = false;
+    bool user_specified_sets = false;
     bool automatic_regions = false;
     std::vector<drama::Region> physical_ranges;
     std::vector<std::string> input_sets;
@@ -1611,7 +1638,7 @@ int main(int argc, char *argv[]) {
     }
     printf("\n");
 
-    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:T:v:f:n:R:I:P:ALVDGh")) != -1) {
+    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:T:v:f:n:R:I:P:ALVDHMh")) != -1) {
         switch (c) {
         case 'b':
             g_start_bit = atoi(optarg);
@@ -1642,6 +1669,7 @@ int main(int argc, char *argv[]) {
             break;
         case 's':
             expected_sets = atoi(optarg);
+            user_specified_sets = true;
             break;
         case 'q':
             quit_sets = atoi(optarg);
@@ -1700,8 +1728,11 @@ int main(int argc, char *argv[]) {
         case 'D':
             duplicate_check = false;
             break;
-        case 'G':
-            detect_bank_groups = false;
+        case 'H':
+            detect_hierarchy = false;
+            break;
+        case 'M':
+            detect_memory_only = true;
             break;
         case 'h':
             usage();
@@ -1736,11 +1767,43 @@ int main(int argc, char *argv[]) {
             return 1;
         }
     }
+    if (detect_memory_only) {
+        const drama::SystemMemoryInfo mem_info = drama::detect_system_memory();
+        drama::print_memory_info(mem_info);
+        return (!mem_info.devices.empty() &&
+                (mem_info.memory_type != drama::MemoryType::Unknown || mem_info.total_banks > 0))
+                   ? 0
+                   : 1;
+    }
+
     if (!input_sets.empty()) {
         try { return solve_mapping(read_sets(input_sets), physical_ranges, automatic_regions); }
         catch (const std::exception& error) {
             fprintf(stderr, "Cannot load saved sets: %s\n", error.what());
             return 1;
+        }
+    }
+
+    {
+        const drama::SystemMemoryInfo mem_info = drama::detect_system_memory();
+        if (!mem_info.devices.empty()) {
+            printf("Detected memory: %s\n", drama::format_memory_summary(mem_info).c_str());
+        }
+        for (size_t wi = 0; wi < mem_info.warnings.size(); ++wi) {
+            logWarning("%s\n", mem_info.warnings[wi].c_str());
+        }
+        if (probe_map_file.empty()) {
+            if (!user_specified_sets) {
+                if (mem_info.total_banks >= 2 && mem_info.total_banks <= 1048576) {
+                    expected_sets = mem_info.total_banks;
+                } else {
+                    logWarning("Could not auto-detect expected bank count; falling back to default %zu sets (override with -s)\n",
+                               expected_sets);
+                }
+            } else if (mem_info.total_banks > 0 && expected_sets != mem_info.total_banks) {
+                logInfo("Using user-specified -s %zu (auto-detected %zu expected banks)\n",
+                        expected_sets, mem_info.total_banks);
+            }
         }
     }
 
@@ -2227,7 +2290,7 @@ int main(int argc, char *argv[]) {
         banks.push_back(std::move(bank));
     }
     const int result = solve_mapping(banks, physical_ranges, automatic_regions,
-                                     &sets, detect_bank_groups);
+                                     &sets, detect_hierarchy);
     munmap(mapping, mapping_size);
     close(g_pagemap_fd);
     return result;

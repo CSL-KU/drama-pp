@@ -26,7 +26,7 @@ Asymmetric DIMM configurations violate all three assumptions:
 
 ## 2. Multi-Region Map Model (`drama::Region`)
 
-Instead of one flat list of XOR functions, [bank_mapping.h](bank_mapping.h#L71-L185) represents a machine's DRAM map as an ordered list of disjoint **`Region`** objects. Each `Region` specifies:
+Instead of one flat list of XOR functions, [bank_mapping.h](bank_mapping.h#L73-L194) represents a machine's DRAM map as an ordered list of disjoint **`Region`** objects. Each `Region` specifies:
 
 1. **Inclusive physical address bounds** `[first-last]` (always system physical addresses, never allocation offsets).
 2. **Optional address normalization** (`hole START-END` or `offset BYTES`) applied first (`PA -> DA`).
@@ -144,15 +144,15 @@ channel 2
 
 Before solving, live timing collection in `measure.cpp` adapts to asymmetric configurations in three ways:
 
-1. **Arbitrary bank count (`-s`):** `-s` accepts any integer $`\ge 2`$ (e.g., `-s 24`, `-s 32`, `-s 48`, `-s 160`) equal to the total number of physical banks across all installed ranks and channels.
-2. **Relaxed per-set size filtering under `-A` / `-R` ([measure.cpp](measure.cpp#L1332-L1341)):** On uniform systems, `measure.cpp` rejects candidate sets smaller than `0.1 × expected_sz` or larger than `2 × expected_sz` to discard bad thresholds. On asymmetric systems, banks on a larger rank or single-channel tail naturally contain far more (or far fewer) addresses than average, so `-A` and `-R` disable the `[0.1×, 2×]` uniformity bounds and only require `new_set.size() >= 8`.
+1. **Arbitrary bank count (`-s`):** `-s` accepts any integer $`\ge 2`$ (e.g., `-s 24`, `-s 32`, `-s 48`, `-s 160`) equal to the total number of physical banks across all installed ranks and channels; when omitted, `measure` auto-detects the per-module sum from SPD/SMBIOS/EDAC ([memory_info.h](memory_info.h)).
+2. **Relaxed per-set size filtering under `-A` / `-R` ([measure.cpp](measure.cpp#L2196-L2205)):** On uniform systems, `measure.cpp` rejects candidate sets smaller than `0.1 × expected_sz` or larger than `2 × expected_sz` to discard bad thresholds. On asymmetric systems, banks on a larger rank or single-channel tail naturally contain far more (or far fewer) addresses than average, so `-A` and `-R` disable the `[0.1×, 2×]` uniformity bounds and only require `new_set.size() >= 8`.
 3. **Explicit range pre-filtering (`-R <start:end>`):** Users who already know physical boundaries (e.g., from `/proc/iomem` or Flex-Mode capacities) can pass multiple non-overlapping `-R` ranges; the address pool only samples addresses inside those ranges and solves each range independently (and can still combine with `-A` to discover further splits inside each range).
 
 ---
 
 ## 4. Automatic Region Discovery Solver ([mapping_solver.h](mapping_solver.h))
 
-When invoked with `-A` (`SolverOptions::automatic = true`), `drama::recover()` runs recursive top-down partitioning in `discover()` ([mapping_solver.h](mapping_solver.h#L1147-L1424)), bounded by `max_depth = 8`, `max_regions = 16`, and `max_nodes = 256`.
+When invoked with `-A` (`SolverOptions::automatic = true`), `drama::recover()` runs recursive top-down partitioning in `discover()` ([mapping_solver.h](mapping_solver.h#L1148-L1428)), bounded by `max_depth = 8`, `max_regions = 16`, and `max_nodes = 256`.
 
 ```mermaid
 flowchart TD
@@ -171,7 +171,7 @@ flowchart TD
 
 ### 4.1 Non-Power-of-Two Asymmetric Interleaving (`try_interleave`, Mode 2)
 
-In [mapping_solver.h](mapping_solver.h#L616-L714), `detect_interleave()` tests $`W \in \lbrace 3, 6, 5, 7, 12 \rbrace`$ and shift $`s \in [\text{low}, \min(\text{high}, 20)]`$. If every bank set has a consistent channel residue $`(\text{PA} \gg s) \bmod W`$:
+In [mapping_solver.h](mapping_solver.h#L553-L716), `try_interleave()` / `detect_interleave()` tests $`W \in \lbrace 3, 6, 5, 7, 12 \rbrace`$ and shift $`s \in [\text{low}, \min(\text{high}, 20)]`$. If every bank set has a consistent channel residue $`(\text{PA} \gg s) \bmod W`$:
 * **Mode 1 (symmetric)** attempts a single shared XOR basis across all $`W`$ channels after trying candidate PCI-hole/TAD offsets.
 * **Mode 2 (asymmetric, `-A`)** activates when channels host different DIMM geometries: it ranks candidate offsets by how many channels fit cleanly, partitions bank sets by their dominant channel $`c \in \lbrace 0, \dots, W-1 \rbrace`$, attaches `channel c` to each child `Region`, and recurses with `discover()`—allowing each channel to recover its own XOR functions, bank count, or even further rank/range sub-splits.
 
@@ -179,13 +179,13 @@ In [mapping_solver.h](mapping_solver.h#L616-L714), `detect_interleave()` tests $
 
 Modern multi-channel controllers (such as Intel Xeon Haswell-EP / Skylake-SP) hash channel selection across multiple physical bits (e.g., `7 ^ 17` or `8 ^ 12 ^ 14 ^ 16 ^ 18 ^ 20 ^ 22 ^ 24 ^ 26`). A single-bit split cannot separate such channels.
 
-`collect_xor_selectors()` ([mapping_solver.h](mapping_solver.h#L897-L1069)) discovers these selectors automatically:
+`collect_xor_selectors()` ([mapping_solver.h](mapping_solver.h#L898-L1069)) discovers these selectors automatically:
 1. Any linear XOR channel hash that separates asymmetric DIMMs is **constant within every bank**, so it lies inside the parent's GF(2) same-bank nullspace (under `-n`, an approximate nullspace is first estimated via 32 RANSAC trials).
 2. The solver computes each nullspace vector's bank-partition signature, quotients out masks that are constant across all banks, simplifies each distinct partition to its minimum-weight mask, and evaluates the resulting multi-bit masks alongside single-bit selectors.
 
 ### 4.3 Data-Driven Physical Range Boundaries
 
-Rather than scanning a fixed coarse grid (such as multiples of 256 MiB), `discover()` ([mapping_solver.h](mapping_solver.h#L1292-L1322)) derives candidate range cuts directly from the sorted observed physical addresses. Between every pair of consecutive addresses $`(a_{i-1}, a_i)`$, it computes the **most aligned power-of-two boundary** separating them (`b = 63 - clz(a_{i-1} ^ a_i)`, `boundary = a_i & (~0ULL << b)`):
+Rather than scanning a fixed coarse grid (such as multiples of 256 MiB), `discover()` ([mapping_solver.h](mapping_solver.h#L1297-L1327)) derives candidate range cuts directly from the sorted observed physical addresses. Between every pair of consecutive addresses $`(a_{i-1}, a_i)`$, it computes the **most aligned power-of-two boundary** separating them (`b = 63 - clz(a_{i-1} ^ a_i)`, `boundary = a_i & (~0ULL << b)`):
 
 $$
 b = 63 - \text{clz}(a_{i-1} \oplus a_i), \qquad \text{boundary} = \left\lfloor \frac{a_i}{2^b} \right\rfloor \cdot 2^b
@@ -198,7 +198,7 @@ $$
 
 A subtle failure mode occurs in **asymmetric 1R + 2R dual-channel** systems (e.g., Ch0 has 2 ranks split at `0x240000000`, Ch1 has 1 rank spanning the full physical range):
 * Splitting at the physical range boundary `0x240000000` *first* achieves zero collisions on both sides, **but** tears all 16 of Ch1's physical banks in half—producing 2 regions × 32 banks = 64 bank IDs instead of the true 48 banks!
-* To prevent this, `discover()` tracks `split.repeated = a.banks + b.banks - parent.banks` and `count_region_fragmentation()` ([mapping_solver.h](mapping_solver.h#L1119-L1135), [L1339-L1420](mapping_solver.h#L1339-L1420)):
+* To prevent this, `discover()` tracks `split.repeated = a.banks + b.banks - parent.banks` and `count_region_fragmentation()` ([mapping_solver.h](mapping_solver.h#L1120-L1136), [L1338-L1424](mapping_solver.h#L1338-L1424)):
   * Whenever the lowest-loss split fragments banks (`repeated > 0`), the solver explicitly adds lossless (`repeated == 0`) splits—such as channel selector bit 8—to the backtracking candidates.
   * Among valid recursive solutions, it selects the one minimizing **bank fragmentation** (breaking ties by fewest regions), stopping immediately once a zero-fragmentation solution (`frag == 0`) is found.
   * In the 1R+2R case, this splits by channel (`selector 0 8` vs `selector 1 8`) first, then splits only Ch0 at `0x240000000`—yielding 3 regions and exactly 48 unfragmented banks.
@@ -207,19 +207,19 @@ A subtle failure mode occurs in **asymmetric 1R + 2R dual-channel** systems (e.g
 
 Under tolerant fallback (`-n 1.0`, the default 1% outlier budget), a single misclustered address from Channel 0 landing in a Channel 1 bank set (or across a range boundary) would otherwise create a 1-element colliding fragment on the wrong side of the split.
 
-`majority_partition_banks()` ([mapping_solver.h](mapping_solver.h#L1073-L1091)) and `majority_partition_range()` ([mapping_solver.h](mapping_solver.h#L1098-L1117)) handle this cleanly:
+`majority_partition_banks()` ([mapping_solver.h](mapping_solver.h#L1074-L1092)) and `majority_partition_range()` ([mapping_solver.h](mapping_solver.h#L1099-L1118)) handle this cleanly:
 * If every bank set lies strictly (> 50%) on one side of a selector or range boundary and total cross-side outlier addresses stay within the budget, each entire bank set is assigned to its majority side before recursing.
-* Finally, `verify_recovered_regions()` ([mapping_solver.h](mapping_solver.h#L468-L547)) re-checks the complete multi-region map against the **unmodified** original timing sets so no outlier is ever hidden or double-counted.
+* Finally, `verify_recovered_regions()` ([mapping_solver.h](mapping_solver.h#L468-L548)) re-checks the complete multi-region map against the **unmodified** original timing sets so no outlier is ever hidden or double-counted.
 
 ### 4.6 Post-Recovery Basis Alignment (`align_region_bases`)
 
-Different regions in an asymmetric map often share the same underlying bank XOR functions, except a smaller region has fewer varying upper address bits. `align_region_bases()` ([mapping_solver.h](mapping_solver.h#L1509-L1582)) projects the richer region's GF(2) basis onto each smaller region's active varying bits; whenever the projected masks span the exact same GF(2) subspace (including any recovered hierarchy tiers), the smaller region adopts the aligned basis for consistent, readable output.
+Different regions in an asymmetric map often share the same underlying bank XOR functions, except a smaller region has fewer varying upper address bits. `align_region_bases()` ([mapping_solver.h](mapping_solver.h#L1515-L1588)) projects the richer region's GF(2) basis onto each smaller region's active varying bits; whenever the projected masks span the exact same GF(2) subspace (including any recovered hierarchy tiers), the smaller region adopts the aligned basis for consistent, readable output.
 
 ---
 
 ## 5. DRAM Hierarchy Recovery on Asymmetric Maps
 
-`recover_hierarchy()` ([mapping_solver.h](mapping_solver.h#L2670-L2696)) runs independently on each recovered `Region`, discovering bank groups, sub-channels, and memory controllers within every region that has enough banks ($`\ge 4`$), and then re-runs `align_region_bases()` so matching tiers stay aligned across regions. `bank_id -g` and `bank_id -H` resolve disjoint hierarchy IDs across all regions automatically.
+`recover_hierarchy()` ([mapping_solver.h](mapping_solver.h#L2954-L2981)) runs independently on each recovered `Region`, discovering bank groups, sub-channels, and memory controllers within every region that has enough banks ($`\ge 4`$), and then re-runs `align_region_bases()` so matching tiers stay aligned across regions. `bank_id -g` and `bank_id -H` resolve disjoint hierarchy IDs across all regions automatically.
 
 ---
 
