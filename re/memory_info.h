@@ -362,14 +362,17 @@ inline void finalize_device_banks(MemoryDeviceInfo& dev, std::vector<std::string
     }
 
     case MemoryType::LPDDR:
-        if (subch == 0) subch = (bus_width >= 32) ? static_cast<uint8_t>(bus_width / 32) : 1;
+        if (subch == 0) subch = (bus_width >= 64) ? static_cast<uint8_t>(bus_width / 64) : 1;
         if (bpsr == 0) bpsr = 4;
         if (bus_width == 0) exact = false;
         break;
 
     case MemoryType::LPDDR2:
     case MemoryType::LPDDR3:
-        if (subch == 0) subch = (bus_width >= 32) ? static_cast<uint8_t>(bus_width / 32) : 1;
+        // LPDDR3 uses fixed BL8 (64-bit x BL8 = 64 B cache line), so a 64-bit
+        // channel gangs two x32 devices in lockstep rather than exposing two
+        // independent 32-bit sub-channels (independent sub-channels begin with LPDDR4).
+        if (subch == 0) subch = (bus_width >= 64) ? static_cast<uint8_t>(bus_width / 64) : 1;
         if (bpsr == 0) bpsr = 8;
         if (bus_width == 0) exact = false;
         break;

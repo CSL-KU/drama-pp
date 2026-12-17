@@ -2031,7 +2031,8 @@ int main() {
             assert(info.memory_type == MemoryType::DDR5 && info.total_banks == 128);
         }
 
-        // 5. LPDDR5 (Jetson Orin Nano 128-bit -> 128 banks) and LPDDR4 (64-bit -> 32 banks).
+        // 5. LPDDR5 (Jetson Orin Nano 128-bit -> 128 banks), LPDDR4 (64-bit -> 32 banks),
+        //    and LPDDR3 (2x 4 GiB 2R 64-bit lockstep BL8 -> 32 banks; 128-bit 2R -> 32; 32-bit 1R -> 8).
         {
             std::vector<uint8_t> dmi;
             append_type16(dmi, 0x0010, 0x03);
@@ -2047,6 +2048,34 @@ int main() {
             append_type127(dmi);
             const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
             assert(info.memory_type == MemoryType::LPDDR4 && info.total_banks == 32 && info.exact);
+        }
+        {
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x0010, 0x03);
+            append_type17(dmi, 0x0011, 0x0010, 64, 64, 4096, 0x1D, 2, "ChannelA-DIMM0", "");
+            append_type17(dmi, 0x0012, 0x0010, 64, 64, 4096, 0x1D, 2, "ChannelB-DIMM0", "");
+            append_type127(dmi);
+            const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
+            assert(info.memory_type == MemoryType::LPDDR3 && info.total_banks == 32 && info.exact);
+            assert(info.devices.size() == 2 && info.devices[0].subchannels == 1 && info.devices[1].subchannels == 1);
+        }
+        {
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x0010, 0x03);
+            append_type17(dmi, 0x0011, 0x0010, 128, 128, 8192, 0x1D, 2, "LPDDR3-ALL", "");
+            append_type127(dmi);
+            const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
+            assert(info.memory_type == MemoryType::LPDDR3 && info.total_banks == 32 && info.exact);
+            assert(info.devices.size() == 1 && info.devices[0].subchannels == 2);
+        }
+        {
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x0010, 0x03);
+            append_type17(dmi, 0x0011, 0x0010, 32, 32, 2048, 0x1D, 1, "LPDDR3-32B", "");
+            append_type127(dmi);
+            const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
+            assert(info.memory_type == MemoryType::LPDDR3 && info.total_banks == 8 && info.exact);
+            assert(info.devices.size() == 1 && info.devices[0].subchannels == 1);
         }
 
         // 6. SPD EEPROM parsing (DDR5 1Rx8, DDR5 1Rx16, DDR5 asym, DDR5 3DS, DDR4 1Rx16, DDR3 2Rx8).
