@@ -1598,7 +1598,7 @@ void usage()
     printf("  -I <file|dir>       Solve saved same-bank set files or a directory of set*.txt without measuring (repeatable; accepts trailing files/globs)\n");
     printf("  -L                  Disable same-L1D-set filtering\n");
     printf("  -V                  Disable set validation\n");
-    printf("  -H                  Enable bank-group / sub-channel / channel hierarchy detection\n");
+    printf("  -H                  Disable bank-group / sub-channel / channel hierarchy detection\n");
     printf("  -M                  Auto-detect memory type and expected banks, print summary, and exit\n");
     printf("  -P <map_file>       Probe DRAM hierarchy directly using an existing map file\n");
 }
@@ -1621,7 +1621,7 @@ int main(int argc, char *argv[]) {
     int validation_tolerance = -1; // -1: auto (2% of threshold, min 1), >=0: cycles below threshold
     bool validate_sets = true;
     bool duplicate_check = true;
-    bool detect_hierarchy = false;
+    bool detect_hierarchy = true;
     bool detect_memory_only = false;
     bool user_specified_sets = false;
     bool automatic_regions = false;
@@ -1727,7 +1727,7 @@ int main(int argc, char *argv[]) {
             duplicate_check = false;
             break;
         case 'H':
-            detect_hierarchy = true;
+            detect_hierarchy = false;
             break;
         case 'M':
             detect_memory_only = true;
