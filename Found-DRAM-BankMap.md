@@ -127,7 +127,7 @@
 
 ## NVIDIA Jetson Orin Nano (Cortex-A78E, LPDDR5, 8GB, 128 banks)
 
-        Inferred full-hierarchy mapping:
+    Inferred full-hierarchy mapping:
 	# Bank-within-BG (2 bits)
 	11 17 19 25 27 28 31
 	9 12 22 23 24 31 33
@@ -147,7 +147,6 @@
 ## NVIDIA Jetson Orin AGX (Cortex-A78E, LPDDR5, 32GB, 512 banks)
 
 	Inferred full-hierarchy mapping:
-
 	# Bank-within-BG (2 bits: m_0..1)
 	11 14 16 20 21 22 33
 	11 12 13 16 19 24 33
