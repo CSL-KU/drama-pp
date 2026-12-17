@@ -30,6 +30,7 @@
 #endif
 #include "measure.h"
 #include "mapping_solver.h"
+#include "memory_info.h"
 
 
 // ------------ global settings ----------------
@@ -1585,7 +1586,7 @@ void usage()
     printf("  -r <scale_factor>   Scale factor for timing results (default: 1)\n");
     printf("  -i <num_reads_outer> Number of outer loop reads for timing (default: 10)\n");
     printf("  -j <num_reads_inner> Number of inner loop reads for timing (default: 1, use higher for ARM64)\n");
-    printf("  -s <expected_sets>  Expected number of sets to find (default: 16)\n");
+    printf("  -s <expected_sets>  Expected number of sets to find (default: auto-detect, fallback 16)\n");
     printf("  -q <quit_sets>      Quit early after finding this many sets (default: -1, meaning find all expected sets)\n");
     printf("  -t <samebank_threshold> Threshold in cycles to separate same-bank from different-bank timings (default: auto-detect)\n");
     printf("  -T <val_tolerance>  Validation tolerance in cycles below threshold (0=strict, default: auto 2%%, min 1)\n");
@@ -1598,6 +1599,7 @@ void usage()
     printf("  -L                  Disable same-L1D-set filtering\n");
     printf("  -V                  Disable set validation\n");
     printf("  -H                  Enable bank-group / sub-channel / channel hierarchy detection\n");
+    printf("  -M                  Auto-detect memory type and expected banks, print summary, and exit\n");
     printf("  -P <map_file>       Probe DRAM hierarchy directly using an existing map file\n");
 }
 
@@ -1620,6 +1622,8 @@ int main(int argc, char *argv[]) {
     bool validate_sets = true;
     bool duplicate_check = true;
     bool detect_hierarchy = false;
+    bool detect_memory_only = false;
+    bool user_specified_sets = false;
     bool automatic_regions = false;
     std::vector<drama::Region> physical_ranges;
     std::vector<std::string> input_sets;
@@ -1632,7 +1636,7 @@ int main(int argc, char *argv[]) {
     }
     printf("\n");
 
-    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:T:v:f:n:R:I:P:ALVDHh")) != -1) {
+    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:T:v:f:n:R:I:P:ALVDHMh")) != -1) {
         switch (c) {
         case 'b':
             g_start_bit = atoi(optarg);
@@ -1663,6 +1667,7 @@ int main(int argc, char *argv[]) {
             break;
         case 's':
             expected_sets = atoi(optarg);
+            user_specified_sets = true;
             break;
         case 'q':
             quit_sets = atoi(optarg);
@@ -1724,6 +1729,9 @@ int main(int argc, char *argv[]) {
         case 'H':
             detect_hierarchy = true;
             break;
+        case 'M':
+            detect_memory_only = true;
+            break;
         case 'h':
             usage();
             exit(0);
@@ -1757,11 +1765,43 @@ int main(int argc, char *argv[]) {
             return 1;
         }
     }
+    if (detect_memory_only) {
+        const drama::SystemMemoryInfo mem_info = drama::detect_system_memory();
+        drama::print_memory_info(mem_info);
+        return (!mem_info.devices.empty() &&
+                (mem_info.memory_type != drama::MemoryType::Unknown || mem_info.total_banks > 0))
+                   ? 0
+                   : 1;
+    }
+
     if (!input_sets.empty()) {
         try { return solve_mapping(read_sets(input_sets), physical_ranges, automatic_regions); }
         catch (const std::exception& error) {
             fprintf(stderr, "Cannot load saved sets: %s\n", error.what());
             return 1;
+        }
+    }
+
+    {
+        const drama::SystemMemoryInfo mem_info = drama::detect_system_memory();
+        if (!mem_info.devices.empty()) {
+            printf("Detected memory: %s\n", drama::format_memory_summary(mem_info).c_str());
+        }
+        for (size_t wi = 0; wi < mem_info.warnings.size(); ++wi) {
+            logWarning("%s\n", mem_info.warnings[wi].c_str());
+        }
+        if (probe_map_file.empty()) {
+            if (!user_specified_sets) {
+                if (mem_info.total_banks >= 2 && mem_info.total_banks <= 1048576) {
+                    expected_sets = mem_info.total_banks;
+                } else {
+                    logWarning("Could not auto-detect expected bank count; falling back to default %zu sets (override with -s)\n",
+                               expected_sets);
+                }
+            } else if (mem_info.total_banks > 0 && expected_sets != mem_info.total_banks) {
+                logInfo("Using user-specified -s %zu (auto-detected %zu expected banks)\n",
+                        expected_sets, mem_info.total_banks);
+            }
         }
     }
 
