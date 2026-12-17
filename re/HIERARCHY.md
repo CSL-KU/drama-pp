@@ -51,7 +51,7 @@ This duality yields three decisive advantages:
 ```mermaid
 flowchart TD
     A["Phase 0: Same-Bank Recovery (drama::recover)"] --> B["Phase 1: Inter-Bank Pairwise Probing (probe_bank_groups)"]
-    B --> C["Phase 2: Serialized Single-Address Probing (probe_bank_latencies)"]
+    B --> C["Phase 2: Serialized Single-Address Probing (probe_bank_latencies_multi)"]
     C --> D["Level 1: Bank-Group Subspace V_BG (XOR-diff pooling over bank pairs)"]
     D --> E["Level 2: Sub-Channel Subspace V_subch (XOR-diff pooling over BG-pair medians)"]
     E --> F["Level 3: Channel / MC Subspace V_ch (Baseline-latency XOR diffs & coset separation)"]
@@ -65,16 +65,16 @@ flowchart TD
 
 ### 3.2 Phase 1: Inter-Bank Pairwise Probing (`probe_bank_groups`)
 
-Implemented in [measure.cpp](measure.cpp#L268-L345) and invoked automatically at the end of live `measure` runs (immediately after bank recovery while the memory mapping is still resident; disable with `-H`) or standalone via `-P <map_file>`:
+Implemented in [measure.cpp](measure.cpp#L368-L503) and invoked automatically at the end of live `measure` runs (immediately after bank recovery while the memory mapping is still resident; disable with `-H`) or standalone via `-P <map_file>`:
 
 1. **DVFS Warmup (250 ms):** Runs uncached reads for 250 ms (`CLOCK_MONOTONIC`) so CPU and DRAM/EMC frequency governors settle at steady state (without warmup on Jetson Orin Nano, initial measurements ran ~4× slower during clock ramp-up).
-2. **Amplified Unscaled Timing (`getTimingUnscaled`):** Executes the back-to-back alternating uncached read loop ([measure.cpp](measure.cpp#L189-L215)) with `inner = max(num_reads_inner, 50)` and `outer = 2`, without dividing by `g_scale_factor`. Because no barrier sits between `*f` and `*s`, the two misses arrive back-to-back at the memory controller and trigger bank-group (`tCCD_L` / `tRRD_L`) and sub-channel contention.
+2. **Amplified Unscaled Timing (`getTimingUnscaled`):** Executes the back-to-back alternating uncached read loop ([measure.cpp](measure.cpp#L201-L227)) with `inner = max(num_reads_inner, 50)` and `outer = 2`, without dividing by `g_scale_factor`. Because no barrier sits between `*f` and `*s`, the two misses arrive back-to-back at the memory controller and trigger bank-group (`tCCD_L` / `tRRD_L`) and sub-channel contention.
 3. **Multi-Pair Minimum:** For each bank pair $`(a, b)`$, probes up to 3 distinct non-L1D-colliding address pairs drawn across `sets[a]` $`\times`$ `sets[b]` and records the minimum latency, suppressing upward L2/L3 cache-set conflicts and OS jitter.
 4. **Scalability:** Measures the full $`\binom{B}{2}`$ symmetric matrix for $`B \le 128`$ (~1.2 s for 128 banks on Orin Nano). For $`B > 128`$, probes 32 evenly spaced anchor banks against all $`B`$ banks ($`O(B)`$ pairs).
 
-### 3.3 Phase 2: Serialized Single-Address Probing (`probe_bank_latencies`)
+### 3.3 Phase 2: Serialized Single-Address Probing (`probe_bank_latencies_multi`)
 
-Implemented in [measure.cpp](measure.cpp#L223-L253) and [measure.cpp](measure.cpp#L349-L369).
+Implemented in [measure.cpp](measure.cpp#L235-L264) and [measure.cpp](measure.cpp#L508-L560).
 
 > **Why pairwise timings alone are insufficient for memory-controller latency separation:**  
 > In un-fenced pairwise `T(a, b)` measurements, the two loads overlap in flight. When a fast controller is paired with a slow controller, the slower access masks the faster access's latency, compressing inter-controller latency gaps (e.g., shrinking Orin Nano's Ch0–Ch1 gap to ~2 ticks at `inner=50`, which can be lost to jitter across a 1 GB mapping).
@@ -96,7 +96,7 @@ When the standard `clflush`/latency pass does not detect channels or bank groups
 
 ## 4. Multi-Level GF(2) Hierarchy Solver
 
-All recovery logic lives in [mapping_solver.h](mapping_solver.h#L1248-L1937) and executes independently per `Region`.
+All recovery logic lives in [mapping_solver.h](mapping_solver.h#L1646-L2981) and executes independently per `Region`.
 
 ### 4.1 Additive Baseline Normalization
 
@@ -110,7 +110,7 @@ where $`\text{med}_a = \text{median}_{j \neq a} T(a, j)`$ and $`\text{gmed} = \t
 
 ### 4.2 Level 1: Bank-Group Recovery (`recover_region_bank_groups`)
 
-Implemented in [mapping_solver.h](mapping_solver.h#L1541-L1657) using the shared pairwise detector `detect_pairwise_subspace()` ([mapping_solver.h](mapping_solver.h#L1248-L1358)).
+Implemented in [mapping_solver.h](mapping_solver.h#L2128-L2274) using the shared pairwise detector `detect_pairwise_subspace()` ([mapping_solver.h](mapping_solver.h#L1706-L1842)).
 
 First, pool $`\Delta(a, b)`$ over all same-channel pairs $`(a, b)`$ by local bank-code XOR difference $`d = c_a \oplus c_b \in \mathbb{F}_2^m \setminus \lbrace 0 \rbrace`$, and compute $`S(d) = \text{median}(\Delta_d)`$. Sort observed diffs descending by $`S(d)`$ and evaluate candidate group sizes $`k = 2^r \in \lbrace 2, 4, 8, 16 \rbrace`$ with $`r \le m - 1`$:
 
@@ -124,11 +124,11 @@ $$
 * **Intra-Subspace Uniformity:** Require $`\mu_{\text{in}} - \text{med}_{\text{out}} \ge 0.55 (\max_{d \in K^{\ast}} S(d) - \text{med}_{\text{out}})`$. This guarantees that a strong bank-group tier (+32 ticks) cannot be merged with a weaker sub-channel tier (+4 ticks) into a spurious larger subspace.
 * **Per-Pair Consistency:** At midpoint $`\tau = \frac{1}{2}(\mu_{\text{in}} + \mu_{\text{out}})`$, require at least 75% (85% for $`k = 2`$) of individual in-group pairs above $`\tau`$ and at least 85% of out-of-group pairs below $`\tau`$.
 
-Finally, select the valid $`k`$ maximizing the gap $`\mu_{\text{in}} - \mu_{\text{out}}`$, and compute $`V_{\text{BG}} = K_{\text{BG}}^\perp`$ via `orthogonal_masks()` ([mapping_solver.h](mapping_solver.h#L1362-L1378)).
+Finally, select the valid $`k`$ maximizing the gap $`\mu_{\text{in}} - \mu_{\text{out}}`$, and compute $`V_{\text{BG}} = K_{\text{BG}}^\perp`$ via `orthogonal_masks()` ([mapping_solver.h](mapping_solver.h#L1846-L1862)).
 
 ### 4.3 Level 2: Sub-Channel Recovery (`recover_region_hierarchy`)
 
-Implemented in [mapping_solver.h](mapping_solver.h#L1774-L1816). When bank groups are found ($`d_{\text{BG}} \ge 2`$):
+Implemented in [mapping_solver.h](mapping_solver.h#L2635-L2855). When bank groups are found ($`d_{\text{BG}} \ge 2`$):
 
 1. Recompute per-bank baseline medians excluding same-BG pairs so the large `+32` tick BG penalty does not bias baselines.
 2. Aggregate cross-BG normalized deltas to the **BG-pair level**: for each distinct BG pair $`(g_1, g_2)`$, compute the median across all $`k_{\text{BG}}^2`$ bank pairs between $`g_1`$ and $`g_2`$ (e.g., 16 bank pairs per BG pair, cutting per-pair noise by $`4\times`$).
@@ -136,7 +136,7 @@ Implemented in [mapping_solver.h](mapping_solver.h#L1774-L1816). When bank group
 
 ### 4.4 Level 3: Channel / Memory-Controller Recovery (`detect_baseline_channel_subspace`)
 
-Implemented in [mapping_solver.h](mapping_solver.h#L1419-L1533). Skipped when `interleave` already partitions channels without `has_channel`.
+Implemented in [mapping_solver.h](mapping_solver.h#L1907-L2119). Skipped when `interleave` already partitions channels without `has_channel`.
 
 Choose the coarsest available unit space $`V_{\text{unit}}`$ (sub-channels if found, else bank groups, else banks) of dimension $`p`$, and compute each unit's median latency $`L[u]`$ from `bank_latencies` (falling back to pairwise `bank_med` when single-address latencies are unavailable). For every nonzero diff $`d \in \mathbb{F}_2^p \setminus \lbrace 0 \rbrace`$, compute the dual baseline-difference metric:
 
@@ -153,7 +153,7 @@ Same-controller pairs satisfy $`D(d) \approx 0`$, whereas cross-controller pairs
 
 ### 4.5 Top-Down Minimal-Weight Nested Basis & Map Format
 
-Once the nested subspaces $`V_{\text{ch}} \subseteq V_{\text{subch}} \subseteq V_{\text{BG}} \subseteq V_{\text{bank}}`$ are recovered, `extend_minimal_basis()` ([mapping_solver.h](mapping_solver.h#L1382-L1407)) builds a canonical basis **top-down** (coarsest to finest), picking the shortest-weight linearly independent masks at each tier, and concatenates them **lowest-to-highest**:
+Once the nested subspaces $`V_{\text{ch}} \subseteq V_{\text{subch}} \subseteq V_{\text{BG}} \subseteq V_{\text{bank}}`$ are recovered, `extend_minimal_basis()` ([mapping_solver.h](mapping_solver.h#L1866-L1890)) builds a canonical basis **top-down** (coarsest to finest), picking the shortest-weight linearly independent masks at each tier, and concatenates them **lowest-to-highest**:
 
 $$
 \texttt{functions} = \left[\underbrace{b_0, \dots}_{\text{Bank-within-BG}}, \quad \underbrace{g_0, \dots}_{\text{BG-within-subch}}, \quad \underbrace{s_0, \dots}_{\text{Subch-within-ch}}, \quad \underbrace{c_0, \dots}_{\text{Channel}}\right]
@@ -164,7 +164,7 @@ This guarantees that every tier ID is a simple bit-shift of `bank_id` (contiguou
 * `subchannel_id = bank_id >> (m - subchannel_bits)`
 * `channel_id    = bank_id >> (m - channel_bits)`
 
-In `map.txt` ([bank_mapping.h](bank_mapping.h#L208-L433)), tiers are serialized as plain XOR bit lines grouped by `#` section headers (`# Bank-within-BG`, `# BG-within-subchannel`, `# Subchannel-within-channel`, `# Channel / memory controller`). This keeps `map.txt` **100% backward-compatible** with legacy parsers that ignore `#` comments, while `read_map()` round-trips all hierarchy bit counts for `bank_id -g` and `bank_id -H` ([bank_id.cpp](bank_id.cpp#L55-L115)).
+In `map.txt` ([bank_mapping.h](bank_mapping.h#L242-L501)), tiers are serialized as plain XOR bit lines grouped by `#` section headers (`# Bank-within-BG`, `# BG-within-subchannel`, `# Subchannel-within-channel`, `# Channel / memory controller`). This keeps `map.txt` **100% backward-compatible** with legacy parsers that ignore `#` comments, while `read_map()` round-trips all hierarchy bit counts for `bank_id -g` and `bank_id -H` ([bank_id.cpp](bank_id.cpp#L55-L115)).
 
 ---
 
@@ -172,7 +172,7 @@ In `map.txt` ([bank_mapping.h](bank_mapping.h#L208-L433)), tiers are serialized 
 
 ### 5.1 Recovered 4-Level Hierarchy
 
-On Jetson Orin Nano (8 GB, 128-bit LPDDR5), the full hierarchy probe (`probe_bank_groups` + `probe_bank_latencies` + `recover_hierarchy`) completes in **1.31 s** after bank discovery and recovers all 4 tiers with 100% round-trip consistency across all 128 banks:
+On Jetson Orin Nano (8 GB, 128-bit LPDDR5), the full hierarchy probe (`probe_bank_groups` + `probe_bank_latencies_multi` + `recover_hierarchy`) completes in **1.31 s** after bank discovery and recovers all 4 tiers with 100% round-trip consistency across all 128 banks:
 
 | Hierarchy Level | Count | Bits | Detection Method | Measured Signal |
 | :--- | :---: | :---: | :--- | :--- |
@@ -255,7 +255,7 @@ Sub-channel detection (`L2`) cleanly rejects noise (`in=0.5`, `out_max=0.5`), pr
 | Architecture | Expected `drama++` Recovery Behavior |
 | :--- | :--- |
 | **LPDDR5 BL32 (Orin Nano / NX / AGX)** | Full 4-level hierarchy: `Bank-within-BG`, `BG-within-subchannel`, `Subchannel-within-channel`, `Channel / memory controller`. |
-| **DDR5 (Dual-channel, dual 32-bit sub-ch/DIMM)** | Bank groups + sub-channels; channels also separated when MC latencies differ (or via `interleave`/`selector`). |
+| **DDR5 (Dual-channel, dual 32-bit sub-ch/DIMM)** | Full 4-level hierarchy (`Bank-within-BG`, `BG-within-subchannel`, `Subchannel-within-channel`, `Channel / memory controller`) via `x86_64` `movntdq` + dense BG-representative pass (or `interleave`/`selector` / latency skew). |
 | **DDR4 (Symmetric dual/quad-channel, `x86_64`)** | Full 3-level hierarchy: `Bank-within-BG`, `BG-within-channel`, `Channel / memory controller` via 2-stage `movntdq` + pre-flushed streaming-read fallback (or `interleave` / `selector` for 3-ch / asymmetric DIMMs). |
 | **Paired-BL16 LPDDR4/4X, single MC (RPi 4 / 5)** | Logical banks only (half of physical banks); hierarchy detector cleanly returns `not detected` and emits standard flat map. |
 | **Paired-BL16 LPDDR4/4X, multi-MC (Jetson TX1 / TX2)** | Logical banks + `Channel / memory controller` (tier promotion prevents mislabeling channels as bank groups). |

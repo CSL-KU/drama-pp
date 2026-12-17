@@ -1586,6 +1586,7 @@ void usage()
     printf("  -r <scale_factor>   Scale factor for timing results (default: 1)\n");
     printf("  -i <num_reads_outer> Number of outer loop reads for timing (default: 10)\n");
     printf("  -j <num_reads_inner> Number of inner loop reads for timing (default: 1, use higher for ARM64)\n");
+    printf("  -k <target_samples> Target number of addresses to sample per set (default: 125)\n");
     printf("  -s <expected_sets>  Expected number of sets to find (default: auto-detect, fallback 16)\n");
     printf("  -q <quit_sets>      Quit early after finding this many sets (default: -1, meaning find all expected sets)\n");
     printf("  -t <samebank_threshold> Threshold in cycles to separate same-bank from different-bank timings (default: auto-detect)\n");
@@ -1598,6 +1599,7 @@ void usage()
     printf("  -I <file|dir>       Solve saved same-bank set files or a directory of set*.txt without measuring (repeatable; accepts trailing files/globs)\n");
     printf("  -L                  Disable same-L1D-set filtering\n");
     printf("  -V                  Disable set validation\n");
+    printf("  -D                  Disable duplicate base-address checking\n");
     printf("  -H                  Disable bank-group / sub-channel / channel hierarchy detection\n");
     printf("  -M                  Auto-detect memory type and expected banks, print summary, and exit\n");
     printf("  -P <map_file>       Probe DRAM hierarchy directly using an existing map file\n");

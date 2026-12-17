@@ -52,7 +52,7 @@ measurements.
 Measure DRAM bank functions and save them to `map.txt`:
 
 ```
-./measure [-A] [-R <physical start:end>] [-I <file|dir>] [-P <map file>] [-b <start bit>] [-e <end bit>] [-c <cpu core>] [-r <scale factor>] [-m <memory size in MB>] [-g <memory size in GB>] [-i <outer loops>] [-j <inner loops>] [-s <expected sets>] [-q <sets for early quit>] [-t <threshold cycles>] [-T <val tolerance>] [-v <verbosity>] [-f <output file>] [-n <max noise pct>] [-L] [-V] [-D] [-H] [-M]
+./measure [-A] [-R <physical start:end>] [-I <file|dir>] [-P <map file>] [-b <start bit>] [-e <end bit>] [-c <cpu core>] [-r <scale factor>] [-m <memory size in MB>] [-g <memory size in GB>] [-i <outer loops>] [-j <inner loops>] [-k <samples per set>] [-s <expected sets>] [-q <sets for early quit>] [-t <threshold cycles>] [-T <val tolerance>] [-v <verbosity>] [-f <output file>] [-n <max noise pct>] [-L] [-V] [-D] [-H] [-M]
 ```
 
 Notes:
@@ -65,6 +65,7 @@ Notes:
 - `-c`: pin to a CPU core (you can also use `taskset`).
 - `-r`: timing scale factor (advanced tuning).
 - `-i`/`-j`: outer/inner loop counts; ARM64 may benefit from a higher `-j`.
+- `-k`: target number of addresses to sample per set (default: `125`).
 - `-t`: timing threshold (cycles) to override auto gap detection.
 - `-T`: validation tolerance in cycles below threshold (`0` for strict
   `timing >= threshold`; default: auto `max(1, threshold / 50)` ≈ 2%).
@@ -108,8 +109,11 @@ filter.
 ### Outputs
 
 - `setN.txt`: physical addresses of each discovered same-bank set.
-- `map.txt`: one line per XOR function with the physical address bit indices.
-  With `-A` or `-R`, functions are grouped under inclusive physical range headers.
+- `map.txt`: one line per XOR function with the physical address bit indices
+  (grouped under `# Bank-within-BG`, `# BG-within-subchannel`,
+  `# Subchannel-within-channel`, and `# Channel / memory controller` section
+  comments when hierarchy detection succeeds). With `-A` or `-R`, functions are
+  grouped under inclusive physical range headers.
 
 ### Example
 

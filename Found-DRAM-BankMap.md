@@ -10,7 +10,7 @@
 
 ## Toshiba PORTEGE R835P-56X (Sandybridge)
 
-	Interferred mapping:
+	Inferred mapping:
 	14 18
 	15 19
 	16 20
@@ -18,7 +18,7 @@
 
 ## Dell E6420/i5-2520M (Sandybridge, 16GB, 2-dimms)
 
-	Interferred mapping:
+	Inferred mapping:
 	14 18
 	15 19
 	16 20
@@ -93,14 +93,14 @@
 
 ## AMD/Xilinx KRIA KR260/ZCU102 (Cortex-A53, 64bit DDR4, 4GB)
 
-	Infered mapping:
+	Inferred mapping:
 	6
 	14
 	15
 
 ## NVIDIA Jetson TX1 (Cortex-A57, 64bit LPDDR4, 4GB, 32 banks)
 
-	Infered mapping:
+	Inferred mapping:
 	31
 	13 19 20 21 24 25 26 28
 	10 12 14 16 17 21 25 27 28
@@ -109,7 +109,7 @@
 
 ## NVIDIA Jetson TX2 (Cortex-A57, 128bit LPDDR4, 8GB, 64 banks)
 
-	Infered mapping:
+	Inferred mapping:
 	31 32
 	10 11 17 19 21 23 27 28
 	10 16 17 18 19 25 26 29
@@ -119,7 +119,7 @@
 
 ## NVIDIA Jetson Nano (Cortex-A57, 64bit LPDDR4, 4GB, 16 banks)
 
-	Infered mapping:
+	Inferred mapping:
 	10 12 14 16 17 21 25 27 28
 	10 16 17 18 22 23 27 29 30
 	13 19 20 21 24 25 26 28 31
@@ -146,7 +146,7 @@
 
 ## NVIDIA Jetson Orin AGX (Cortex-A78E, LPDDR5, 32GB, 512 banks)
 
-	Infered full-hierarchy mapping:
+	Inferred full-hierarchy mapping:
 
 	# Bank-within-BG (2 bits: m_0..1)
 	11 14 16 20 21 22 33
@@ -171,7 +171,7 @@
 
 ## AMD Ryzen 9 9900X 12-Core Processor (Zen 5, 2x 32GB DDR5 dimm, 2 ranks/dimm)
 
-	Infered mapping:
+	Inferred mapping:
 	[0x0-0xffffffffffffffff]
 	hole 0x80000000-0xffffffff
 	# Bank-within-BG (2 bits)
@@ -192,7 +192,7 @@
 
 ## Intel i7-8700 6-Core Processor (Coffee Lake, 4x 8GB DDR4 dimm, 2 ranks/dimm)
 
-	Infered mapping:
+	Inferred mapping:
 	7 14
 	15 20
 	16 21
