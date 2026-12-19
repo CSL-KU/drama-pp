@@ -1197,7 +1197,8 @@ static std::vector<std::vector<double>> probe_x86_bank_groups_read(
 #endif // __x86_64__
 
 static size_t hierarchy_tier_count(const drama::HierarchyResult& h) {
-    return (h.bank_group.found ? 1 : 0) + (h.subchannel_found ? 1 : 0) + (h.channel_found ? 1 : 0);
+    return (h.bank_group.found ? 1 : 0) + (h.rank_found ? 1 : 0) +
+           (h.subchannel_found ? 1 : 0) + (h.channel_found ? 1 : 0);
 }
 
 // Shared hierarchy probe + recovery pipeline used by both live `measure` and `-P <map_file>`.
@@ -1335,6 +1336,7 @@ static std::vector<drama::HierarchyResult> run_hierarchy_recovery(
                         regions[r] = orig_regions[r];
                         regions[r].functions = res.nested_functions;
                         regions[r].bank_group_bits = res.bank_group_bits;
+                        regions[r].rank_bits = res.rank_bits;
                         regions[r].subchannel_bits = res.subchannel_bits;
                         regions[r].channel_bits = res.channel_bits;
                         hier_results[r] = std::move(res);
@@ -1365,7 +1367,7 @@ static size_t report_hierarchy_results(const std::vector<drama::HierarchyResult>
         if (!h.diag.empty()) {
             logInfo("Region %zu hierarchy diag:\n%s", r, h.diag.c_str());
         }
-        if (!h.bank_group.found && !h.subchannel_found && !h.channel_found) continue;
+        if (!h.bank_group.found && !h.rank_found && !h.subchannel_found && !h.channel_found) continue;
         ++hier_regions;
         if (h.bank_group.found) {
             printf("Region %zu: detected %llu bank groups (%zu banks/group; "
@@ -1373,6 +1375,13 @@ static size_t report_hierarchy_results(const std::vector<drama::HierarchyResult>
                    r, (unsigned long long)h.bank_group.bank_groups,
                    h.bank_group.banks_per_group, h.bank_group.in_group_median,
                    h.bank_group.out_group_max, 100.0 * h.bank_group.pair_separation);
+        }
+        if (h.rank_found) {
+            printf("Region %zu: detected %llu ranks (%zu %s/rank; "
+                   "cross-rank delta %+.1f vs rest max %+.1f)\n",
+                   r, (unsigned long long)h.ranks,
+                   h.units_per_rank, h.bank_group.found ? "BGs" : "banks",
+                   h.rank_delta, h.rank_out_max);
         }
         if (h.subchannel_found) {
             printf("Region %zu: detected %llu subchannels (%zu groups/subchannel; "

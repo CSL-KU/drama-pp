@@ -15,7 +15,7 @@ This code is based on [DRAMA](https://github.com/isec-tugraz/drama) and includes
   X99/Haswell-E and 6-channel Xeon) and automatic PCI/MMIO hole / base-offset
   normalization (`hole` / `offset`) for power-of-two linear regions, with
   optional timing-outlier tolerance.
-- Added multi-level DRAM hierarchy recovery (bank groups, sub-channels, and
+- Added multi-level DRAM hierarchy recovery (bank groups, ranks, sub-channels, and
   memory controllers), automatic memory-type / expected-bank-count detection
   (SPD, SMBIOS/DMI, EDAC), and a `row_size` detector.
 - Additional changes for improved functionality, usability, reliability, and portability.
@@ -287,6 +287,7 @@ Look up an address using either a legacy flat map or a region map:
 ```sh
 ./bank_id asymmetric-map.txt 0x123456780
 ./bank_id -g asymmetric-map.txt 0x123456780  # Also print bank-group ID
+./bank_id -r asymmetric-map.txt 0x123456780  # Also print rank ID
 ./bank_id -H asymmetric-map.txt 0x123456780  # Also print BG, sub-channel, channel IDs
 ./bank_id -c asymmetric-map.txt 0x123456780  # Also print L1D/L2/L3 cache set indices
 ```

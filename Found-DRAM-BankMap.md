@@ -109,13 +109,18 @@
 
 ## NVIDIA Jetson TX2 (Cortex-A57, 128bit LPDDR4, 8GB, 64 banks)
 
-	Inferred mapping:
-	31 32
+	Inferred full-hierarchy mapping:
+	# Bank-within-rank (3 bits)
 	10 11 17 19 21 23 27 28
 	10 16 17 18 19 25 26 29
 	11 12 13 14 15 22 26 27 30
-	11 14 16 18 20 22 23 28 31
-	12 15 18 19 20 22 24 27 28 29
+
+	# Rank-within-channel (1 bit)
+	31 32
+
+	# Channel / memory controller (2 bits)
+	11 13 18 19 21 22 24 25 27 28 30 31
+	10 13 14 17 18 20 21 23 24 26 27 29 30
 
 ## NVIDIA Jetson Nano (Cortex-A57, 64bit LPDDR4, 4GB, 16 banks)
 

@@ -1532,8 +1532,9 @@ inline void align_region_bases(const BankSets& sets, std::vector<Region>& region
     }
 
     auto hier_score = [](const Region& r) -> size_t {
-        return (r.channel_bits > 0 ? 4 : 0) +
-               (r.subchannel_bits > 0 ? 2 : 0) +
+        return (r.channel_bits > 0 ? 8 : 0) +
+               (r.subchannel_bits > 0 ? 4 : 0) +
+               (r.rank_bits > 0 ? 2 : 0) +
                (r.bank_group_bits > 0 ? 1 : 0);
     };
 
@@ -1565,6 +1566,7 @@ inline void align_region_bases(const BankSets& sets, std::vector<Region>& region
             if (ref.interleave.ways != target.interleave.ways ||
                 ref.interleave.shift != target.interleave.shift) continue;
             if ((target.bank_group_bits > 0 && ref.bank_group_bits != target.bank_group_bits) ||
+                (target.rank_bits > 0 && ref.rank_bits != target.rank_bits) ||
                 (target.subchannel_bits > 0 && ref.subchannel_bits != target.subchannel_bits) ||
                 (target.channel_bits > 0 && ref.channel_bits != target.channel_bits)) continue;
 
@@ -1574,6 +1576,9 @@ inline void align_region_bases(const BankSets& sets, std::vector<Region>& region
             if (target.bank_group_bits > 0 &&
                 !same_gf2_span(tail_vec(proj, target.bank_group_bits),
                                tail_vec(target.functions, target.bank_group_bits))) continue;
+            if (target.rank_bits > 0 &&
+                !same_gf2_span(tail_vec(proj, target.rank_bits),
+                               tail_vec(target.functions, target.rank_bits))) continue;
             if (target.subchannel_bits > 0 &&
                 !same_gf2_span(tail_vec(proj, target.subchannel_bits),
                                tail_vec(target.functions, target.subchannel_bits))) continue;
@@ -1661,6 +1666,11 @@ struct BankGroupResult {
 
 struct HierarchyResult {
     BankGroupResult bank_group;
+    bool rank_found = false;
+    uint64_t ranks = 0;
+    size_t units_per_rank = 0;
+    double rank_delta = 0.0;
+    double rank_out_max = 0.0;
     bool subchannel_found = false;
     uint64_t subchannels = 0;
     size_t groups_per_subchannel = 0;
@@ -1673,6 +1683,7 @@ struct HierarchyResult {
     double channel_within_spread = 0.0;
     std::vector<uint64_t> nested_functions;
     size_t bank_group_bits = 0;
+    size_t rank_bits = 0;
     size_t subchannel_bits = 0;
     size_t channel_bits = 0;
     std::string diag;
@@ -1839,6 +1850,272 @@ inline PairwiseSubspace detect_pairwise_subspace(
         }
     }
     return best;
+}
+
+struct DualRankCoset {
+    bool found = false;
+    size_t rank_kernel_dim = 0;   // q: 2^q units per rank
+    size_t units_per_rank = 0;    // 2^q
+    size_t units_per_parent = 0;  // 2^(q+1)
+    double coset_min = 0.0;
+    double coset_med = 0.0;
+    double coset_max = 0.0;
+    double rest_max = 0.0;        // highest diff outside C (usually same-rank same-parent)
+    double out_max = 0.0;         // highest diff outside K_parent (cross-channel/SC)
+    double out_med = 0.0;
+    std::vector<uint64_t> rank_kernel;   // nonzero diffs in K_rank (size 2^q - 1)
+    std::vector<uint64_t> parent_kernel; // nonzero diffs in K_parent = K_rank U C (size 2^(q+1) - 1)
+    std::string fail_diag;
+};
+
+// Detect a dual-rank cross-rank turnaround affine coset C = r ^ K_rank sitting at
+// the top of `diffs` (e.g. LPDDR4/DDR3 cross-rank tRTRS inside each channel, or
+// dual-rank DDR4/DDR5 cross-rank turnaround inside each sub-channel/channel).
+// Because C is an affine coset (0 not in C), its translate K_rank = r ^ C is a
+// q-dimensional GF(2) subspace (same-rank units), and K_parent = K_rank U C is a
+// (q+1)-dimensional GF(2) subspace (same-channel/sub-channel units).
+inline DualRankCoset detect_dual_rank_coset(
+    const std::map<uint64_t, std::vector<double>>& diffs,
+    size_t dim, size_t unit_count, const BankGroupOptions& options,
+    size_t min_q = 2, size_t max_q = 4) {
+    DualRankCoset best;
+    if (dim < min_q + 1 || diffs.size() < (size_t(1) << min_q) + 1) return best;
+
+    std::vector<std::pair<double, uint64_t>> ranked;
+    ranked.reserve(diffs.size());
+    for (const auto& kv : diffs)
+        ranked.push_back(std::make_pair(median_double(kv.second), kv.first));
+    std::sort(ranked.begin(), ranked.end(),
+              [](const std::pair<double, uint64_t>& a, const std::pair<double, uint64_t>& b) {
+                  return a.first == b.first ? a.second < b.second : a.first > b.first;
+              });
+
+    const size_t hi_q = std::min<size_t>(max_q, dim - 1);
+    double best_gap = -1.0;
+
+    for (size_t q = min_q; q <= hi_q; ++q) {
+        const size_t k_rk = size_t(1) << q;
+        const size_t k_parent = k_rk << 1;
+        if (ranked.size() < k_rk + 2) break;
+
+        const uint64_t r = ranked[0].second;
+        std::set<uint64_t> cset, rk_set;
+        for (size_t i = 0; i < k_rk; ++i) {
+            cset.insert(ranked[i].second);
+            rk_set.insert(r ^ ranked[i].second);
+        }
+        if (rk_set.size() != k_rk) continue;
+
+        bool closed = true;
+        for (auto x : rk_set) {
+            for (auto y : rk_set) {
+                if (!rk_set.count(x ^ y)) {
+                    closed = false;
+                    break;
+                }
+            }
+            if (!closed) break;
+        }
+        if (!closed) continue;
+
+        if (unit_count >= 8) {
+            bool enough_pairs = true;
+            for (size_t i = 0; i < k_rk; ++i)
+                if (diffs.at(ranked[i].second).size() < 2) enough_pairs = false;
+            if (!enough_pairs) continue;
+        }
+
+        std::set<uint64_t> parent_set = rk_set;
+        parent_set.insert(cset.begin(), cset.end());
+
+        std::vector<double> coset_vals(k_rk), sr_vals, out_vals;
+        for (size_t i = 0; i < k_rk; ++i) coset_vals[i] = ranked[i].first;
+        for (size_t i = k_rk; i < ranked.size(); ++i) {
+            const uint64_t d = ranked[i].second;
+            if (rk_set.count(d)) sr_vals.push_back(ranked[i].first);
+            else out_vals.push_back(ranked[i].first);
+        }
+
+        const bool single_parent = (q + 1 == dim);
+        const std::vector<double>& ref_vals = single_parent ? sr_vals : out_vals;
+        if (ref_vals.size() < 2) continue;
+
+        const double coset_max = coset_vals.front();
+        const double coset_min = coset_vals.back();
+        const double coset_med = median_double(coset_vals);
+        const double rest_max = ranked[k_rk].first;
+        const double out_max = ref_vals.front();
+        const double out_med = median_double(ref_vals);
+
+        std::vector<double> abs_dev;
+        abs_dev.reserve(ref_vals.size());
+        for (double v : ref_vals) abs_dev.push_back(std::fabs(v - out_med));
+        const double sigma_out = 1.4826 * median_double(abs_dev);
+
+        const double lift = coset_min - out_med;
+        const double peak_lift = coset_max - out_med;
+        const double coset_gap = coset_min - rest_max;
+        const double out_gap = coset_min - out_max;
+
+        const double mid = 0.5 * (coset_min + out_max);
+        size_t in_above = 0, in_total = 0;
+        size_t out_below = 0, out_total = 0;
+        for (size_t i = 0; i < ranked.size(); ++i) {
+            const uint64_t d = ranked[i].second;
+            const auto& vec = diffs.at(d);
+            if (i < k_rk) {
+                for (double v : vec) {
+                    if (v > mid) ++in_above;
+                    ++in_total;
+                }
+            } else if (single_parent ? (rk_set.count(d) != 0) : (parent_set.count(d) == 0)) {
+                for (double v : vec) {
+                    if (v < mid) ++out_below;
+                    ++out_total;
+                }
+            }
+        }
+        const double in_frac = in_total ? double(in_above) / double(in_total) : 0.0;
+        const double out_frac = out_total ? double(out_below) / double(out_total) : 0.0;
+
+        const double req_in = (k_rk >= 8) ? 0.70 : 0.80;
+        const double req_out = (k_rk >= 8) ? 0.75 : 0.85;
+        const double req_sigma = std::max(3.0, options.min_sigma_gap);
+
+        const char* fail_reason = nullptr;
+        if (lift < std::max(2.0, options.min_absolute_delta) || coset_gap <= 0.0 || out_gap <= 0.0)
+            fail_reason = "lift/gap";
+        else if (coset_gap < std::max(options.min_absolute_delta, options.min_relative_gap * lift))
+            fail_reason = "rel_gap";
+        else if (coset_gap < req_sigma * sigma_out)
+            fail_reason = "sigma_gap";
+        else if (peak_lift > 0.0 && lift < options.min_uniformity * peak_lift)
+            fail_reason = "uniformity";
+        else if (!single_parent && !sr_vals.empty() &&
+                 median_double(sr_vals) < out_med - std::max(1.0, 2.0 * sigma_out))
+            fail_reason = "sr_sanity";
+        else if (in_frac < req_in || out_frac < req_out)
+            fail_reason = "pair_sep";
+
+        if (fail_reason) {
+            std::ostringstream fd;
+            fd << "  coset k_rk=" << k_rk << " (k_parent=" << k_parent
+               << ", affine-closed) failed " << fail_reason
+               << ": coset=[" << std::fixed << std::setprecision(1) << coset_min << ".." << coset_max
+               << "] rest_max=" << rest_max << " out_max=" << out_max << " out_med=" << out_med
+               << " sigma=" << sigma_out
+               << " in_frac=" << (100.0 * in_frac) << "% out_frac=" << (100.0 * out_frac) << "%\n";
+            best.fail_diag += fd.str();
+            continue;
+        }
+
+        if (coset_gap > best_gap) {
+            best_gap = coset_gap;
+            best.found = true;
+            best.rank_kernel_dim = q;
+            best.units_per_rank = k_rk;
+            best.units_per_parent = k_parent;
+            best.coset_min = coset_min;
+            best.coset_med = coset_med;
+            best.coset_max = coset_max;
+            best.rest_max = rest_max;
+            best.out_max = out_max;
+            best.out_med = out_med;
+            best.rank_kernel.assign(rk_set.begin(), rk_set.end());
+            best.rank_kernel.erase(best.rank_kernel.begin()); // drop 0
+            best.parent_kernel.assign(parent_set.begin(), parent_set.end());
+            best.parent_kernel.erase(best.parent_kernel.begin()); // drop 0
+        }
+    }
+    return best;
+}
+
+// Given an already-detected parent subspace kernel `parent_kernel` (size 2^(q+1) - 1,
+// q >= 2), check whether its top 2^q diffs form an exact cross-rank affine coset
+// cleanly elevated above its bottom (2^q - 1) same-rank diffs.
+inline DualRankCoset detect_rank_split_in_kernel(
+    const std::map<uint64_t, std::vector<double>>& diffs,
+    const std::vector<uint64_t>& parent_kernel,
+    const BankGroupOptions& options) {
+    DualRankCoset res;
+    const size_t k_parent = parent_kernel.size() + 1;
+    if (k_parent < 8 || (k_parent & (k_parent - 1)) != 0) return res;
+    const size_t k_rk = k_parent >> 1;
+    size_t q = 0;
+    for (size_t v = k_rk; v > 1; v >>= 1) ++q;
+
+    std::vector<std::pair<double, uint64_t>> ranked;
+    ranked.reserve(parent_kernel.size());
+    for (uint64_t d : parent_kernel) {
+        auto it = diffs.find(d);
+        if (it == diffs.end() || it->second.empty()) return res;
+        ranked.push_back(std::make_pair(median_double(it->second), d));
+    }
+    std::sort(ranked.begin(), ranked.end(),
+              [](const std::pair<double, uint64_t>& a, const std::pair<double, uint64_t>& b) {
+                  return a.first == b.first ? a.second < b.second : a.first > b.first;
+              });
+
+    const uint64_t r = ranked[0].second;
+    std::set<uint64_t> rk_set;
+    for (size_t i = 0; i < k_rk; ++i) rk_set.insert(r ^ ranked[i].second);
+    if (rk_set.size() != k_rk) return res;
+    for (auto x : rk_set)
+        for (auto y : rk_set)
+            if (!rk_set.count(x ^ y)) return res;
+
+    std::vector<double> coset_vals(k_rk), sr_vals;
+    for (size_t i = 0; i < k_rk; ++i) coset_vals[i] = ranked[i].first;
+    sr_vals.reserve(k_rk - 1);
+    for (size_t i = k_rk; i < ranked.size(); ++i) sr_vals.push_back(ranked[i].first);
+
+    const double coset_max = coset_vals.front();
+    const double coset_min = coset_vals.back();
+    const double coset_med = median_double(coset_vals);
+    const double sr_max = sr_vals.front();
+    const double sr_med = median_double(sr_vals);
+
+    std::vector<double> abs_dev;
+    abs_dev.reserve(sr_vals.size());
+    for (double v : sr_vals) abs_dev.push_back(std::fabs(v - sr_med));
+    const double sigma_sr = 1.4826 * median_double(abs_dev);
+
+    const double gap = coset_min - sr_max;
+    const double lift = coset_min - sr_med;
+    const double peak_lift = coset_max - sr_med;
+    if (lift < std::max(1.5, options.min_absolute_delta) || gap <= 0.0) return res;
+    if (gap < std::max(options.min_absolute_delta, options.min_relative_gap * lift)) return res;
+    if (gap < std::max(3.0, options.min_sigma_gap) * sigma_sr) return res;
+    if (peak_lift > 0.0 && lift < options.min_uniformity * peak_lift) return res;
+
+    const double mid = 0.5 * (coset_min + sr_max);
+    size_t in_above = 0, in_total = 0, out_below = 0, out_total = 0;
+    for (size_t i = 0; i < ranked.size(); ++i) {
+        const auto& vec = diffs.at(ranked[i].second);
+        if (i < k_rk) {
+            for (double v : vec) { if (v > mid) ++in_above; ++in_total; }
+        } else {
+            for (double v : vec) { if (v < mid) ++out_below; ++out_total; }
+        }
+    }
+    const double in_frac = in_total ? double(in_above) / double(in_total) : 0.0;
+    const double out_frac = out_total ? double(out_below) / double(out_total) : 0.0;
+    if (in_frac < 0.75 || out_frac < 0.75) return res;
+
+    res.found = true;
+    res.rank_kernel_dim = q;
+    res.units_per_rank = k_rk;
+    res.units_per_parent = k_parent;
+    res.coset_min = coset_min;
+    res.coset_med = coset_med;
+    res.coset_max = coset_max;
+    res.rest_max = sr_max;
+    res.out_max = sr_max;
+    res.out_med = sr_med;
+    res.rank_kernel.assign(rk_set.begin(), rk_set.end());
+    res.rank_kernel.erase(res.rank_kernel.begin()); // drop 0
+    res.parent_kernel = parent_kernel;
+    return res;
 }
 
 // Convert a kernel subspace K <= F_2^dim into physical XOR masks spanning K^perp
@@ -2284,6 +2561,7 @@ inline std::vector<BankGroupResult> recover_bank_groups(
         if (res.found) {
             region.functions = res.nested_functions;
             region.bank_group_bits = res.functions.size();
+            region.rank_bits = 0;
             region.subchannel_bits = 0;
             region.channel_bits = 0;
         }
@@ -2632,19 +2910,47 @@ inline HierarchyResult recover_region_hierarchy(
         try_detect_channels(bg_basis, true, ch_basis, false);
     }
 
-    // Level 2: Sub-channel detection via cross-BG pairwise contention aggregated
-    // per BG pair (boosts SNR by pooling across all bank pairs between two BGs).
-    // Wrapped in a lambda so it can also re-run MC-scoped after Late L3 promotes
-    // a coarser channel-level L2 partition (e.g. DDR5 +16 cyc channel tier above
-    // a +5/+16 cyc dual-rank sub-channel tier).
+    // Level 2: Sub-channel (and optional dual-rank) detection via cross-BG pairwise
+    // contention aggregated per BG pair (boosts SNR by pooling across all bank pairs
+    // between two BGs). Wrapped in a lambda so it can also re-run MC-scoped after
+    // Late L3 promotes a coarser channel-level L2 partition (e.g. DDR5 +16 cyc channel
+    // tier above a +5/+16 cyc dual-rank sub-channel tier).
+    struct L2RankOut {
+        bool found = false;
+        uint64_t ranks = 0;
+        size_t units_per_rank = 0;
+        double delta = 0.0;
+        double out_max = 0.0;
+        std::vector<uint64_t> basis;
+    };
+    std::vector<uint64_t> rk_basis;
     std::vector<uint64_t> sc_basis;
+    auto apply_l2_rank = [&](const L2RankOut& rk) {
+        if (!rk.found || rk.basis.empty()) return;
+        out.rank_found = true;
+        out.ranks = rk.ranks;
+        out.units_per_rank = rk.units_per_rank;
+        out.rank_delta = rk.delta;
+        out.rank_out_max = rk.out_max;
+        rk_basis = rk.basis;
+    };
+    auto clear_rank = [&]() {
+        out.rank_found = false;
+        out.ranks = 0;
+        out.units_per_rank = 0;
+        out.rank_delta = 0.0;
+        out.rank_out_max = 0.0;
+        rk_basis.clear();
+    };
+
     auto run_l2_subchannel = [&](const std::vector<uint64_t>* scope_ch_basis,
                                  bool record_diag,
                                  std::vector<uint64_t>& out_sc_basis,
                                  size_t& out_groups_per_sc,
                                  uint64_t& out_num_sc,
                                  double& out_delta,
-                                 double& out_max_val) -> bool {
+                                 double& out_max_val,
+                                 L2RankOut* out_rk = nullptr) -> bool {
         if (!out.bank_group.found || bg_basis.size() < 2) return false;
         const bool scoped = (scope_ch_basis != nullptr && !scope_ch_basis->empty());
         if (scoped && scope_ch_basis->size() >= bg_basis.size()) return false;
@@ -2779,6 +3085,22 @@ inline HierarchyResult recover_region_hierarchy(
         if (sc.found) {
             const auto orth = detail::orthogonal_masks(bg_basis, sc.kernel);
             if (orth.size() == bg_basis.size() - sc.kernel_dim) {
+                if (out_rk && sc.group_size >= 8) {
+                    const auto rk_split = detail::detect_rank_split_in_kernel(
+                        bg_diffs, sc.kernel, options);
+                    if (rk_split.found) {
+                        const auto rk_orth = detail::orthogonal_masks(bg_basis, rk_split.rank_kernel);
+                        if (rk_orth.size() == bg_basis.size() - rk_split.rank_kernel_dim &&
+                            rk_orth.size() > orth.size()) {
+                            out_rk->found = true;
+                            out_rk->ranks = out.bank_group.bank_groups / rk_split.units_per_rank;
+                            out_rk->units_per_rank = rk_split.units_per_rank;
+                            out_rk->delta = rk_split.coset_med;
+                            out_rk->out_max = rk_split.rest_max;
+                            out_rk->basis = rk_orth;
+                        }
+                    }
+                }
                 out_groups_per_sc = sc.group_size;
                 out_num_sc = out.bank_group.bank_groups / sc.group_size;
                 out_delta = sc.in_med;
@@ -2786,35 +3108,127 @@ inline HierarchyResult recover_region_hierarchy(
                 out_sc_basis = orth;
                 return true;
             }
-        } else if (record_diag) {
-            std::vector<std::pair<double, uint64_t>> ranked;
-            for (const auto& kv : bg_diffs)
-                ranked.push_back(std::make_pair(median_double(kv.second), kv.first));
-            std::sort(ranked.begin(), ranked.end(),
-                      [](const std::pair<double, uint64_t>& a, const std::pair<double, uint64_t>& b) {
-                          return a.first > b.first;
-                      });
-            std::ostringstream ds;
-            ds << "L2(sc) top bg_diffs (bgs=" << seen_bgs.size()
-               << ", dense=" << (use_dense_only ? "yes" : "no")
-               << ", mc_scoped=" << (scoped ? "yes" : "no") << "):";
-            for (size_t i = 0; i < ranked.size() && i < 10; ++i) {
-                ds << " 0x" << std::hex << ranked[i].second << std::dec
-                   << "=" << std::fixed << std::setprecision(1) << ranked[i].first
-                   << "(n=" << bg_diffs[ranked[i].second].size() << ")";
+        } else {
+            const auto l2_coset = detail::detect_dual_rank_coset(
+                bg_diffs, bg_basis.size(), seen_bgs.size(), options, 2, 4);
+            if (l2_coset.found) {
+                const auto rk_orth = detail::orthogonal_masks(bg_basis, l2_coset.rank_kernel);
+                if (out_rk && rk_orth.size() == bg_basis.size() - l2_coset.rank_kernel_dim) {
+                    out_rk->found = true;
+                    out_rk->ranks = out.bank_group.bank_groups / l2_coset.units_per_rank;
+                    out_rk->units_per_rank = l2_coset.units_per_rank;
+                    out_rk->delta = l2_coset.coset_med;
+                    out_rk->out_max = l2_coset.rest_max;
+                    out_rk->basis = rk_orth;
+                }
+                if (l2_coset.units_per_parent < (size_t(1) << bg_basis.size())) {
+                    const auto p_orth = detail::orthogonal_masks(bg_basis, l2_coset.parent_kernel);
+                    if (p_orth.size() == bg_basis.size() - (l2_coset.rank_kernel_dim + 1)) {
+                        out_groups_per_sc = l2_coset.units_per_parent;
+                        out_num_sc = out.bank_group.bank_groups / l2_coset.units_per_parent;
+                        out_delta = l2_coset.coset_med;
+                        out_max_val = l2_coset.out_max;
+                        out_sc_basis = p_orth;
+                        return true;
+                    }
+                }
             }
-            out.diag += ds.str() + "\n";
-            if (!sc.fail_diag.empty()) out.diag += sc.fail_diag;
+            if (record_diag) {
+                std::vector<std::pair<double, uint64_t>> ranked;
+                for (const auto& kv : bg_diffs)
+                    ranked.push_back(std::make_pair(median_double(kv.second), kv.first));
+                std::sort(ranked.begin(), ranked.end(),
+                          [](const std::pair<double, uint64_t>& a, const std::pair<double, uint64_t>& b) {
+                              return a.first > b.first;
+                          });
+                std::ostringstream ds;
+                ds << "L2(sc) top bg_diffs (bgs=" << seen_bgs.size()
+                   << ", dense=" << (use_dense_only ? "yes" : "no")
+                   << ", mc_scoped=" << (scoped ? "yes" : "no") << "):";
+                for (size_t i = 0; i < ranked.size() && i < 10; ++i) {
+                    ds << " 0x" << std::hex << ranked[i].second << std::dec
+                       << "=" << std::fixed << std::setprecision(1) << ranked[i].first
+                       << "(n=" << bg_diffs[ranked[i].second].size() << ")";
+                }
+                out.diag += ds.str() + "\n";
+                if (!sc.fail_diag.empty()) out.diag += sc.fail_diag;
+                if (!l2_coset.fail_diag.empty()) out.diag += l2_coset.fail_diag;
+            }
         }
         return false;
     };
 
     if (out.bank_group.found && bg_basis.size() >= 2 &&
         !(out.channel_found && ch_basis.size() == bg_basis.size())) {
+        L2RankOut l2_rk;
         if (run_l2_subchannel(out.channel_found ? &ch_basis : nullptr, true,
                               sc_basis, out.groups_per_subchannel, out.subchannels,
-                              out.subchannel_delta, out.subchannel_out_max)) {
+                              out.subchannel_delta, out.subchannel_out_max, &l2_rk)) {
             out.subchannel_found = true;
+        }
+        apply_l2_rank(l2_rk);
+    } else if (!out.bank_group.found && !out.subchannel_found && m >= 3) {
+        // L1 dual-rank cross-rank coset fallback (e.g. dual-rank LPDDR4/DDR3 without
+        // bank groups, where same-channel cross-rank tRTRS dominates same-rank diffs).
+        std::vector<double> l1_base(r_banks.size(), 0.0);
+        std::vector<bool> l1_has(r_banks.size(), false);
+        std::vector<double> l1_valid;
+        for (size_t p = 0; p < r_banks.size(); ++p) {
+            std::vector<double> vals;
+            for (size_t q = 0; q < r_banks.size(); ++q) {
+                if (p == q) continue;
+                const double t = timing_of(r_banks[p].index, r_banks[q].index);
+                if (t > 0.0) vals.push_back(t);
+            }
+            if (!vals.empty()) {
+                std::sort(vals.begin(), vals.end());
+                l1_base[p] = vals[vals.size() / 4];
+                l1_has[p] = true;
+                l1_valid.push_back(l1_base[p]);
+            }
+        }
+        if (l1_valid.size() >= 4) {
+            const double l1_gmed = median_double(l1_valid);
+            std::map<uint64_t, std::vector<double>> l1_diffs;
+            for (size_t p = 0; p < r_banks.size(); ++p) {
+                if (!l1_has[p]) continue;
+                for (size_t q = p + 1; q < r_banks.size(); ++q) {
+                    if (!l1_has[q] || r_banks[p].channel != r_banks[q].channel) continue;
+                    const uint64_t d = r_banks[p].code ^ r_banks[q].code;
+                    if (d == 0) continue;
+                    const double t = timing_of(r_banks[p].index, r_banks[q].index);
+                    if (t <= 0.0) continue;
+                    l1_diffs[d].push_back(t - (l1_base[p] + l1_base[q] - l1_gmed));
+                }
+            }
+            const auto l1_coset = detail::detect_dual_rank_coset(
+                l1_diffs, m, r_banks.size(), options, 2, 4);
+            if (l1_coset.found) {
+                const auto rk_orth = detail::orthogonal_masks(work.functions, l1_coset.rank_kernel);
+                if (rk_orth.size() == m - l1_coset.rank_kernel_dim) {
+                    if (!out.channel_found || is_gf2_subspace(ch_basis, rk_orth)) {
+                        out.rank_found = true;
+                        out.ranks = work.bank_count() / l1_coset.units_per_rank;
+                        out.units_per_rank = l1_coset.units_per_rank;
+                        out.rank_delta = l1_coset.coset_med;
+                        out.rank_out_max = l1_coset.rest_max;
+                        rk_basis = rk_orth;
+                    }
+                    if (!out.channel_found && l1_coset.units_per_parent < (size_t(1) << m)) {
+                        const auto p_orth = detail::orthogonal_masks(work.functions, l1_coset.parent_kernel);
+                        if (p_orth.size() == m - (l1_coset.rank_kernel_dim + 1)) {
+                            out.subchannel_found = true;
+                            out.subchannels = work.bank_count() / l1_coset.units_per_parent;
+                            out.groups_per_subchannel = l1_coset.units_per_parent;
+                            out.subchannel_delta = l1_coset.coset_med;
+                            out.subchannel_out_max = l1_coset.out_max;
+                            sc_basis = p_orth;
+                        }
+                    }
+                }
+            } else if (!l1_coset.fail_diag.empty()) {
+                out.diag += l1_coset.fail_diag;
+            }
         }
     }
 
@@ -2842,34 +3256,38 @@ inline HierarchyResult recover_region_hierarchy(
             out.groups_per_subchannel = 0;
             sc_basis.clear();
             if (out.bank_group.found && bg_basis.size() > ch_basis.size() + 1) {
+                L2RankOut inner_rk;
                 if (run_l2_subchannel(&ch_basis, true, sc_basis,
                                       out.groups_per_subchannel, out.subchannels,
-                                      out.subchannel_delta, out.subchannel_out_max)) {
+                                      out.subchannel_delta, out.subchannel_out_max, &inner_rk)) {
                     out.subchannel_found = true;
                 }
+                if (inner_rk.found) apply_l2_rank(inner_rk);
             }
         } else if (!out.subchannel_found && out.bank_group.found &&
                    ch_basis.size() == bg_basis.size()) {
             out.bank_group = BankGroupResult();
             bg_basis.clear();
         }
-    } else if (!work.interleave.enabled() && out.subchannel_found && out.bank_group.found) {
-        // Pure pairwise L2 promotion when no latency skew exists:
+    } else if (!work.interleave.enabled() && out.subchannel_found &&
+               (out.bank_group.found || out.rank_found)) {
+        // Pure pairwise L2 (or L1 dual-rank coset) promotion when no latency skew exists:
         //   - If a strictly finer sub-tier exists inside each L2 coset (e.g.
         //     single-CCD symmetric DDR5), promote the coarse L2 tier to Channel
-        //     and keep the finer tier as Sub-channel.
-        //   - Otherwise (e.g. symmetric multi-channel DDR4 where L1 recovered BGs
-        //     and L2 recovered the channels), promote the lone L2 tier directly
-        //     to Channel / memory controller rather than reporting a sub-channel
-        //     without a parent channel.
+        //     and keep the finer tier as Sub-channel (and any inner Rank).
+        //   - Otherwise (e.g. symmetric multi-channel DDR4 or dual-rank LPDDR4),
+        //     promote the lone parent tier directly to Channel / memory controller
+        //     rather than reporting a sub-channel without a parent channel.
         std::vector<uint64_t> inner_sc;
         size_t inner_gps = 0;
         uint64_t inner_cnt = 0;
         double inner_delta = 0.0, inner_out_max = 0.0;
+        L2RankOut inner_rk;
         const bool has_inner =
+            out.bank_group.found &&
             (bg_basis.size() > sc_basis.size() + 1) &&
             run_l2_subchannel(&sc_basis, false, inner_sc,
-                              inner_gps, inner_cnt, inner_delta, inner_out_max) &&
+                              inner_gps, inner_cnt, inner_delta, inner_out_max, &inner_rk) &&
             inner_sc.size() > sc_basis.size();
 
         out.channel_found = true;
@@ -2884,6 +3302,7 @@ inline HierarchyResult recover_region_hierarchy(
             out.subchannels = inner_cnt;
             out.subchannel_delta = inner_delta;
             out.subchannel_out_max = inner_out_max;
+            if (inner_rk.found) apply_l2_rank(inner_rk);
         } else {
             out.subchannel_found = false;
             out.subchannels = 0;
@@ -2891,6 +3310,7 @@ inline HierarchyResult recover_region_hierarchy(
             out.subchannel_delta = 0.0;
             out.subchannel_out_max = 0.0;
             sc_basis.clear();
+            if (inner_rk.found) apply_l2_rank(inner_rk);
         }
     } else if (can_detect_channels && !out.subchannel_found && out.bank_group.found &&
                out.bank_group.banks_per_group >= 16) {
@@ -2909,15 +3329,30 @@ inline HierarchyResult recover_region_hierarchy(
         bg_basis.clear();
     }
 
-    if (!out.bank_group.found && !out.subchannel_found && !out.channel_found) return out;
+    // Validate strict nesting of rank tier between (sc/ch) and (bg/bank).
+    if (out.rank_found) {
+        const size_t parent_bits = out.subchannel_found ? sc_basis.size()
+                                                        : (out.channel_found ? ch_basis.size() : 0);
+        const bool bad_dim = (rk_basis.size() <= parent_bits) ||
+                             (rk_basis.size() >= m) ||
+                             (out.bank_group.found && rk_basis.size() >= bg_basis.size());
+        const bool bad_sub = (out.channel_found && !is_gf2_subspace(ch_basis, rk_basis)) ||
+                             (out.subchannel_found && !is_gf2_subspace(sc_basis, rk_basis)) ||
+                             (out.bank_group.found && !is_gf2_subspace(rk_basis, bg_basis));
+        if (bad_dim || bad_sub) clear_rank();
+    }
+
+    if (!out.bank_group.found && !out.rank_found && !out.subchannel_found && !out.channel_found)
+        return out;
 
     // Build top-down minimal-weight nested basis ordered lowest-to-highest:
-    //   [bank_part..., bg_part..., sc_part..., ch_part...]
+    //   [bank_part..., bg_part..., rk_part..., sc_part..., ch_part...]
     LinearBasis span;
-    std::vector<uint64_t> ch_part, sc_part, bg_part, bank_part;
+    std::vector<uint64_t> ch_part, sc_part, rk_part, bg_part, bank_part;
 
     const size_t d_ch = out.channel_found ? ch_basis.size() : 0;
     const size_t d_sc = out.subchannel_found ? sc_basis.size() : 0;
+    const size_t d_rk = out.rank_found ? rk_basis.size() : 0;
     const size_t d_bg = out.bank_group.found ? bg_basis.size() : 0;
 
     if (d_ch > 0) {
@@ -2929,13 +3364,19 @@ inline HierarchyResult recover_region_hierarchy(
         sc_part = detail::extend_minimal_basis(span, sc_basis, need_sc);
         if (sc_part.size() != need_sc) return HierarchyResult();
     }
+    if (d_rk > 0) {
+        const size_t above_rk = d_sc ? d_sc : d_ch;
+        const size_t need_rk = d_rk - above_rk;
+        rk_part = detail::extend_minimal_basis(span, rk_basis, need_rk);
+        if (rk_part.size() != need_rk) return HierarchyResult();
+    }
     if (d_bg > 0) {
-        const size_t above_bg = d_sc ? d_sc : d_ch;
+        const size_t above_bg = d_rk ? d_rk : (d_sc ? d_sc : d_ch);
         const size_t need_bg = d_bg - above_bg;
         bg_part = detail::extend_minimal_basis(span, bg_basis, need_bg);
         if (bg_part.size() != need_bg) return HierarchyResult();
     }
-    const size_t above_bank = d_bg ? d_bg : (d_sc ? d_sc : d_ch);
+    const size_t above_bank = d_bg ? d_bg : (d_rk ? d_rk : (d_sc ? d_sc : d_ch));
     const size_t need_bank = m - above_bank;
     bank_part = detail::extend_minimal_basis(span, work.functions, need_bank);
     if (bank_part.size() != need_bank) return HierarchyResult();
@@ -2943,9 +3384,11 @@ inline HierarchyResult recover_region_hierarchy(
     out.nested_functions.reserve(m);
     out.nested_functions.insert(out.nested_functions.end(), bank_part.begin(), bank_part.end());
     out.nested_functions.insert(out.nested_functions.end(), bg_part.begin(), bg_part.end());
+    out.nested_functions.insert(out.nested_functions.end(), rk_part.begin(), rk_part.end());
     out.nested_functions.insert(out.nested_functions.end(), sc_part.begin(), sc_part.end());
     out.nested_functions.insert(out.nested_functions.end(), ch_part.begin(), ch_part.end());
     out.bank_group_bits = d_bg;
+    out.rank_bits = d_rk;
     out.subchannel_bits = d_sc;
     out.channel_bits = d_ch;
     return out;
@@ -2966,6 +3409,7 @@ inline std::vector<HierarchyResult> recover_hierarchy(
         if (!res.nested_functions.empty()) {
             region.functions = res.nested_functions;
             region.bank_group_bits = res.bank_group_bits;
+            region.rank_bits = res.rank_bits;
             region.subchannel_bits = res.subchannel_bits;
             region.channel_bits = res.channel_bits;
         }

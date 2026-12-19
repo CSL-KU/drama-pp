@@ -239,10 +239,30 @@ class CliTests(unittest.TestCase):
             self.assertEqual(out_h, [hex(addr), "85", "21", "5", "2"])
             out_g = self.run_cli("bank_id", "-g", hier, hex(addr)).stdout.split()
             self.assertEqual(out_g, [hex(addr), "85", "21"])
-            # Map without hierarchy prints N/A N/A N/A under -H.
+            # Map without hierarchy prints N/A N/A N/A under -H and N/A under -r.
             self.assertEqual(
                 self.run_cli("bank_id", "-H", no_bg, "0x0").stdout.strip(),
                 "0x0 0 N/A N/A N/A",
+            )
+            self.assertEqual(
+                self.run_cli("bank_id", "-r", no_bg, "0x0").stdout.strip(),
+                "0x0 0 N/A",
+            )
+            # Rank + Channel hierarchy (e.g. TX2 LPDDR4) with bank_id -r and -H.
+            rk_map = directory / "rank_ch.txt"
+            rk_map.write_text(
+                "# Bank-within-rank (3 bits)\n10\n11\n12\n\n"
+                "# Rank-within-channel (1 bit)\n13\n\n"
+                "# Channel / memory controller (2 bits)\n14\n15\n"
+            )
+            rk_addr = (1 << 10) | (1 << 13) | (1 << 15) # bank = 1 + 8 + 32 = 41, rk = 5, ch = 2
+            self.assertEqual(
+                self.run_cli("bank_id", "-r", rk_map, hex(rk_addr)).stdout.split(),
+                [hex(rk_addr), "41", "5"],
+            )
+            self.assertEqual(
+                self.run_cli("bank_id", "-H", rk_map, hex(rk_addr)).stdout.split(),
+                [hex(rk_addr), "41", "N/A", "N/A", "2"],
             )
 
     def test_row_size_cli(self):

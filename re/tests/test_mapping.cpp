@@ -1570,32 +1570,49 @@ int main() {
                 assert(hres.size() == 1);
                 assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 64 &&
                        hres[0].bank_group.banks_per_group == 4);
+                assert(hres[0].rank_found && hres[0].ranks == 8 && hres[0].units_per_rank == 8);
                 assert(hres[0].subchannel_found && hres[0].subchannels == 4 &&
                        hres[0].groups_per_subchannel == 16);
                 assert(hres[0].channel_found && hres[0].channels == 2);
-                assert(rec_a[0].bank_group_bits == 6 && rec_a[0].subchannel_bits == 2 &&
-                       rec_a[0].channel_bits == 1);
+                assert(rec_a[0].bank_group_bits == 6 && rec_a[0].rank_bits == 3 &&
+                       rec_a[0].subchannel_bits == 2 && rec_a[0].channel_bits == 1);
                 assert(rec_a[0].functions.back() == r_ch);
                 std::vector<uint64_t> rec_sc(rec_a[0].functions.end() - 2, rec_a[0].functions.end());
                 assert(same_gf2_span(rec_sc, {r_sc, r_ch}));
+                std::vector<uint64_t> rec_rk(rec_a[0].functions.end() - 3, rec_a[0].functions.end());
+                assert(same_gf2_span(rec_rk, {r_rk, r_sc, r_ch}));
+                assert(rec_a[0].functions[rec_a[0].functions.size() - 3] == r_rk);
+
+                std::ostringstream out;
+                write_map(out, rec_a, false);
+                assert(out.str().find("# BG-within-rank (3 bits)") != std::string::npos);
+                assert(out.str().find("# Rank-within-subchannel (1 bit)") != std::string::npos);
+                assert(out.str().find("# Subchannel-within-channel (1 bit)") != std::string::npos);
+                std::istringstream in(out.str());
+                const auto rt = read_map(in);
+                assert(rt.size() == 1 && rt[0].bank_group_bits == 6 && rt[0].rank_bits == 3 &&
+                       rt[0].subchannel_bits == 2 && rt[0].channel_bits == 1);
             }
 
             // 4B: With ZERO serialized latency skew (single-CCD symmetric DDR5):
-            //     pure nested L2 recovers 2 Channels + 4 Sub-channels + 64 Bank Groups!
+            //     pure nested L2 recovers 2 Channels + 4 Sub-channels + 8 Ranks + 64 Bank Groups!
             {
                 auto rec_b = rec256;
                 const auto hres = recover_hierarchy(sets256, rec_b, nt_t);
                 assert(hres.size() == 1);
                 assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 64 &&
                        hres[0].bank_group.banks_per_group == 4);
+                assert(hres[0].rank_found && hres[0].ranks == 8 && hres[0].units_per_rank == 8);
                 assert(hres[0].subchannel_found && hres[0].subchannels == 4 &&
                        hres[0].groups_per_subchannel == 16);
                 assert(hres[0].channel_found && hres[0].channels == 2);
-                assert(rec_b[0].bank_group_bits == 6 && rec_b[0].subchannel_bits == 2 &&
-                       rec_b[0].channel_bits == 1);
+                assert(rec_b[0].bank_group_bits == 6 && rec_b[0].rank_bits == 3 &&
+                       rec_b[0].subchannel_bits == 2 && rec_b[0].channel_bits == 1);
                 assert(rec_b[0].functions.back() == r_ch);
                 std::vector<uint64_t> rec_sc(rec_b[0].functions.end() - 2, rec_b[0].functions.end());
                 assert(same_gf2_span(rec_sc, {r_sc, r_ch}));
+                std::vector<uint64_t> rec_rk(rec_b[0].functions.end() - 3, rec_b[0].functions.end());
+                assert(same_gf2_span(rec_rk, {r_rk, r_sc, r_ch}));
             }
         }
 
@@ -1849,6 +1866,124 @@ int main() {
             write_map(out, rec96, true);
             assert(out.str().find("# BG-within-subchannel (2 bits)") != std::string::npos);
             assert(out.str().find("# Subchannel (1 bit)") != std::string::npos);
+        }
+
+        // 8. Dual-rank LPDDR4 without bank groups (Jetson TX2 64-bank model:
+        //    4 symmetric 32-bit channels x 2 ranks/ch x 8 banks/rank).
+        //    Cross-rank same-channel turnaround forms an 8-element affine coset (+21 ticks)
+        //    above same-rank same-channel (+7 ticks) and cross-channel (~0 ticks), recovering
+        //    all 3 levels: Channel (2 bits), Rank-within-channel (1 bit), Bank-within-rank (3 bits).
+        {
+            const uint64_t tx_rk  = bits({31, 32});
+            const uint64_t tx_f1  = bits({10, 11, 17, 19, 21, 23, 27, 28});
+            const uint64_t tx_f2  = bits({10, 16, 17, 18, 19, 25, 26, 29});
+            const uint64_t tx_f3  = bits({11, 12, 13, 14, 15, 22, 26, 27, 30});
+            const uint64_t tx_f4  = bits({11, 14, 16, 18, 20, 22, 23, 28, 31});
+            const uint64_t tx_f5  = bits({12, 15, 18, 19, 20, 22, 24, 27, 28, 29});
+            const uint64_t tx_ch0 = tx_f2 ^ tx_f4;
+            const uint64_t tx_ch1 = tx_f1 ^ tx_f3 ^ tx_f5;
+
+            Region tx2;
+            tx2.first = 0x80000000ULL;
+            tx2.last  = 0x27fffffffULL;
+            tx2.functions = {tx_rk, tx_f1, tx_f2, tx_f3, tx_f4, tx_f5};
+            const auto sets64 = samples({tx2}, 24, 18601);
+            SolverOptions opt;
+            opt.low = 6;
+            opt.high = 35;
+            auto rec64 = recover(sets64, {}, opt);
+            assert(rec64.size() == 1 && rec64[0].functions.size() == 6);
+
+            const size_t N = sets64.size();
+            std::vector<std::vector<double>> pw_t(N, std::vector<double>(N, 0.0));
+            std::vector<std::vector<double>> flat_lats(N, std::vector<double>(1, 1510.0));
+            std::mt19937_64 rng(18602);
+            std::normal_distribution<double> noise(0.0, 1.2);
+            std::uniform_real_distribution<double> uni(0.0, 1.0);
+            for (size_t i = 0; i < N; ++i) {
+                flat_lats[i][0] = 1510.0 + noise(rng);
+                const uint64_t ai = sets64[i].front();
+                const uint64_t chi = parity(ai & tx_ch0) | (parity(ai & tx_ch1) << 1);
+                const uint64_t rki = parity(ai & tx_rk);
+                for (size_t j = i + 1; j < N; ++j) {
+                    const uint64_t aj = sets64[j].front();
+                    const uint64_t chj = parity(aj & tx_ch0) | (parity(aj & tx_ch1) << 1);
+                    const uint64_t rkj = parity(aj & tx_rk);
+                    double t = 376.0 + noise(rng);
+                    if (chi == chj) {
+                        if (rki != rkj) t += 21.0;
+                        else t += ((chi == 1 || chi == 2) ? 10.0 : 2.5);
+                    } else if (uni(rng) < 0.12) {
+                        t += 22.0; // model TX2 bimodal DC CIVAC phase-flip noise
+                    }
+                    pw_t[i][j] = pw_t[j][i] = t;
+                }
+            }
+
+            const auto hres = recover_hierarchy(sets64, rec64, pw_t, BankGroupOptions(), nullptr, &flat_lats);
+            assert(hres.size() == 1);
+            assert(!hres[0].bank_group.found && !hres[0].subchannel_found);
+            assert(hres[0].channel_found && hres[0].channels == 4);
+            assert(hres[0].rank_found && hres[0].ranks == 8 && hres[0].units_per_rank == 8);
+            assert(rec64[0].bank_group_bits == 0 && rec64[0].rank_bits == 3 &&
+                   rec64[0].subchannel_bits == 0 && rec64[0].channel_bits == 2);
+            std::vector<uint64_t> rec_ch(rec64[0].functions.end() - 2, rec64[0].functions.end());
+            assert(same_gf2_span(rec_ch, {tx_ch0, tx_ch1}));
+            assert(rec64[0].functions[3] == tx_rk);
+
+            std::ostringstream out;
+            write_map(out, rec64, false);
+            assert(out.str().find("# Bank-within-rank (3 bits)") != std::string::npos);
+            assert(out.str().find("# Rank-within-channel (1 bit)") != std::string::npos);
+            assert(out.str().find("# Channel / memory controller (2 bits)") != std::string::npos);
+            std::istringstream in(out.str());
+            const auto rt = read_map(in);
+            assert(rt.size() == 1 && rt[0].bank_group_bits == 0 && rt[0].rank_bits == 3 &&
+                   rt[0].subchannel_bits == 0 && rt[0].channel_bits == 2);
+            assert(has_ranks(rt) && rt[0].rank_count() == 8 && rt[0].channel_count() == 4);
+            for (const auto& bank : sets64) {
+                const uint64_t a = bank.front();
+                assert(rank_id(rt, a) == bank_id(rt, a) / 8);
+                assert(channel_id(rt, a) == bank_id(rt, a) / 16);
+            }
+        }
+
+        // 9. Single-channel dual-rank LPDDR4/DDR3 (16 banks = 1 ch x 2 rk x 8 bk):
+        //    recovers Rank (1 bit) + Bank-within-rank (3 bits) with no false channel split.
+        {
+            const uint64_t s_b0 = bits({13, 17});
+            const uint64_t s_b1 = bits({14, 18});
+            const uint64_t s_b2 = bits({15, 19});
+            const uint64_t s_rk = bits({31});
+            Region single_2r;
+            single_2r.first = 0x10000000ULL;
+            single_2r.last  = 0xffffffffULL;
+            single_2r.functions = {s_b0, s_b1, s_b2, s_rk};
+            const auto sets16 = samples({single_2r}, 24, 18603);
+            SolverOptions opt;
+            opt.low = 6;
+            opt.high = 32;
+            auto rec16 = recover(sets16, {}, opt);
+            const size_t N = sets16.size();
+            std::vector<std::vector<double>> pw_t(N, std::vector<double>(N, 0.0));
+            std::mt19937_64 rng(18604);
+            std::normal_distribution<double> noise(0.0, 0.5);
+            for (size_t i = 0; i < N; ++i) {
+                const uint64_t rki = parity(sets16[i].front() & s_rk);
+                for (size_t j = i + 1; j < N; ++j) {
+                    const uint64_t rkj = parity(sets16[j].front() & s_rk);
+                    pw_t[i][j] = pw_t[j][i] = 300.0 + (rki != rkj ? 18.0 : 0.0) + noise(rng);
+                }
+            }
+            const auto hres = recover_hierarchy(sets16, rec16, pw_t);
+            assert(hres.size() == 1);
+            assert(!hres[0].bank_group.found && !hres[0].subchannel_found && !hres[0].channel_found);
+            assert(hres[0].rank_found && hres[0].ranks == 2 && hres[0].units_per_rank == 8);
+            assert(rec16[0].rank_bits == 1 && rec16[0].functions.back() == s_rk);
+            std::ostringstream out;
+            write_map(out, rec16, false);
+            assert(out.str().find("# Bank-within-rank (3 bits)") != std::string::npos);
+            assert(out.str().find("# Rank (1 bit)") != std::string::npos);
         }
     }
 

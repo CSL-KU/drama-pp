@@ -151,20 +151,31 @@ Same-controller pairs satisfy $`D(d) \approx 0`$, whereas cross-controller pairs
 * **Coset Interval Separation:** Partition units into the $`C`$ cosets of $`K_{\text{ch}}`$ (trimming 10% tails when coset size $`\ge 8`$), let $`w_{\max}`$ be the maximum within-coset latency spread, sort cosets by median latency, and require strictly disjoint intervals ($`\text{hi}_{i-1} < \text{lo}_i`$) and median separation $`\ge \max(1.5, 1.5 w_{\max})`$.
 * **Tier Promotion:** If $`s = 0`$ (every unit of the coarsest pairwise tier is its own distinct memory controller), promote that tier directly to `Channel / memory controller` and clear the redundant `subchannel` or `bank_group` label. This cleanly handles multi-controller LPDDR4 platforms without bank groups (e.g., Jetson TX2).
 
-### 4.5 Top-Down Minimal-Weight Nested Basis & Map Format
+### 4.5 Dual-Rank Affine-Coset & Rank Recovery
 
-Once the nested subspaces $`V_{\text{ch}} \subseteq V_{\text{subch}} \subseteq V_{\text{BG}} \subseteq V_{\text{bank}}`$ are recovered, `extend_minimal_basis()` ([mapping_solver.h](mapping_solver.h#L1866-L1890)) builds a canonical basis **top-down** (coarsest to finest), picking the shortest-weight linearly independent masks at each tier, and concatenates them **lowest-to-highest**:
+On dual-rank platforms where alternating cross-rank accesses incur a larger rank-to-rank turnaround penalty (`tRTRS` / ODT switching) than same-rank inter-bank accesses—such as paired-BL16 dual-rank LPDDR4 (e.g., Jetson TX2) or dual-rank DDR5 (e.g., Ryzen 9 9900X)—the top $`2^q`$ XOR diffs form an **affine coset** $`C = r \oplus K_{\text{rank}}`$ ($`0 \notin C`$) rather than a linear subspace containing $`0`$.
+
+`detect_dual_rank_coset()` and `detect_rank_split_in_kernel()` ([mapping_solver.h](mapping_solver.h)) exploit this structure directly:
+
+1. **Affine-coset closure:** Given the top $`k_{\text{rk}} = 2^q`$ ($`q \ge 2`$) diffs $`C`$ with representative $`r`$, translate by $`r`$ to obtain $`K_{\text{rank}} = \lbrace r \oplus x : x \in C \rbrace`$ and verify that $`K_{\text{rank}}`$ is closed under XOR.
+2. **Simultaneous rank & parent recovery:** Whenever $`C`$ is an exact affine coset cleanly separated above the remaining diffs, $`K_{\text{rank}}`$ directly defines the **rank** subspace ($`V_{\text{rank}} = K_{\text{rank}}^\perp`$) and $`K_{\text{parent}} = K_{\text{rank}} \cup C`$ directly defines the enclosing **channel / sub-channel** subspace ($`V_{\text{parent}} = K_{\text{parent}}^\perp`$).
+3. **L1 & L2 integration:** At L1 (when no bank-group subspace was found, e.g., LPDDR4/DDR3 without bank groups), `detect_dual_rank_coset()` recovers both `Rank-within-channel` and `Channel` (or `Rank` alone on single-channel 2R systems). At L2 (above bank groups, e.g., dual-rank DDR4/DDR5), `detect_rank_split_in_kernel()` splits an already-recovered dual-rank sub-channel/channel subspace into `BG-within-rank` and `Rank-within-subchannel` / `Rank-within-channel`.
+
+### 4.6 Top-Down Minimal-Weight Nested Basis & Map Format
+
+Once the nested subspaces $`V_{\text{ch}} \subseteq V_{\text{subch}} \subseteq V_{\text{rank}} \subseteq V_{\text{BG}} \subseteq V_{\text{bank}}`$ are recovered, `extend_minimal_basis()` ([mapping_solver.h](mapping_solver.h)) builds a canonical basis **top-down** (coarsest to finest), picking the shortest-weight linearly independent masks at each tier, and concatenates them **lowest-to-highest**:
 
 $$
-\texttt{functions} = \left[\underbrace{b_0, \dots}_{\text{Bank-within-BG}}, \quad \underbrace{g_0, \dots}_{\text{BG-within-subch}}, \quad \underbrace{s_0, \dots}_{\text{Subch-within-ch}}, \quad \underbrace{c_0, \dots}_{\text{Channel}}\right]
+\texttt{functions} = \left[\underbrace{b_0, \dots}_{\text{Bank}}, \quad \underbrace{g_0, \dots}_{\text{BG}}, \quad \underbrace{r_0, \dots}_{\text{Rank}}, \quad \underbrace{s_0, \dots}_{\text{Subch}}, \quad \underbrace{c_0, \dots}_{\text{Channel}}\right]
 $$
 
-This guarantees that every tier ID is a simple bit-shift of `bank_id` (contiguous blocks of bank IDs per bank group, sub-channel, and channel):
+This guarantees that every tier ID is a simple bit-shift of `bank_id` (contiguous blocks of bank IDs per bank group, rank, sub-channel, and channel):
 * `bank_group_id = bank_id >> (m - bank_group_bits)`
+* `rank_id       = bank_id >> (m - rank_bits)`
 * `subchannel_id = bank_id >> (m - subchannel_bits)`
 * `channel_id    = bank_id >> (m - channel_bits)`
 
-In `map.txt` ([bank_mapping.h](bank_mapping.h#L242-L501)), tiers are serialized as plain XOR bit lines grouped by `#` section headers (`# Bank-within-BG`, `# BG-within-subchannel`, `# Subchannel-within-channel`, `# Channel / memory controller`). This keeps `map.txt` **100% backward-compatible** with legacy parsers that ignore `#` comments, while `read_map()` round-trips all hierarchy bit counts for `bank_id -g` and `bank_id -H` ([bank_id.cpp](bank_id.cpp#L55-L115)).
+In `map.txt` ([bank_mapping.h](bank_mapping.h)), tiers are serialized as plain XOR bit lines grouped by `#` section headers (e.g., `# Bank-within-BG`, `# BG-within-rank`, `# Rank-within-channel`, `# Subchannel-within-channel`, `# Channel / memory controller`). This keeps `map.txt` **100% backward-compatible** with legacy parsers that ignore `#` comments, while `read_map()` round-trips all hierarchy bit counts for `bank_id -g`, `bank_id -r`, and `bank_id -H` ([bank_id.cpp](bank_id.cpp)).
 
 ---
 
@@ -248,6 +259,34 @@ Recovered nested `map.txt`:
 
 Sub-channel detection (`L2`) cleanly rejects noise (`in=0.5`, `out_max=0.5`), producing zero false sub-channel tiers on DDR4.
 
+### 5.4 Empirical Evaluation on NVIDIA Jetson TX2 (Dual-Rank 128-bit LPDDR4)
+
+On NVIDIA Jetson TX2 (8 GiB, 4 × `K4F6E304HB-MGCJ` LPDDR4 packages = 128 physical banks operating as 64 logical banks across 4 × 32-bit lockstep channels × 2 ranks/channel × 8 banks/rank, 4 KiB effective row size), single-address baseline latencies are symmetric across all 4 channels (`1509–1511` ticks), and LPDDR4 has no bank groups. Probing all 64 banks (`sudo ./measure -P map.txt -g 5 -v 2`) exposes an exact 8-element cross-rank turnaround affine coset at L1 (`+24.0` to `+25.0` ticks) cleanly above same-rank same-channel pairs (`+9.5` to `+11.0` ticks) and cross-channel pairs (`<= +1.0` tick), recovering all 3 tiers automatically:
+
+| Hierarchy Level | Count | Bits | Detection Method | Measured Signal |
+| :--- | :---: | :---: | :--- | :--- |
+| **Banks** | 64 | 6 | Row-buffer conflict | 64 sets, 0 mismatches |
+| **Ranks** | 8 (`2/ch`) | 3 (`1` within ch) | L1 affine-coset (`tRTRS` turnaround) | Cross-rank coset `+24.0..+25.0` vs. same-rank max `+11.0` |
+| **Channels** | 4 | 2 | L1 affine-coset union ($`K_{\text{rank}} \cup C`$) | `min gap 23.0` vs. cross-channel `out_max = +1.0` (`sigma = 0.0`) |
+
+Recovered nested `map.txt`:
+
+```text
+# Bank-within-rank (3 bits)
+10 11 17 19 21 23 27 28
+10 16 17 18 19 25 26 29
+11 12 13 14 15 22 26 27 30
+
+# Rank-within-channel (1 bit)
+31 32
+
+# Channel / memory controller (2 bits)
+11 13 18 19 21 22 24 25 27 28 30 31
+10 13 14 17 18 20 21 23 24 26 27 29 30
+```
+
+*(Because TX2's 8 GiB RAM starts at `0x80000000`, `31 32` is algebraically $`1 \oplus \text{DA}[32]`$—the exact 4 GiB Rank-0 vs. Rank-1 split.)*
+
 ---
 
 ## 6. Cross-Platform Behavior & Limitations
@@ -255,26 +294,25 @@ Sub-channel detection (`L2`) cleanly rejects noise (`in=0.5`, `out_max=0.5`), pr
 | Architecture | Expected `drama++` Recovery Behavior |
 | :--- | :--- |
 | **LPDDR5 BL32 (Orin Nano / NX / AGX)** | Full 4-level hierarchy: `Bank-within-BG`, `BG-within-subchannel`, `Subchannel-within-channel`, `Channel / memory controller`. |
-| **DDR5 (Dual-channel, dual 32-bit sub-ch/DIMM)** | Full 4-level hierarchy (`Bank-within-BG`, `BG-within-subchannel`, `Subchannel-within-channel`, `Channel / memory controller`) via `x86_64` `movntdq` + dense BG-representative pass (or `interleave`/`selector` / latency skew). |
-| **DDR4 (Symmetric dual/quad-channel, `x86_64`)** | Full 3-level hierarchy: `Bank-within-BG`, `BG-within-channel`, `Channel / memory controller` via 2-stage `movntdq` + pre-flushed streaming-read fallback (or `interleave` / `selector` for 3-ch / asymmetric DIMMs). |
-| **Paired-BL16 LPDDR4/4X, single MC (RPi 4 / 5)** | Logical banks only (half of physical banks); hierarchy detector cleanly returns `not detected` and emits standard flat map. |
-| **Paired-BL16 LPDDR4/4X, multi-MC (Jetson TX1 / TX2)** | Logical banks + `Channel / memory controller` (tier promotion prevents mislabeling channels as bank groups). |
+| **DDR5 (Dual-channel, dual 32-bit sub-ch/DIMM)** | Full 4- or 5-level hierarchy (`Bank-within-BG`, `BG-within-rank`, `Rank-within-subchannel` when dual-rank turnaround separates ranks, `Subchannel-within-channel`, `Channel / memory controller`). |
+| **DDR4 (Symmetric dual/quad-channel, `x86_64`)** | Full 3-level hierarchy (`Bank-within-BG`, `BG-within-channel`, `Channel / memory controller`), plus `Rank-within-channel` on dual-rank configurations with measurable cross-rank turnaround. |
+| **Paired-BL16 LPDDR4/4X, single MC (RPi 4 / 5)** | Logical banks (plus `Rank` on dual-rank systems with measurable `tRTRS`); single-rank cleanly emits standard flat map. |
+| **Paired-BL16 LPDDR4/4X, multi-channel (Jetson TX2)** | Full 3-level hierarchy: `Bank-within-rank`, `Rank-within-channel`, `Channel / memory controller` via L1 dual-rank affine-coset recovery (or `Channel / memory controller` via tier promotion on single-rank multi-MC). |
 
 ### Known Limitations & Future Extensions
-1. **Symmetric Multi-Channel Systems on Non-`x86_64` Platforms Without Latency Skew:** On `x86_64`, the 2-stage `movntdq` + pre-flushed streaming-read fallback resolves symmetric channels even under uniform single-Home-Agent latency. Extending the same non-temporal/streaming-bandwidth fallback to AArch64 (`STNP` / `DC CIVAC` pre-flushed reads) would cover symmetric ARM64 servers with zero controller latency skew.
-2. **Rank Selection Within a Shared Channel:** Ranks sharing a channel DQ/CA bus do not scale bandwidth independently and do not exhibit a large `tCCD_L` penalty. Separating ranks requires dedicated probes targeting rank-to-rank bus turnaround (`tRTRS` on alternating write→read bursts, typically 1–3 ns) or the Four Activate Window (`tFAW` across $`\ge 5`$ concurrent row misses).
-3. **Symmetric LPDDR4 Channel-vs-BG Ambiguity:** If a symmetric LPDDR4 platform has *no* bank groups and *no* controller latency skew, yet exhibits strong pairwise bus contention across all 8 banks of a channel, a single pairwise timing probe cannot distinguish an 8-bank/BG geometry (e.g., 32 Gb DDR5) from an 8-bank/channel LPDDR4 geometry without a secondary bandwidth or `tFAW` probe.
+1. **Symmetric Single-Rank Multi-Channel Systems on Non-`x86_64` Platforms:** On dual-rank ARM64 platforms like TX2, cross-rank turnaround exposes both ranks and channels in the standard pairwise probe. On *single-rank* symmetric ARM64 servers with zero controller latency skew and no bank-group/channel contention in single-thread `DC CIVAC` loops, channels may require a dedicated multi-core bandwidth probe (noting that on Cortex-A57, shared L2/ACE bandwidth ceilings can prevent 2 cores from saturating a single 32-bit LPDDR4 channel).
+2. **Rank Selection When Cross-Rank Turnaround Is Masked:** On platforms where read-only cross-rank `tRTRS` is too small to separate from same-rank pairs, separating ranks requires write-to-read turnaround (`tWTR`/`tRTW`) or `tFAW` probes.
+3. **Symmetric Single-Rank LPDDR4 Channel-vs-BG Ambiguity:** If a single-rank symmetric LPDDR4 platform has *no* bank groups and *no* controller latency skew, yet exhibits strong pairwise bus contention across all 8 banks of a channel, a single pairwise timing probe cannot distinguish an 8-bank/BG geometry from an 8-bank/channel LPDDR4 geometry without a secondary bandwidth or `tFAW` probe.
 
 ---
 
 ## 7. Verification Suite
 
 Unit and CLI regression coverage in [tests/test_mapping.cpp](tests/test_mapping.cpp) and [tests/test_cli.py](tests/test_cli.py) (`make test`) validates:
-* Full 4-level Orin-like recovery (128 banks $`\to`$ 32 BGs $`\to`$ 8 sub-channels $`\to`$ 4 channels) under controller skew, sub-channel tier, Gaussian noise, and 3% cache-conflict outliers.
-* Sparse anchor-matrix recovery (24 anchors out of 128 banks).
-* Non-power-of-two 3-channel interleaved DDR4/5 bank-group recovery (`12` bank groups across 3 channels).
-* Paired-BL16 LPDDR4 multi-controller promotion (TX2-style 64-bank model with pairwise contention + 4 distinct controllers $`\to`$ promotes cleanly to `Channel / memory controller`).
-* Explicit serialized single-address latency channel recovery when pairwise timings have zero controller skew.
-* Symmetric `x86_64` DDR4 pairwise bandwidth hierarchy recovery: quad-channel (64-bank Haswell-E model with noisy L3-slice latencies guarding against `s=0` singleton-coset false positives), dual-channel (32-bank 50%/50% split), and single-channel (16-bank negative channel test).
+* Full 4-level Orin Nano / AGX Orin recovery (128 / 256 banks $`\to`$ BGs $`\to`$ sub-channels $`\to`$ MCs) under controller skew, multi-cluster latency vectors, and noise.
+* Full 5-level dual-rank DDR5 recovery (Ryzen 9 9900X 256-bank model: `64 BGs` $`\to`$ `8 Ranks` $`\to`$ `4 Sub-channels` $`\to`$ `2 Channels`, both with 2-CCD latency skew and single-CCD symmetric).
+* Full 3-level dual-rank LPDDR4 recovery (Jetson TX2 64-bank model: `8 banks/rank` $`\to`$ `2 ranks/channel` (`31 32`) $`\to`$ `4 Channels` under symmetric latencies and bimodal `DC CIVAC` phase noise) plus single-channel 2R recovery (`Rank` + `Bank-within-rank`).
+* Non-power-of-two 3-channel interleaved DDR4/5 bank-group & sub-channel recovery.
+* Symmetric `x86_64` DDR4 pairwise bandwidth hierarchy recovery (quad-, dual-, and single-channel) and DDR3 1R/2R channel promotion.
 * Negative tests: pure noise and random outlier spikes produce zero false hierarchy detections.
-* Map serialization round-trips (flat, sectioned, comment-grouped hierarchy, legacy `bank_group` keyword, malformed rejection) and `bank_id -g` / `bank_id -H` CLI outputs.
+* Map serialization round-trips (flat, sectioned, comment-grouped hierarchy including `# Rank`, legacy `bank_group` keyword, malformed rejection) and `bank_id -g` / `bank_id -r` / `bank_id -H` CLI outputs.

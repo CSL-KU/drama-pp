@@ -79,10 +79,11 @@ struct Region {
     std::vector<uint64_t> functions;
     // Nested DRAM hierarchy counts (each is the number of trailing functions in
     // `functions` belonging to that level and above, or 0 when undetected):
-    //   0 <= channel_bits <= subchannel_bits <= bank_group_bits < functions.size()
+    //   0 <= channel_bits <= subchannel_bits <= rank_bits <= bank_group_bits < functions.size()
     // Ordering of `functions` (low bit to high bit):
-    //   [bank-within-BG..., BG-within-subchannel..., subchannel-within-channel..., channel...]
+    //   [bank-within-BG..., BG-within-rank..., rank-within-subchannel..., subchannel-within-channel..., channel...]
     size_t bank_group_bits = 0;
+    size_t rank_bits = 0;
     size_t subchannel_bits = 0;
     size_t channel_bits = 0;
 
@@ -160,6 +161,20 @@ struct Region {
         if (!has_bank_groups())
             throw std::runtime_error("region has no bank-group functions");
         return suffix_color(address, bank_group_bits);
+    }
+
+    bool has_ranks() const {
+        return rank_bits > 0 && rank_bits < functions.size();
+    }
+
+    uint64_t rank_count() const {
+        return has_ranks() ? suffix_count(rank_bits, "rank") : 0;
+    }
+
+    uint64_t rank_color(uint64_t address) const {
+        if (!has_ranks())
+            throw std::runtime_error("region has no rank functions");
+        return suffix_color(address, rank_bits);
     }
 
     bool has_subchannels() const {
@@ -240,9 +255,10 @@ inline bool starts_with(const std::string& text, const char* prefix) {
 }
 
 inline std::vector<Region> read_map(std::istream& input) {
-    enum class Tier { None = 0, Bank = 1, BankGroup = 2, Subchannel = 3, Channel = 4 };
+    enum class Tier { None = 0, Bank = 1, BankGroup = 2, Rank = 3, Subchannel = 4, Channel = 5 };
     struct TierCounts {
         size_t bg = 0;
+        size_t rk = 0;
         size_t sc = 0;
         size_t ch = 0;
     };
@@ -263,6 +279,7 @@ inline std::vector<Region> read_map(std::istream& input) {
             if (starts_with(comment, "Bank-within-")) next_tier = Tier::Bank;
             else if (starts_with(comment, "BG-within-") || starts_with(comment, "Bank-group"))
                 next_tier = Tier::BankGroup;
+            else if (starts_with(comment, "Rank")) next_tier = Tier::Rank;
             else if (starts_with(comment, "Subchannel")) next_tier = Tier::Subchannel;
             else if (starts_with(comment, "Channel")) next_tier = Tier::Channel;
             if (next_tier != Tier::None) {
@@ -379,6 +396,7 @@ inline std::vector<Region> read_map(std::istream& input) {
                     std::istringstream bits(line);
                     regions.back().functions.push_back(read_mask(bits));
                     if (tier == Tier::BankGroup) ++counts.back().bg;
+                    else if (tier == Tier::Rank) ++counts.back().rk;
                     else if (tier == Tier::Subchannel) ++counts.back().sc;
                     else if (tier == Tier::Channel) ++counts.back().ch;
                     if (regions.back().functions.size() > 63)
@@ -397,8 +415,10 @@ inline std::vector<Region> read_map(std::istream& input) {
         if (region.functions.empty()) throw std::runtime_error("region has no bank functions");
         region.channel_bits = c.ch;
         region.subchannel_bits = c.sc ? (c.sc + c.ch) : 0;
-        region.bank_group_bits = c.bg ? (c.bg + c.sc + c.ch) : 0;
+        region.rank_bits = c.rk ? (c.rk + c.sc + c.ch) : 0;
+        region.bank_group_bits = c.bg ? (c.bg + c.rk + c.sc + c.ch) : 0;
         if (region.bank_group_bits >= region.functions.size() ||
+            region.rank_bits >= region.functions.size() ||
             region.subchannel_bits >= region.functions.size() ||
             region.channel_bits >= region.functions.size())
             throw std::runtime_error("region has no lower-level bank functions");
@@ -447,53 +467,46 @@ inline void write_map(std::ostream& output, const std::vector<Region>& regions, 
         }
         const size_t m = region.functions.size();
         const size_t bg = region.bank_group_bits;
+        const size_t rk = region.rank_bits;
         const size_t sc = region.subchannel_bits;
         const size_t ch = region.channel_bits;
-        if (bg == 0 && sc == 0 && ch == 0) {
+        if (bg == 0 && rk == 0 && sc == 0 && ch == 0) {
             for (auto function : region.functions) write_mask(output, function);
             continue;
         }
-        if (bg >= m || sc >= m || ch >= m ||
-            (bg && sc && sc >= bg) || (bg && ch && ch >= bg) || (sc && ch && ch >= sc))
+        if (bg >= m || rk >= m || sc >= m || ch >= m ||
+            (bg && rk && rk >= bg) || (bg && sc && sc >= bg) || (bg && ch && ch >= bg) ||
+            (rk && sc && sc >= rk) || (rk && ch && ch >= rk) ||
+            (sc && ch && ch >= sc))
             throw std::runtime_error("invalid nested hierarchy bit counts in region");
 
-        struct Section { const char* label; size_t start; size_t end; };
-        std::vector<Section> sections;
-        const size_t p_bg = bg ? (m - bg) : m;
-        const size_t p_sc = sc ? (m - sc) : m;
-        const size_t p_ch = ch ? (m - ch) : m;
+        struct TierInfo {
+            size_t pos;
+            const char* within_suffix; // used by child tier: "<Child>-within-<within_suffix>"
+            const char* child_prefix;  // used when this tier has a parent: "<child_prefix>-within-<Parent>"
+            const char* top_label;     // used when this tier is the coarsest tier
+        };
+        std::vector<TierInfo> upper;
+        if (bg) upper.push_back({m - bg, "BG", "BG", "Bank-group"});
+        if (rk) upper.push_back({m - rk, "rank", "Rank", "Rank"});
+        if (sc) upper.push_back({m - sc, "subchannel", "Subchannel", "Subchannel"});
+        if (ch) upper.push_back({m - ch, "channel", "Channel", "Channel / memory controller"});
 
-        if (bg && sc && ch) {
-            sections.push_back({"Bank-within-BG", 0, p_bg});
-            sections.push_back({"BG-within-subchannel", p_bg, p_sc});
-            sections.push_back({"Subchannel-within-channel", p_sc, p_ch});
-            sections.push_back({"Channel / memory controller", p_ch, m});
-        } else if (bg && ch) {
-            sections.push_back({"Bank-within-BG", 0, p_bg});
-            sections.push_back({"BG-within-channel", p_bg, p_ch});
-            sections.push_back({"Channel / memory controller", p_ch, m});
-        } else if (bg && sc) {
-            sections.push_back({"Bank-within-BG", 0, p_bg});
-            sections.push_back({"BG-within-subchannel", p_bg, p_sc});
-            sections.push_back({"Subchannel", p_sc, m});
-        } else if (bg) {
-            sections.push_back({"Bank-within-BG", 0, p_bg});
-            sections.push_back({"Bank-group", p_bg, m});
-        } else if (sc && ch) {
-            sections.push_back({"Bank-within-subchannel", 0, p_sc});
-            sections.push_back({"Subchannel-within-channel", p_sc, p_ch});
-            sections.push_back({"Channel / memory controller", p_ch, m});
-        } else if (sc) {
-            sections.push_back({"Bank-within-subchannel", 0, p_sc});
-            sections.push_back({"Subchannel", p_sc, m});
-        } else {
-            sections.push_back({"Bank-within-channel", 0, p_ch});
-            sections.push_back({"Channel / memory controller", p_ch, m});
+        struct Section { std::string label; size_t start; size_t end; };
+        std::vector<Section> sections;
+        sections.push_back({std::string("Bank-within-") + upper[0].within_suffix, 0, upper[0].pos});
+        for (size_t u = 0; u < upper.size(); ++u) {
+            const size_t start = upper[u].pos;
+            const size_t end = (u + 1 < upper.size()) ? upper[u + 1].pos : m;
+            std::string label = (u + 1 < upper.size())
+                                    ? (std::string(upper[u].child_prefix) + "-within-" + upper[u + 1].within_suffix)
+                                    : std::string(upper[u].top_label);
+            sections.push_back({std::move(label), start, end});
         }
 
         for (size_t s = 0; s < sections.size(); ++s) {
             if (s) output << '\n';
-            write_tier_header(output, sections[s].label, sections[s].end - sections[s].start);
+            write_tier_header(output, sections[s].label.c_str(), sections[s].end - sections[s].start);
             for (size_t j = sections[s].start; j < sections[s].end; ++j)
                 write_mask(output, region.functions[j]);
         }
@@ -522,6 +535,12 @@ inline uint64_t bank_id(const std::vector<Region>& regions, uint64_t address) {
 inline bool has_bank_groups(const std::vector<Region>& regions) {
     for (const auto& region : regions)
         if (region.has_bank_groups()) return true;
+    return false;
+}
+
+inline bool has_ranks(const std::vector<Region>& regions) {
+    for (const auto& region : regions)
+        if (region.has_ranks()) return true;
     return false;
 }
 
@@ -567,6 +586,37 @@ inline uint64_t bank_group_id(const std::vector<Region>& regions, uint64_t addre
     uint64_t result = 0;
     if (!try_bank_group_id(regions, address, result))
         throw std::runtime_error("matching region has no bank-group functions");
+    return result;
+}
+
+inline bool try_rank_id(const std::vector<Region>& regions, uint64_t address, uint64_t& out) {
+    uint64_t offset = 0, result = 0;
+    bool matched = false;
+    bool has_rk = false;
+    for (const auto& region : regions) {
+        const uint64_t count = region.rank_count();
+        if (offset > UINT64_MAX - count)
+            throw std::runtime_error("rank code space exceeds 64 bits");
+        if (region.contains(address)) {
+            if (matched) throw std::runtime_error("physical address matches overlapping regions");
+            matched = true;
+            if (region.has_ranks()) {
+                has_rk = true;
+                result = offset + region.rank_color(address);
+            }
+        }
+        offset += count;
+    }
+    if (!matched) throw std::runtime_error("physical address is outside the mapped regions");
+    if (!has_rk) return false;
+    out = result;
+    return true;
+}
+
+inline uint64_t rank_id(const std::vector<Region>& regions, uint64_t address) {
+    uint64_t result = 0;
+    if (!try_rank_id(regions, address, result))
+        throw std::runtime_error("matching region has no rank functions");
     return result;
 }
 
