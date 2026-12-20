@@ -3658,6 +3658,9 @@ inline HierarchyResult recover_region_hierarchy(
                             for (uint64_t c2 : kv.second)
                                 if (c1 != c2) in_page_diffs.insert(c1 ^ c2);
                     }
+                    // 1-2 intra-page bank bits produce at most 3 nonzero XOR diffs;
+                    // ignore wide sets (e.g. non-power-of-two interleave division).
+                    if (in_page_diffs.size() > 3) in_page_diffs.clear();
                 }
 
                 const auto frb = detail::detect_fast_rank_bg_pair(
