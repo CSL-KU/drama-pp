@@ -737,47 +737,64 @@ static std::vector<std::vector<const uint8_t*>> collect_bank_read_lines(
             }
             if (!any_range) continue;
 
-            // Check how many distinct banks fall inside this OS page. When only a
-            // few banks (<= 4) share a page (e.g., RPi 5 16 KB pages with bit 12
-            // toggling between 2 banks) and the mapping has ample page headroom,
-            // assign each physical OS page to at most ONE bank so two streaming
-            // cores never alias through the hardware prefetcher within a shared page.
-            size_t page_banks[5];
-            size_t n_page_banks = 0;
-            bool many_banks = false;
-            for (size_t cl = 0; cl < g_page_size; cl += 64) {
-                uint64_t bid = 0;
-                if (!fast_bank_id(regions, pg_pa + cl, bid)) continue;
-                auto it = bid_to_idx.find(bid);
-                if (it == bid_to_idx.end()) continue;
-                const size_t bidx = it->second;
-                bool dup = false;
-                for (size_t k = 0; k < n_page_banks; ++k) {
-                    if (page_banks[k] == bidx) { dup = true; break; }
-                }
-                if (!dup) {
-                    if (n_page_banks >= 4) { many_banks = true; break; }
-                    page_banks[n_page_banks++] = bidx;
-                }
-            }
-            if (n_page_banks == 0) continue;
-
+            // On large-page kernels (> 4 KB, e.g. RPi 5 16 KB pages with bit 12
+            // toggling between 2 banks at 4 KB boundaries), assign each OS page
+            // to at most ONE bank when <= 4 banks share the page and no two banks
+            // interleave inside the same 4 KB sub-page. Do NOT split banks that
+            // interleave within a 4 KB page (bits 6..11, e.g. Intel x86 channel
+            // or BG0 bits): an intra-4 KB L2 streamer/adjacent-line prefetcher
+            // still fetches the sibling bank's lines from Core 0's page, so
+            // putting the sibling bank on disjoint pages causes cross-row
+            // same-bank row-buffer conflicts instead of lockstep row hits.
             bool single_bank_page = false;
             size_t chosen_bidx = n;
-            if (!many_banks && n_page_banks > 1) {
-                const size_t lines_per_bank = std::max<size_t>(1, lines_per_page / n_page_banks);
-                const size_t pages_per_bank = (target_lines + lines_per_bank - 1) / lines_per_bank;
-                if (total_pages >= initial_banks * pages_per_bank * 4) {
-                    single_bank_page = true;
-                    size_t best_sz = target_lines;
-                    for (size_t k = 0; k < n_page_banks; ++k) {
-                        const size_t bidx = page_banks[k];
-                        if (collected[bidx].size() < best_sz) {
-                            best_sz = collected[bidx].size();
-                            chosen_bidx = bidx;
+            if (g_page_size > 4096) {
+                size_t page_banks[5];
+                size_t n_page_banks = 0;
+                bool many_banks = false;
+                bool subpage_interleaved = false;
+                for (size_t sub = 0; sub < g_page_size && !many_banks && !subpage_interleaved; sub += 4096) {
+                    const size_t sub_end = std::min(sub + 4096, g_page_size);
+                    size_t sub_bidx = n;
+                    for (size_t cl = sub; cl < sub_end; cl += 64) {
+                        uint64_t bid = 0;
+                        if (!fast_bank_id(regions, pg_pa + cl, bid)) continue;
+                        auto it = bid_to_idx.find(bid);
+                        if (it == bid_to_idx.end()) continue;
+                        const size_t bidx = it->second;
+                        if (sub_bidx == n) {
+                            sub_bidx = bidx;
+                        } else if (bidx != sub_bidx) {
+                            subpage_interleaved = true;
+                            break;
+                        }
+                        bool dup = false;
+                        for (size_t k = 0; k < n_page_banks; ++k) {
+                            if (page_banks[k] == bidx) { dup = true; break; }
+                        }
+                        if (!dup) {
+                            if (n_page_banks >= 4) { many_banks = true; break; }
+                            page_banks[n_page_banks++] = bidx;
                         }
                     }
-                    if (chosen_bidx == n) continue;
+                }
+                if (n_page_banks == 0 && !many_banks && !subpage_interleaved) continue;
+
+                if (!many_banks && !subpage_interleaved && n_page_banks > 1) {
+                    const size_t lines_per_bank = std::max<size_t>(1, lines_per_page / n_page_banks);
+                    const size_t pages_per_bank = (target_lines + lines_per_bank - 1) / lines_per_bank;
+                    if (total_pages >= initial_banks * pages_per_bank * 4) {
+                        single_bank_page = true;
+                        size_t best_sz = target_lines;
+                        for (size_t k = 0; k < n_page_banks; ++k) {
+                            const size_t bidx = page_banks[k];
+                            if (collected[bidx].size() < best_sz) {
+                                best_sz = collected[bidx].size();
+                                chosen_bidx = bidx;
+                            }
+                        }
+                        if (chosen_bidx == n) continue;
+                    }
                 }
             }
 
