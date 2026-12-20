@@ -1600,17 +1600,7 @@ inline std::vector<Region> recover(const BankSets& sets, std::vector<Region> ran
         throw std::runtime_error("max_outlier_rate must be in [0, 0.5)");
     if (sets.empty()) throw std::runtime_error("no same-bank sets to solve");
     if (ranges.empty()) {
-        Region region;
-        if (options.automatic) {
-            region.first = UINT64_MAX;
-            region.last = 0;
-            for (const auto& set : sets)
-                for (auto address : set) {
-                    region.first = std::min(region.first, address & ~uint64_t(4095));
-                    region.last = std::max(region.last, address | uint64_t(4095));
-                }
-        }
-        ranges.push_back(region);
+        ranges.push_back(Region());
     }
     std::sort(ranges.begin(), ranges.end(), [](const Region& a, const Region& b) { return a.first < b.first; });
     for (size_t i = 1; i < ranges.size(); ++i)

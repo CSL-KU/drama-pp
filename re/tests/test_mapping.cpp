@@ -63,7 +63,8 @@ static void verify(const BankSets& banks, const std::vector<Region>& map) {
 }
 
 // Test unseen addresses against the generating controller, not just the
-// equations used for fitting. Automatic maps only claim their sampled envelope.
+// equations used for fitting. Maps with offset/interleave lower clamps may not
+// cover addresses below their valid base.
 static void verify_predictions(const std::vector<Region>& truth, const BankSets& training,
                                const std::vector<Region>& recovered) {
     const auto unseen = samples(truth, 20, 1234567);
@@ -124,6 +125,7 @@ int main() {
     must_fail([&] { recover(asymmetric, {}, uniform); });
     const auto split = recover(asymmetric, {}, automatic);
     assert(split.size() == 3);
+    for (const auto& region : split) assert(region.first == 0 && region.last == UINT64_MAX);
     verify(asymmetric, split);
     verify_predictions({a, b, c}, asymmetric, split);
     std::set<uint64_t> global_colors;
@@ -143,7 +145,8 @@ int main() {
     const auto ranged_sets = samples({lower, upper});
     const auto ranged = recover(ranged_sets, {}, automatic);
     assert(ranged.size() == 2);
-    assert(ranged[0].last == boundary - 1 && ranged[1].first == boundary);
+    assert(ranged[0].first == 0 && ranged[0].last == boundary - 1 &&
+           ranged[1].first == boundary && ranged[1].last == UINT64_MAX);
     assert(ranged[0].selectors.empty() && ranged[1].selectors.empty());
     verify(ranged_sets, ranged);
     verify_predictions({lower, upper}, ranged_sets, ranged);
