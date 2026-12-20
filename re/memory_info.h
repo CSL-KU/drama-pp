@@ -152,6 +152,7 @@ struct MemoryDetectPaths {
         "/sys/bus/i2c/drivers/spd5118",
         "/sys/bus/i2c/drivers/ee1004",
         "/sys/bus/i2c/drivers/at24",
+        "/sys/bus/i2c/drivers/eeprom",
     };
     std::string edac_mc_dir = "/sys/devices/system/edac/mc";
 };
@@ -211,8 +212,36 @@ inline bool read_binary_file(const std::string& path, std::vector<uint8_t>& out,
     return !out.empty();
 }
 
+// Decode BIOS hex-encoded ASCII part numbers such as "0x484D5434..." -> "HMT4...".
+inline std::string decode_hex_ascii(const std::string& raw) {
+    if (raw.size() < 10 || raw[0] != '0' || (raw[1] != 'x' && raw[1] != 'X')) return std::string();
+    const size_t hex_len = raw.size() - 2;
+    if ((hex_len & 1u) != 0) return std::string();
+    auto hex_val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    std::string decoded;
+    decoded.reserve(hex_len / 2);
+    size_t printable = 0;
+    for (size_t i = 2; i < raw.size(); i += 2) {
+        const int hi = hex_val(raw[i]);
+        const int lo = hex_val(raw[i + 1]);
+        if (hi < 0 || lo < 0) return std::string();
+        const unsigned char ch = static_cast<unsigned char>((hi << 4) | lo);
+        if (ch == 0) continue;
+        if (ch < 0x20 || ch > 0x7E) return std::string();
+        decoded.push_back(static_cast<char>(ch));
+        if (!std::isspace(ch)) ++printable;
+    }
+    if (printable < 4) return std::string();
+    return trim_string(decoded);
+}
+
 // Parse explicit JEDEC rank/width notation such as "1Rx16", "2Rx8", "2Rx4" if present.
-inline void parse_part_number_hints(const std::string& part, uint8_t& ranks, uint8_t& dev_width) {
+inline void parse_part_number_hints_str(const std::string& part, uint8_t& ranks, uint8_t& dev_width) {
     for (size_t i = 0; i + 3 < part.size(); ++i) {
         const char rc = part[i];
         if (rc != '1' && rc != '2' && rc != '4' && rc != '8') continue;
@@ -246,6 +275,16 @@ inline void parse_part_number_hints(const std::string& part, uint8_t& ranks, uin
     }
 }
 
+inline void parse_part_number_hints(const std::string& part, uint8_t& ranks, uint8_t& dev_width) {
+    parse_part_number_hints_str(part, ranks, dev_width);
+    if (ranks == 0 || dev_width == 0) {
+        const std::string decoded = decode_hex_ascii(part);
+        if (!decoded.empty()) {
+            parse_part_number_hints_str(decoded, ranks, dev_width);
+        }
+    }
+}
+
 inline void finalize_device_banks(MemoryDeviceInfo& dev, std::vector<std::string>& warnings) {
     if (dev.type == MemoryType::Unknown ||
         dev.type == MemoryType::HBM ||
@@ -264,17 +303,32 @@ inline void finalize_device_banks(MemoryDeviceInfo& dev, std::vector<std::string
     const std::string label = !dev.locator.empty() ? dev.locator : "memory device";
     uint8_t eff_ranks = dev.ranks;
     bool exact = true;
-    if (eff_ranks == 0) {
-        eff_ranks = 1;
-        exact = false;
-        warnings.push_back("Rank unknown for " + label + "; assuming 1R");
-    }
-    const uint8_t log_mult = (dev.logical_ranks_per_pkg > 0) ? dev.logical_ranks_per_pkg : 1;
     const uint16_t bus_width = (dev.data_width > 0 && dev.data_width != 0xFFFF)
                                    ? dev.data_width
                                    : ((dev.total_width > 0 && dev.total_width != 0xFFFF)
                                           ? dev.total_width
                                           : 0);
+    if (eff_ranks == 0) {
+        exact = false;
+        if (dev.type == MemoryType::DDR3 && dev.size_mib >= 8192) {
+            const uint8_t ddr3_ch = (bus_width >= 64) ? static_cast<uint8_t>(bus_width / 64) : 1;
+            const uint64_t per_ch_mib = dev.size_mib / ddr3_ch;
+            if (per_ch_mib >= 32768) {
+                eff_ranks = 4;
+                warnings.push_back("Rank unknown for " + label + "; assuming 4R based on DDR3 capacity");
+            } else if (per_ch_mib >= 8192) {
+                eff_ranks = 2;
+                warnings.push_back("Rank unknown for " + label + "; assuming 2R based on DDR3 capacity");
+            } else {
+                eff_ranks = 1;
+                warnings.push_back("Rank unknown for " + label + "; assuming 1R");
+            }
+        } else {
+            eff_ranks = 1;
+            warnings.push_back("Rank unknown for " + label + "; assuming 1R");
+        }
+    }
+    const uint8_t log_mult = (dev.logical_ranks_per_pkg > 0) ? dev.logical_ranks_per_pkg : 1;
 
     uint8_t subch = dev.subchannels;
     uint8_t bpsr = dev.banks_per_subchannel_rank;

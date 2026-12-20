@@ -3107,6 +3107,85 @@ int main() {
             std::remove((root + "/DMI").c_str());
             rmdir(root.c_str());
         }
+
+        // 8. DDR3 SMBIOS 2.4 unknown-rank capacity heuristic, hex-encoded ASCII part
+        //    number decoding, and legacy `eeprom` SPD driver default path.
+        {
+            // Default SPD paths include legacy DDR3 `eeprom` driver.
+            const MemoryDetectPaths default_paths;
+            assert(std::find(default_paths.spd_driver_dirs.begin(),
+                             default_paths.spd_driver_dirs.end(),
+                             "/sys/bus/i2c/drivers/eeprom") !=
+                   default_paths.spd_driver_dirs.end());
+
+            // 8A: 2x 8 GiB DDR3 with SMBIOS 2.4 (27-byte Type 17, no rank byte,
+            //     unknown widths, hex-encoded Hynix part number) -> 32 banks (estimated 2R).
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x0028, 0x03);
+            auto append_smbios24_ddr3 = [&](uint16_t handle, uint16_t size_mib,
+                                            const std::string& locator, const std::string& part) {
+                const uint8_t slen = 0x1B; // 27 bytes (SMBIOS 2.4: stops before Attributes@0x1B)
+                const size_t start = dmi.size();
+                dmi.resize(start + slen, 0);
+                dmi[start + 0] = 17;
+                dmi[start + 1] = slen;
+                dmi[start + 2] = static_cast<uint8_t>(handle & 0xFFu);
+                dmi[start + 3] = static_cast<uint8_t>(handle >> 8);
+                dmi[start + 4] = 0x28;
+                dmi[start + 5] = 0x00;
+                dmi[start + 8] = 0xFF; dmi[start + 9] = 0xFF;   // Total Width: Unknown
+                dmi[start + 10] = 0xFF; dmi[start + 11] = 0xFF; // Data Width: Unknown
+                dmi[start + 12] = static_cast<uint8_t>(size_mib & 0xFFu);
+                dmi[start + 13] = static_cast<uint8_t>(size_mib >> 8);
+                dmi[start + 0x0E] = 0x0D; // SODIMM
+                dmi[start + 0x12] = 0x18; // DDR3
+                dmi[start + 0x10] = 1;
+                dmi[start + 0x1A] = 2;
+                dmi.insert(dmi.end(), locator.begin(), locator.end());
+                dmi.push_back(0);
+                dmi.insert(dmi.end(), part.begin(), part.end());
+                dmi.push_back(0);
+                dmi.push_back(0);
+            };
+            append_smbios24_ddr3(0x002A, 8192, "DIMM0", "0x484D5434314753364D465238432D50422020");
+            append_smbios24_ddr3(0x002C, 8192, "DIMM0", "0x484D5434314753364D465238432D50422020");
+            append_type127(dmi);
+
+            const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
+            assert(info.memory_type == MemoryType::DDR3);
+            assert(info.devices.size() == 2);
+            assert(info.total_banks == 32);
+            assert(!info.exact);
+            assert(info.warnings.size() == 2);
+            assert(info.warnings[0].find("2R") != std::string::npos);
+
+            // 8B: 2x 4 GiB DDR3 with unknown rank still assumes 1R (16 banks, estimated).
+            std::vector<uint8_t> dmi4;
+            append_type16(dmi4, 0x0028, 0x03);
+            append_type17(dmi4, 0x002A, 0x0028, 64, 64, 4096, 0x18, 0, "DIMM0", "");
+            append_type17(dmi4, 0x002C, 0x0028, 64, 64, 4096, 0x18, 0, "DIMM1", "");
+            append_type127(dmi4);
+            const auto info4 = parse_smbios_dmi_table(dmi4.data(), dmi4.size());
+            assert(info4.memory_type == MemoryType::DDR3 && info4.total_banks == 16 && !info4.exact);
+
+            // 8C: 1x 32 GiB DDR3 with unknown rank assumes 4R (32 banks, estimated).
+            std::vector<uint8_t> dmi32;
+            append_type16(dmi32, 0x0028, 0x03);
+            append_type17(dmi32, 0x002A, 0x0028, 72, 64, 32768, 0x18, 0, "DIMM0", "");
+            append_type127(dmi32);
+            const auto info32 = parse_smbios_dmi_table(dmi32.data(), dmi32.size());
+            assert(info32.memory_type == MemoryType::DDR3 && info32.total_banks == 32 && !info32.exact);
+
+            // 8D: Hex-encoded ASCII part number containing "2Rx8" ("OEM-2Rx8") yields exact 2R.
+            std::vector<uint8_t> dmi_hex;
+            append_type16(dmi_hex, 0x0028, 0x03);
+            append_type17(dmi_hex, 0x002A, 0x0028, 64, 64, 4096, 0x18, 0, "DIMM0", "0x4F454D2D32527838");
+            append_type127(dmi_hex);
+            const auto info_hex = parse_smbios_dmi_table(dmi_hex.data(), dmi_hex.size());
+            assert(info_hex.memory_type == MemoryType::DDR3 && info_hex.devices.size() == 1);
+            assert(info_hex.devices[0].ranks == 2 && info_hex.devices[0].device_width == 8);
+            assert(info_hex.total_banks == 16 && info_hex.exact);
+        }
     }
 
     std::cout << "Mapping solver and format tests passed\n";
