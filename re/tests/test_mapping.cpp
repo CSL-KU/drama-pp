@@ -872,7 +872,8 @@ int main() {
             assert(aligned[1].functions[k] == (aligned[0].functions[k] & low33));
         }
 
-        // Also test hierarchy alignment: Region 0 detects BG (3 bits = 8 BGs, 2 banks/BG),
+        // Also test hierarchy alignment: Region 0 detects BG (2 bits = 4 BGs, 4 banks/BG,
+        // spanning {g0, g2} which includes the weight-6/weight-4 projected tie pair),
         // Region 1 has uniform noise (0 BG bits) -> Region 1 still aligns its basis order
         // to Region 0's projected nested basis without fabricating BG metadata on Region 1.
         const size_t N = rank_sets.size();
@@ -882,11 +883,11 @@ int main() {
         for (size_t i = 0; i < N; ++i) {
             const uint64_t ai = rank_sets[i].front();
             const bool in_r0_i = aligned[0].contains(ai);
-            const uint64_t bgi = parity(ai & g0) | (parity(ai & g1) << 1) | (parity(ai & g2) << 2);
+            const uint64_t bgi = parity(ai & g0) | (parity(ai & g2) << 1);
             for (size_t j = i + 1; j < N; ++j) {
                 const uint64_t aj = rank_sets[j].front();
                 const bool in_r0_j = aligned[0].contains(aj);
-                const uint64_t bgj = parity(aj & g0) | (parity(aj & g1) << 1) | (parity(aj & g2) << 2);
+                const uint64_t bgj = parity(aj & g0) | (parity(aj & g2) << 1);
                 double t = 500.0 + noise(rng);
                 if (in_r0_i && in_r0_j && bgi == bgj) t += 25.0;
                 timings[i][j] = timings[j][i] = t;
@@ -894,21 +895,21 @@ int main() {
         }
         auto aligned_h = aligned;
         const auto hres = recover_hierarchy(rank_sets, aligned_h, timings);
-        assert(hres.size() == 2 && aligned_h[0].bank_group_bits == 3 && aligned_h[1].bank_group_bits == 0);
+        assert(hres.size() == 2 && aligned_h[0].bank_group_bits == 2 && aligned_h[1].bank_group_bits == 0);
         for (size_t k = 0; k < 4; ++k) {
             assert(aligned_h[1].functions[k] == (aligned_h[0].functions[k] & low33));
         }
 
-        // When BOTH regions detect the same BG hierarchy, both keep bank_group_bits == 3
+        // When BOTH regions detect the same BG hierarchy, both keep bank_group_bits == 2
         // and display identical projected masks line-for-line.
         for (size_t i = 0; i < N; ++i) {
             const uint64_t ai = rank_sets[i].front();
             const bool in_r1_i = aligned[1].contains(ai);
-            const uint64_t bgi = parity(ai & g0) | (parity(ai & g1) << 1) | (parity(ai & g2) << 2);
+            const uint64_t bgi = parity(ai & g0) | (parity(ai & g2) << 1);
             for (size_t j = i + 1; j < N; ++j) {
                 const uint64_t aj = rank_sets[j].front();
                 const bool in_r1_j = aligned[1].contains(aj);
-                const uint64_t bgj = parity(aj & g0) | (parity(aj & g1) << 1) | (parity(aj & g2) << 2);
+                const uint64_t bgj = parity(aj & g0) | (parity(aj & g2) << 1);
                 if (in_r1_i && in_r1_j && bgi == bgj) {
                     timings[i][j] += 25.0;
                     timings[j][i] += 25.0;
@@ -917,8 +918,8 @@ int main() {
         }
         auto aligned_both = aligned;
         const auto hres_both = recover_hierarchy(rank_sets, aligned_both, timings);
-        assert(hres_both.size() == 2 && aligned_both[0].bank_group_bits == 3 &&
-               aligned_both[1].bank_group_bits == 3);
+        assert(hres_both.size() == 2 && aligned_both[0].bank_group_bits == 2 &&
+               aligned_both[1].bank_group_bits == 2);
         for (size_t k = 0; k < 4; ++k) {
             assert(aligned_both[1].functions[k] == (aligned_both[0].functions[k] & low33));
             assert(hres_both[1].nested_functions[k] == aligned_both[1].functions[k]);
@@ -2063,6 +2064,112 @@ int main() {
                 const uint64_t a = bank.front();
                 assert(channel_id(rt, a) == bank_id(rt, a) / 8);
             }
+        }
+
+        // 11. Single-rank 2-channel 64-bit LPDDR4 without bank groups (Jetson Nano 16-bank
+        //     model: 2 symmetric 32-bit channels x 8 banks/channel, flat serialized latency).
+        //     Pairwise same-channel contention (k=8) must promote directly to 2 Channels
+        //     without mislabeling as 8-bank Bank-groups.
+        {
+            const uint64_t n_f0 = bits({10, 12, 14, 16, 17, 21, 25, 27, 28});
+            const uint64_t n_f1 = bits({10, 16, 17, 18, 22, 23, 27, 29, 30});
+            const uint64_t n_f2 = bits({13, 19, 20, 21, 24, 25, 26, 28, 31});
+            const uint64_t n_f3 = bits({10, 11, 13, 15, 16, 20, 22, 24, 25, 29});
+            const uint64_t n_ch = n_f1 ^ n_f2; // 10 13 16..31 (Tegra X1 channel hash)
+            Region nano;
+            nano.first = 0x80000000ULL;
+            nano.last  = 0x17fffffffULL;
+            nano.functions = {n_f0, n_f1, n_f2, n_f3};
+            const auto sets16 = samples({nano}, 24, 18607);
+            SolverOptions opt;
+            opt.low = 6;
+            opt.high = 32;
+            auto rec16 = recover(sets16, {}, opt);
+            assert(rec16.size() == 1 && rec16[0].functions.size() == 4);
+            const size_t N = sets16.size();
+            assert(N == 16);
+
+            std::mt19937_64 rng(18608);
+            std::normal_distribution<double> pw_noise(0.0, 0.35);
+            std::normal_distribution<double> lat_noise(0.0, 0.6);
+            std::vector<std::vector<double>> pw_t(N, std::vector<double>(N, 0.0));
+            std::vector<std::vector<double>> sym_lats(N, std::vector<double>(1, 0.0));
+            for (size_t i = 0; i < N; ++i) {
+                sym_lats[i][0] = 778.0 + lat_noise(rng);
+                const uint64_t chi = parity(sets16[i].front() & n_ch);
+                for (size_t j = i + 1; j < N; ++j) {
+                    const uint64_t chj = parity(sets16[j].front() & n_ch);
+                    pw_t[i][j] = pw_t[j][i] = 400.0 + (chi == chj ? 4.0 : 0.0) + pw_noise(rng);
+                }
+            }
+
+            const auto hres = recover_hierarchy(
+                sets16, rec16, pw_t, BankGroupOptions(), nullptr, &sym_lats, nullptr);
+            assert(hres.size() == 1);
+            assert(!hres[0].bank_group.found && !hres[0].rank_found && !hres[0].subchannel_found);
+            assert(hres[0].channel_found && hres[0].channel_from_pairwise && hres[0].channels == 2);
+            assert(rec16[0].bank_group_bits == 0 && rec16[0].rank_bits == 0 &&
+                   rec16[0].subchannel_bits == 0 && rec16[0].channel_bits == 1);
+            assert(rec16[0].functions.back() == n_ch);
+            assert(same_gf2_span(rec16[0].functions, nano.functions));
+
+            std::ostringstream out;
+            write_map(out, rec16, false);
+            assert(out.str().find("# Bank-within-channel (3 bits)") != std::string::npos);
+            assert(out.str().find("# Channel / memory controller (1 bit)") != std::string::npos);
+            assert(out.str().find("Bank-group") == std::string::npos);
+            std::istringstream in(out.str());
+            const auto rt = read_map(in);
+            assert(rt.size() == 1 && rt[0].channel_bits == 1 && rt[0].channel_count() == 2);
+            for (const auto& bank : sets16) {
+                const uint64_t a = bank.front();
+                assert(channel_id(rt, a) == bank_id(rt, a) / 8);
+            }
+        }
+
+        // 12. Spurious k=2 artifact guard at bank level (Raspberry Pi 5 8 GiB LPDDR4X
+        //     model: bits {12, 30, 31, 32}, where a single-bit shared-16KB-page prefetcher
+        //     artifact elevates d = bit12 by +5.8 cycles/line with 100% pair separation).
+        //     Neither L1(bg) nor L3(ch-bw) may accept a k=2 (2 banks/group) partition.
+        {
+            Region rpi5;
+            rpi5.first = 0x0ULL;
+            rpi5.last  = 0x1ffffffffULL;
+            rpi5.functions = {bits({12}), bits({30}), bits({31}), bits({32})};
+            const auto sets16 = samples({rpi5}, 24, 18609);
+            SolverOptions opt;
+            opt.low = 6;
+            opt.high = 33;
+            auto rec16 = recover(sets16, {}, opt);
+            assert(rec16.size() == 1 && rec16[0].functions.size() == 4);
+            const size_t N = sets16.size();
+            assert(N == 16);
+
+            std::mt19937_64 rng(18610);
+            std::normal_distribution<double> noise(0.0, 0.35);
+            std::vector<std::vector<double>> flat_pw(N, std::vector<double>(N, 0.0));
+            std::vector<std::vector<double>> bw_k2(N, std::vector<double>(N, 0.0));
+            std::vector<std::vector<double>> sym_lats(N, std::vector<double>(1, 0.0));
+            const uint64_t hi_mask = bits({30, 31, 32});
+            for (size_t i = 0; i < N; ++i) {
+                sym_lats[i][0] = 1476.0 + noise(rng);
+                const uint64_t hi_i = sets16[i].front() & hi_mask;
+                for (size_t j = i + 1; j < N; ++j) {
+                    const uint64_t hi_j = sets16[j].front() & hi_mask;
+                    flat_pw[i][j] = flat_pw[j][i] = 350.0 + noise(rng);
+                    bw_k2[i][j] = bw_k2[j][i] = 30.0 + (hi_i == hi_j ? 5.8 : 0.0) + noise(rng);
+                }
+            }
+
+            // Must reject k=2 in both L1(bg) and L3(ch-bw).
+            auto rec_bg = rec16;
+            const auto bg_chk = recover_region_bank_groups(sets16, rec_bg[0], bw_k2);
+            assert(!bg_chk.found);
+            const auto hres = recover_hierarchy(
+                sets16, rec16, flat_pw, BankGroupOptions(), nullptr, &sym_lats, &bw_k2);
+            assert(hres.size() == 1 && !hres[0].bank_group.found && !hres[0].rank_found &&
+                   !hres[0].subchannel_found && !hres[0].channel_found);
+            assert(rec16[0].bank_group_bits == 0 && rec16[0].channel_bits == 0);
         }
     }
 

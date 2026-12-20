@@ -373,14 +373,25 @@ static std::vector<std::vector<double>> probe_bank_groups(
     std::vector<std::vector<double>> timings(n, std::vector<double>(n, 0.0));
     if (n < 4) return timings;
 
-    const size_t bg_inner = std::max<size_t>(num_reads_inner, 50);
-    const size_t bg_outer = 2;
-    const size_t pairs_per_bank = 3;
+    const size_t base_inner = std::max<size_t>(num_reads_inner, 50);
+    size_t small_min_inner = 50;
+#if defined(__aarch64__)
+    {
+        uint64_t freq = 0;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        // On low-frequency AArch64 timers (e.g., Tegra X1 19.2 MHz), amplify
+        // inner reads for small bank counts (<= 32 banks) so small same-channel
+        // deltas don't quantize in 0.5-tick steps, while staying away from
+        // integer LPDDR4 tREFI multiples (~110 iters ~= 5.3 * tREFI).
+        if (freq > 0 && freq <= 25000000ULL) small_min_inner = 110;
+    }
+#endif
 
     // Warm up CPU/memory clocks for ~250ms so DVFS settles before probing.
     warmup_clocks(live_sets, 0.25);
 
-    auto measure_banks = [&](size_t a, size_t b) -> double {
+    auto measure_banks = [&](size_t a, size_t b,
+                             size_t inner, size_t outer, size_t pairs_per_bank) -> double {
         const auto& sa = live_sets[a];
         const auto& sb = live_sets[b];
         if (sa.empty() || sb.empty()) return 0.0;
@@ -399,7 +410,7 @@ static std::vector<std::vector<double>> probe_bank_groups(
                 }
             }
             if (!found_pair && k > 0) continue;
-            const uint64_t t = getTimingUnscaled(sa[ia].first, sb[ib].first, bg_outer, bg_inner);
+            const uint64_t t = getTimingUnscaled(sa[ia].first, sb[ib].first, outer, inner);
             if (t < best) best = t;
         }
         return (best == UINT64_MAX) ? 0.0 : double(best);
@@ -416,33 +427,51 @@ static std::vector<std::vector<double>> probe_bank_groups(
     }
 
     // Stage A: Per-region pairwise probe (dense for <= 128 banks, 32 anchors/region for > 128).
+    // For small regions (<= 32 banks, <= 496 pairs), take the min over more outer
+    // reps and address pairs to suppress tREFI refresh-boundary steps and bimodal
+    // Cortex-A57 DC CIVAC phase flips, which otherwise distort small-n XOR-diff medians.
     std::vector<bool> sparse_region(regions.size(), false);
     for (size_t r = 0; r < regions.size(); ++r) {
         const auto& rb = region_banks[r];
         const size_t nr = rb.size();
         if (nr < 4) continue;
+        const bool small_region = (nr <= 32);
+        const size_t r_inner = std::max<size_t>(
+            num_reads_inner, small_region ? small_min_inner : 50);
+        const size_t r_outer = 2;
+        const size_t r_pairs = small_region ? 20 : 3;
         if (nr <= 128) {
             logInfo("Region %zu: probing %zu x %zu inter-bank timings (inner=%zu)...\n",
-                    r, nr, nr, bg_inner);
+                    r, nr, nr, r_inner);
             for (size_t a = 0; a < nr; ++a) {
                 for (size_t b = a + 1; b < nr; ++b) {
                     const size_t ia = rb[a], ib = rb[b];
                     if (timings[ia][ib] > 0.0) continue;
-                    const double t = measure_banks(ia, ib);
+                    const double t = measure_banks(ia, ib, r_inner, r_outer, r_pairs);
                     timings[ia][ib] = timings[ib][ia] = t;
+                }
+            }
+            if (verbosity >= 3 && nr <= 32) {
+                logDebug("Region %zu raw pairwise matrix (%zu x %zu):\n", r, nr, nr);
+                for (size_t a = 0; a < nr; ++a) {
+                    fprintf(stderr, "  b%02zu:", a);
+                    for (size_t b = 0; b < nr; ++b) {
+                        fprintf(stderr, " %4.0f", timings[rb[a]][rb[b]]);
+                    }
+                    fprintf(stderr, "\n");
                 }
             }
         } else {
             sparse_region[r] = true;
             const size_t anchors = 32;
             logInfo("Region %zu: probing %zu anchor banks against %zu banks (inner=%zu)...\n",
-                    r, anchors, nr, bg_inner);
+                    r, anchors, nr, base_inner);
             for (size_t k = 0; k < anchors; ++k) {
                 const size_t ia = rb[(k * nr) / anchors];
                 for (size_t b = 0; b < nr; ++b) {
                     const size_t ib = rb[b];
                     if (ia == ib || timings[ia][ib] > 0.0) continue;
-                    const double t = measure_banks(ia, ib);
+                    const double t = measure_banks(ia, ib, base_inner, 2, 3);
                     timings[ia][ib] = timings[ib][ia] = t;
                 }
             }
@@ -486,14 +515,14 @@ static std::vector<std::vector<double>> probe_bank_groups(
                 for (size_t idx : kv.second) reps.push_back(std::make_pair(kv.first, idx));
 
             logInfo("Region %zu: dense sub-channel probe (%zu reps across %zu bank groups, inner=%zu)...\n",
-                    r, reps.size(), by_bg.size(), bg_inner);
+                    r, reps.size(), by_bg.size(), base_inner);
             for (size_t a = 0; a < reps.size(); ++a) {
                 for (size_t b = a + 1; b < reps.size(); ++b) {
                     if (reps[a].first.first != reps[b].first.first) continue; // same interleave ch
                     if (reps[a].first.second == reps[b].first.second) continue; // skip same BG
                     const size_t ia = reps[a].second, ib = reps[b].second;
                     if (timings[ia][ib] > 0.0) continue;
-                    const double t = measure_banks(ia, ib);
+                    const double t = measure_banks(ia, ib, base_inner, 2, 3);
                     timings[ia][ib] = timings[ib][ia] = t;
                 }
             }
@@ -675,7 +704,9 @@ static std::vector<std::vector<const uint8_t*>> collect_bank_read_lines(
     for (size_t i = 0; i < n; ++i)
         if (need_bank[i]) collected[i].reserve(target_lines);
 
+    const size_t initial_banks = remaining_banks;
     const size_t total_pages = mapping_size / g_page_size;
+    const size_t lines_per_page = g_page_size / 64;
     const uintptr_t base_va = reinterpret_cast<uintptr_t>(mapping);
     const size_t chunk_pages = 4096;
     std::vector<uint64_t> pbuf(chunk_pages);
@@ -706,12 +737,57 @@ static std::vector<std::vector<const uint8_t*>> collect_bank_read_lines(
             }
             if (!any_range) continue;
 
+            // Check how many distinct banks fall inside this OS page. When only a
+            // few banks (<= 4) share a page (e.g., RPi 5 16 KB pages with bit 12
+            // toggling between 2 banks) and the mapping has ample page headroom,
+            // assign each physical OS page to at most ONE bank so two streaming
+            // cores never alias through the hardware prefetcher within a shared page.
+            size_t page_banks[5];
+            size_t n_page_banks = 0;
+            bool many_banks = false;
             for (size_t cl = 0; cl < g_page_size; cl += 64) {
                 uint64_t bid = 0;
                 if (!fast_bank_id(regions, pg_pa + cl, bid)) continue;
                 auto it = bid_to_idx.find(bid);
                 if (it == bid_to_idx.end()) continue;
                 const size_t bidx = it->second;
+                bool dup = false;
+                for (size_t k = 0; k < n_page_banks; ++k) {
+                    if (page_banks[k] == bidx) { dup = true; break; }
+                }
+                if (!dup) {
+                    if (n_page_banks >= 4) { many_banks = true; break; }
+                    page_banks[n_page_banks++] = bidx;
+                }
+            }
+            if (n_page_banks == 0) continue;
+
+            bool single_bank_page = false;
+            size_t chosen_bidx = n;
+            if (!many_banks && n_page_banks > 1) {
+                const size_t lines_per_bank = std::max<size_t>(1, lines_per_page / n_page_banks);
+                const size_t pages_per_bank = (target_lines + lines_per_bank - 1) / lines_per_bank;
+                if (total_pages >= initial_banks * pages_per_bank * 4) {
+                    single_bank_page = true;
+                    size_t best_sz = target_lines;
+                    for (size_t k = 0; k < n_page_banks; ++k) {
+                        const size_t bidx = page_banks[k];
+                        if (collected[bidx].size() < best_sz) {
+                            best_sz = collected[bidx].size();
+                            chosen_bidx = bidx;
+                        }
+                    }
+                    if (chosen_bidx == n) continue;
+                }
+            }
+
+            for (size_t cl = 0; cl < g_page_size; cl += 64) {
+                uint64_t bid = 0;
+                if (!fast_bank_id(regions, pg_pa + cl, bid)) continue;
+                auto it = bid_to_idx.find(bid);
+                if (it == bid_to_idx.end()) continue;
+                const size_t bidx = it->second;
+                if (single_bank_page && bidx != chosen_bidx) continue;
                 auto& vec = collected[bidx];
                 if (vec.size() >= target_lines) continue;
                 vec.push_back(std::make_pair(pg_pa + cl, reinterpret_cast<const uint8_t*>(pg_va + cl)));
@@ -1797,6 +1873,7 @@ static void collect_live_banks_from_mapping(
     uint64_t total_expected = 0;
     for (const auto& reg : regions) total_expected += reg.bank_count();
     if (total_expected == 0) return;
+    if (total_expected <= 32 && max_per_bank < 24) max_per_bank = 24;
 
     size_t full_banks = 0;
     // Sample randomly across the mapping to avoid sequential L3/SLC-slice correlation

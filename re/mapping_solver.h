@@ -1717,7 +1717,7 @@ struct PairwiseSubspace {
 inline PairwiseSubspace detect_pairwise_subspace(
     const std::map<uint64_t, std::vector<double>>& diffs,
     size_t dim, size_t unit_count, const BankGroupOptions& options,
-    size_t max_kernel_dim = 4) {
+    size_t max_kernel_dim = 4, size_t min_kernel_dim = 1) {
     PairwiseSubspace best;
     if (dim < 2 || diffs.size() < 3) return best;
 
@@ -1730,10 +1730,11 @@ inline PairwiseSubspace detect_pairwise_subspace(
                   return a.first == b.first ? a.second < b.second : a.first > b.first;
               });
 
+    const size_t min_r = std::max<size_t>(1, min_kernel_dim);
     const size_t max_r = std::min<size_t>(max_kernel_dim, dim - 1);
     double best_gap = -1.0;
 
-    for (size_t r = 1; r <= max_r; ++r) {
+    for (size_t r = min_r; r <= max_r; ++r) {
         const size_t k = size_t(1) << r;
         const size_t k_nz = k - 1;
         if (ranked.size() < k_nz + 2) break;
@@ -2489,7 +2490,11 @@ inline BankGroupResult recover_region_bank_groups(
         }
     }
 
-    const auto sub = detail::detect_pairwise_subspace(diffs, m, r_banks.size(), options);
+    // Require kernel_dim >= 2 (k >= 4 banks per group): no JEDEC DRAM has 2 banks
+    // per bank group (all BG-based DRAMs use 4 banks/BG, channels use >= 8 banks),
+    // and k = 2 is trivially XOR-closed with zero algebraic protection against
+    // single-bit measurement artifacts (e.g. shared-page prefetcher aliasing).
+    const auto sub = detail::detect_pairwise_subspace(diffs, m, r_banks.size(), options, 4, 2);
     if (!sub.found) {
         std::vector<std::pair<double, uint64_t>> ranked;
         ranked.reserve(diffs.size());
@@ -2858,7 +2863,7 @@ inline HierarchyResult recover_region_hierarchy(
         }
         const size_t max_ch_kdim = std::min<size_t>(6, m - 1);
         const auto sub = detail::detect_pairwise_subspace(
-            ch_diffs, m, r_banks.size(), options, max_ch_kdim);
+            ch_diffs, m, r_banks.size(), options, max_ch_kdim, 2);
         if (!sub.found) {
             if (!ch_diffs.empty()) {
                 std::vector<std::pair<double, uint64_t>> ranked;
@@ -3312,13 +3317,14 @@ inline HierarchyResult recover_region_hierarchy(
             sc_basis.clear();
             if (inner_rk.found) apply_l2_rank(inner_rk);
         }
-    } else if (can_detect_channels && !out.subchannel_found && out.bank_group.found &&
-               out.bank_group.banks_per_group >= 16) {
-        // No JEDEC DRAM architecture has >= 16 banks inside a single bank group
-        // (DDR4/DDR5/LPDDR5/HBM all use 4 banks/BG). A >= 16-bank pairwise
-        // contention subspace without a coarser channel tier reflects same-channel
-        // contention (e.g., dual-rank DDR3 with 16 banks/channel or symmetric
-        // paired-BL16 LPDDR4), so promote it directly to Channel.
+    } else if (can_detect_channels && !out.subchannel_found && !out.rank_found &&
+               out.bank_group.found && out.bank_group.banks_per_group >= 8) {
+        // No JEDEC DRAM architecture has >= 8 banks inside a single bank group
+        // (DDR4/DDR5/LPDDR5/HBM/GDDR6 all use 4 banks/BG). A >= 8-bank pairwise
+        // contention subspace without a coarser channel/rank tier reflects
+        // same-channel contention (e.g., single-rank LPDDR4/DDR3 with 8 banks/ch,
+        // or dual-rank DDR3 / paired-BL16 LPDDR4 with 16 banks/ch), so promote
+        // it directly to Channel.
         out.channel_found = true;
         out.channel_from_pairwise = true;
         out.channels = out.bank_group.bank_groups;

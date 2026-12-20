@@ -11,7 +11,8 @@ RE = pathlib.Path(__file__).resolve().parents[1]
 class CliTests(unittest.TestCase):
     def run_cli(self, program, *args, ok=True):
         result = subprocess.run([str(RE / program), *map(str, args)],
-                                capture_output=True, text=True, timeout=30)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                universal_newlines=True, timeout=30)
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
         return result
 
