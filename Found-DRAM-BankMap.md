@@ -204,3 +204,16 @@
 	18 23
 	19 24
 	8 9 12 13 18 19
+
+## Apple M1 (Firestorm/Icestorm, 128bit LPDDR4X-4266, 8GB, 64 banks)
+
+	Inferred full-hierarchy mapping:
+	# Bank-within-channel (3 bits)
+	11 13 14 15 16 32
+	7 12 14 16 18 24 27 29
+	9 10 18 19 22 25 27 28 30
+
+	# Channel / memory controller (3 bits)
+	10 11 14 16 17 19 22 24 26 27 29 31
+	7 9 10 11 17 18 21 24 26 27 30 32
+	9 12 13 15 18 20 21 23 25 28 30 32
