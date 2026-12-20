@@ -85,7 +85,7 @@ class CliTests(unittest.TestCase):
             self.run_cli("measure", "-T", "-1", ok=False)
             self.run_cli("measure", "-T", "abc", ok=False)
             help_out = self.run_cli("measure", "-h").stdout
-            self.assertIn("  -H                  Disable bank-group / sub-channel / channel hierarchy detection", help_out)
+            self.assertIn("  -H                  Disable bank-group / rank / sub-channel / channel hierarchy detection", help_out)
             self.assertIn("-M", help_out)
             self.assertIn("auto-detect", help_out)
             self.assertNotIn("  -G ", help_out)

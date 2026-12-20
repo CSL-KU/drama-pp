@@ -2467,8 +2467,13 @@ void usage()
     printf("  -g <mapping_size>   Size of memory mapping in GB (default: 1GB)\n");
     printf("  -m <mapping_size>   Size of memory mapping in MB (default: 1024)\n");
     printf("  -r <scale_factor>   Scale factor for timing results (default: 1)\n");
+#if defined(__aarch64__)
+    printf("  -i <num_reads_outer> Number of outer loop reads for timing (default: 5)\n");
+    printf("  -j <num_reads_inner> Number of inner loop reads for timing (default: 10)\n");
+#else
     printf("  -i <num_reads_outer> Number of outer loop reads for timing (default: 10)\n");
     printf("  -j <num_reads_inner> Number of inner loop reads for timing (default: 1, use higher for ARM64)\n");
+#endif
     printf("  -k <target_samples> Target number of addresses to sample per set (default: 125)\n");
     printf("  -s <expected_sets>  Expected number of sets to find (default: auto-detect, fallback 16)\n");
     printf("  -q <quit_sets>      Quit early after finding this many sets (default: -1, meaning find all expected sets)\n");
@@ -2483,7 +2488,7 @@ void usage()
     printf("  -L                  Disable same-L1D-set filtering\n");
     printf("  -V                  Disable set validation\n");
     printf("  -D                  Disable duplicate base-address checking\n");
-    printf("  -H                  Disable bank-group / sub-channel / channel hierarchy detection\n");
+    printf("  -H                  Disable bank-group / rank / sub-channel / channel hierarchy detection\n");
     printf("  -M                  Auto-detect memory type and expected banks, print summary, and exit\n");
     printf("  -P <map_file>       Probe DRAM hierarchy directly using an existing map file\n");
 }

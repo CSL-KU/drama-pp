@@ -68,32 +68,33 @@ flowchart TD
 
 ### 3.2 Phase 1: Inter-Bank Pairwise Probing (`probe_bank_groups`)
 
-Implemented in [measure.cpp](measure.cpp#L368-L503) and invoked automatically at the end of live `measure` runs (immediately after bank recovery while the memory mapping is still resident; disable with `-H`) or standalone via `-P <map_file>`:
+Implemented in [measure.cpp](measure.cpp#L368-L532) and invoked automatically at the end of live `measure` runs (immediately after bank recovery while the memory mapping is still resident; disable with `-H`) or standalone via `-P <map_file>`:
 
 1. **DVFS Warmup (250 ms):** Runs uncached reads for 250 ms (`CLOCK_MONOTONIC`) so CPU and DRAM/EMC frequency governors settle at steady state (without warmup on Jetson Orin Nano, initial measurements ran ~4× slower during clock ramp-up).
-2. **Amplified Unscaled Timing (`getTimingUnscaled`):** Executes the back-to-back alternating uncached read loop ([measure.cpp](measure.cpp#L201-L227)) with `inner = max(num_reads_inner, 50)` and `outer = 2`, without dividing by `g_scale_factor`. Because no barrier sits between `*f` and `*s`, the two misses arrive back-to-back at the memory controller and trigger bank-group (`tCCD_L` / `tRRD_L`) and sub-channel contention.
-3. **Multi-Pair Minimum:** For each bank pair $`(a, b)`$, probes up to 3 distinct non-L1D-colliding address pairs drawn across `sets[a]` $`\times`$ `sets[b]` and records the minimum latency, suppressing upward L2/L3 cache-set conflicts and OS jitter.
-4. **Scalability:** Measures the full $`\binom{B}{2}`$ symmetric matrix for $`B \le 128`$ (~1.2 s for 128 banks on Orin Nano). For $`B > 128`$, probes 32 evenly spaced anchor banks against all $`B`$ banks ($`O(B)`$ pairs).
+2. **Amplified Unscaled Timing (`getTimingUnscaled`):** Executes the back-to-back alternating uncached read loop ([measure.cpp](measure.cpp#L201-L227)) with `inner = max(num_reads_inner, 50)` (raised to `max(num_reads_inner, 110)` for small regions $`B \le 32`$ on low-frequency AArch64 timers $`\le 25\text{ MHz}`$) and `outer = 2`, without dividing by `g_scale_factor`. Because no barrier sits between `*f` and `*s`, the two misses arrive back-to-back at the memory controller and trigger bank-group (`tCCD_L` / `tRRD_L`) and sub-channel contention.
+3. **Multi-Pair Minimum:** For each bank pair $`(a, b)`$, probes up to 3 distinct non-L1D-colliding address pairs (up to 20 pairs for small regions $`B \le 32`$, suppressing `tREFI` refresh boundaries and bimodal `DC CIVAC` phase flips) drawn across `sets[a]` $`\times`$ `sets[b]` and records the minimum latency, suppressing upward L2/L3 cache-set conflicts and OS jitter.
+4. **Scalability:** Measures the full $`\binom{B}{2}`$ symmetric matrix per region for $`B \le 128`$ (~1.2 s for 128 banks on Orin Nano). For $`B > 128`$, Stage A probes 32 evenly spaced anchor banks against all $`B`$ banks ($`O(B)`$ pairs), and when Stage A recovers bank groups, Stage B follows up with a dense BG-representative pass (1–2 banks per BG across all cross-BG pairs) so Level-2 sub-channel probing has full SNR.
 
 ### 3.3 Phase 2: Serialized Single-Address Probing (`probe_bank_latencies_multi`)
 
-Implemented in [measure.cpp](measure.cpp#L235-L264) and [measure.cpp](measure.cpp#L508-L560).
+Implemented in [measure.cpp](measure.cpp#L235-L264) and [measure.cpp](measure.cpp#L537-L589).
 
 > **Why pairwise timings alone are insufficient for memory-controller latency separation:**  
 > In un-fenced pairwise `T(a, b)` measurements, the two loads overlap in flight. When a fast controller is paired with a slow controller, the slower access masks the faster access's latency, compressing inter-controller latency gaps (e.g., shrinking Orin Nano's Ch0–Ch1 gap to ~2 ticks at `inner=50`, which can be lost to jitter across a 1 GB mapping).
 
-To measure pure per-controller round-trip latency without overlap masking, `getSingleTimingUnscaled()` serializes each individual uncached read with a full memory barrier (`dsb sy` on AArch64, `mfence` on x86) at `inner = max(num_reads_inner, 200)` (`outer = 2`), taking the median over 3 addresses per bank. Because each inner loop accesses a single address 200 times, its PTE remains hot in L1 DTLB across the loop. Total overhead is only **~70 ms** for 128 banks while boosting Orin Nano's minimum inter-controller gap by **7.5×** (from 2 ticks to 15 ticks).
+To measure pure per-controller round-trip latency without overlap masking, `getSingleTimingUnscaled()` serializes each individual uncached read with a full memory barrier (`dsb sy` on AArch64, `mfence` on x86) at `inner = max(num_reads_inner, 200)` (`outer = 2`), taking the median over 3 addresses per bank. Because each inner loop accesses a single address 200 times, its PTE remains hot in L1 DTLB across the loop. On multi-cluster / multi-CCD / multi-socket CPUs (when `-c` was not explicitly pinned), `discover_cluster_cpus(4)` probes one vantage core per distinct topology/LLC domain, producing a $`D`$-dimensional latency vector per bank so controllers equidistant from one cluster are separated by another. Total single-cluster overhead is only **~70 ms** for 128 banks while boosting Orin Nano's minimum inter-controller gap by **7.5×** (from 2 ticks to 15 ticks).
 
-### 3.4 Phase 3 (`x86_64` Fallback): 2-Stage Bandwidth-Contention Probes
+### 3.4 Phase 3 (`x86_64` Fallback): 3-Stage Bandwidth-Contention Probes
 
 On desktop/server `x86_64` DDR4/DDR5 platforms with symmetric memory channels behind a single Home Agent and hashed L3 cache slices (ring/mesh CBoxes), single-core `clflush` probes fail for two structural reasons:
 1. **L3 cache-slice routing noise:** `clflush` traverses the ring/mesh CBox hash; local vs. remote half-ring slices differ by ~40–50 cycles/read, burying DDR4's `tCCD_L - tCCD_S` (~1.9 ns) and hiding uniform single-Home-Agent channel latencies.
 2. **Single-core MLP ceiling:** One core's ~10 LFBs at ~65 ns DRAM latency (~9.8 GB/s) cannot saturate either a single bank group (`tCCD_L`) or a DDR4 channel (17+ GB/s).
 
-When the standard `clflush`/latency pass does not detect channels or bank groups on `x86_64` (and $`\ge 2`$ distinct physical cores are available, avoiding SMT siblings), `run_hierarchy_recovery()` runs a 2-stage dual-core bandwidth-contention fallback ([measure.cpp](measure.cpp)):
+When the standard `clflush`/latency pass does not detect channels or bank groups on `x86_64` (and $`\ge 2`$ distinct physical cores are available, avoiding SMT siblings), `run_hierarchy_recovery()` runs a 3-stage dual-core bandwidth-contention fallback ([measure.cpp](measure.cpp)):
 
-1. **Stage 1 — Channel Detection (`probe_x86_channels_nt`):** Two physical cores stream SSE2 non-temporal stores (`_mm_stream_si128` / `movntdq`) across 8 same-bank lines per bank (drawn from distinct 4 KB pages per pair to prevent 128B false sharing). Bypassing L1/L2/L3 eliminates L3-slice noise completely; same-channel pairs saturate the IMC per-channel write-drain ceiling while cross-channel pairs run at full per-core write-combining speed, producing a sharp pairwise channel matrix fed into `recover_region_hierarchy(..., &ch_timings)` (using per-bank 25th-percentile baselines so dual-channel 50%/50% splits stay centered in the cross-channel half).
+1. **Stage 1 — Non-Temporal Write Contention (`probe_x86_channels_nt`):** Two physical cores stream SSE2 non-temporal stores (`_mm_stream_si128` / `movntdq`) across 8 same-bank lines per bank (drawn from distinct 4 KB pages per pair to prevent 128B false sharing). Bypassing L1/L2/L3 eliminates L3-slice noise completely. On DDR4 (where per-channel write-drain caps below `tCCD_L`), same-channel pairs (`k >= 8` banks) saturate the IMC per-channel write-drain ceiling while cross-channel pairs run at full per-core write-combining speed, producing a pairwise channel matrix fed into `recover_region_hierarchy(..., &ch_timings)` (using per-bank 25th-percentile baselines so dual-channel 50%/50% splits stay centered in the cross-channel half). On fast DDR5 (where sub-channel bandwidth exceeds single-BG `tCCD_L`), `movntdq` instead saturates Bank Groups (`k <= 4`), so `run_hierarchy_recovery()` routes `nt_timings` to L1 BG recovery, runs a dense BG-representative `movntdq` pass (`probe_x86_nt_bg_dense`) for `> 128`-bank regions so L2 can separate sub-channels/channels, and skips Stage 2.
 2. **Stage 2 — Bank-Group / Streaming-Read Detection (`probe_x86_bank_groups_read`):** Using the channels recovered in Stage 1 (or `region.interleave`, or all banks when `movntdq` does not saturate the channel as on mobile DDR3), `collect_bank_read_lines()` gathers ~512 KB of **PA-sorted** same-bank cache lines per bank via bulk `/proc/self/pagemap` reads (coalescing contiguous 4 KB pages in the same DRAM row). On large-page kernels (`> 4 KB`, e.g., RPi 5 16 KB pages where `bit 12` toggles banks at 4 KB boundaries), each OS page is assigned to at most one bank when `<= 4` banks share the page and each 4 KB sub-page contains a single bank; conversely, banks interleaved *within* a 4 KB page (bits `6..11`, e.g., Intel DDR3 channel bits `7,8,9` or DDR4 `BG0`) are kept on shared pages so both cores walk the same DRAM row in lockstep rather than suffering cross-row same-bank conflicts from the L2 streamer/adjacent-line prefetcher. For intra-channel bank pairs, the two cores pre-flush their lines with `_mm_clflush` + `mfence` *outside* the timed loop, synchronize on a spin barrier, and time a pure 4-way-unrolled streaming read burst. Reads bypass the IMC write-drain ceiling, hitting JEDEC `tCCD_L` on same-BG pairs vs. full channel read bandwidth on different-BG pairs independent of L3 cache size.
+3. **Stage 3 — Half-Duplex Read-vs-Write Channel Fallback (`probe_x86_channels_rw`):** If a region still lacks channel separation after Stages 1–2 (and did not recover a single-channel multi-rank split, e.g. fast 1Rx8 DDR4-2600+ where single-bank `movntdq` and reads stay below channel peak), Core 0 times pre-flushed streaming reads on Bank A while Core 1 continuously drives distinct-line `movntdq` writes into Bank B (and symmetrically swapped). Half-duplex R↔W bus turnaround and IMC WPQ drain stalls elevate same-channel pairs cleanly above cross-channel pairs (probing cross-BG representatives when Bank Groups are already known).
 
 ### 3.5 Phase 3 (`aarch64` Fallback): Dual-Core Pre-Flushed Streaming-Read Probe
 
@@ -109,60 +110,60 @@ When the standard `DC CIVAC` and serialized-latency passes do not detect channel
 
 ## 4. Multi-Level GF(2) Hierarchy Solver
 
-All recovery logic lives in [mapping_solver.h](mapping_solver.h#L1646-L2981) and executes independently per `Region`.
+All recovery logic lives in [mapping_solver.h](mapping_solver.h#L1632-L4397) and executes independently per `Region`.
 
 ### 4.1 Additive Baseline Normalization
 
-On multi-controller SoCs and NUMA/mesh CPUs, per-controller baseline latency differences can rival or exceed the bank-group timing penalty (e.g., +15 ticks vs. +32 ticks on Orin Nano), causing global raw thresholding to fail. Under an additive baseline model $`T(a, b) = \mu + \alpha_a + \alpha_b + \beta(a, b)`$, subtracting each bank's cross-bank median removes 100% of per-bank controller offsets:
+On multi-controller SoCs and NUMA/mesh CPUs, per-controller baseline latency differences can rival or exceed the bank-group timing penalty (e.g., +15 ticks vs. +32 ticks on Orin Nano), causing global raw thresholding to fail. Under an additive baseline model $`T(a, b) = \mu + \alpha_a + \alpha_b + \beta(a, b)`$, subtracting each bank's cross-bank 25th-percentile baseline removes per-bank controller offsets while staying strictly inside the lower cross-channel half even on dual-channel (`C = 2`) systems where 50% of pairs share a channel:
 
 $$
-\Delta(a, b) = T(a, b) - (\text{med}_a + \text{med}_b - \text{gmed})
+\Delta(a, b) = T(a, b) - (b_a + b_b - \text{gmed})
 $$
 
-where $`\text{med}_a = \text{median}_{j \neq a} T(a, j)`$ and $`\text{gmed} = \text{median}_i(\text{med}_i)`$.
+where $`b_a = \text{p25}_{j \neq a} T(a, j)`$ (`vals[vals.size() / 4]`) and $`\text{gmed} = \text{median}_i(b_i)`$.
 
 ### 4.2 Level 1: Bank-Group Recovery (`recover_region_bank_groups`)
 
-Implemented in [mapping_solver.h](mapping_solver.h#L2128-L2274) using the shared pairwise detector `detect_pairwise_subspace()` ([mapping_solver.h](mapping_solver.h#L1706-L1842)).
+Implemented in [mapping_solver.h](mapping_solver.h#L3077-L3227) using the shared pairwise detector `detect_pairwise_subspace()` ([mapping_solver.h](mapping_solver.h#L1707-L1844)).
 
-First, pool $`\Delta(a, b)`$ over all same-channel pairs $`(a, b)`$ by local bank-code XOR difference $`d = c_a \oplus c_b \in \mathbb{F}_2^m \setminus \lbrace 0 \rbrace`$, and compute $`S(d) = \text{median}(\Delta_d)`$. Sort observed diffs descending by $`S(d)`$ and evaluate candidate group sizes $`k = 2^r \in \lbrace 2, 4, 8, 16 \rbrace`$ with $`r \le m - 1`$:
+First, pool $`\Delta(a, b)`$ over all same-channel pairs $`(a, b)`$ by local bank-code XOR difference $`d = c_a \oplus c_b \in \mathbb{F}_2^m \setminus \lbrace 0 \rbrace`$, and compute $`S(d) = \text{median}(\Delta_d)`$. Sort observed diffs descending by $`S(d)`$ and evaluate candidate group sizes $`k = 2^r \in \lbrace 4, 8, 16 \rbrace`$ with $`2 \le r \le m - 1`$ (`min_kernel_dim = 2` excludes $`k = 2`$ at Level 1 because no JEDEC DRAM has 2 banks per bank group and $`k = 2`$ is trivially XOR-closed; `detect_pairwise_subspace()` still supports $`k = 2`$ with stricter $`4.0 \sigma_{\text{out}}`$, $`0.40`$ relative gap, and 85% pair separation when called with `min_kernel_dim = 1` at Level 2):
 
 * **GF(2) Closure:** Verify $`K = \lbrace 0, d_0, \dots, d_{k-2} \rbrace`$ is closed under XOR, and define $`K^{\ast} = K \setminus \lbrace 0 \rbrace`$.
-* **Statistical Separation:** Define $`\mu_{\text{in}} = \min_{d \in K^{\ast}} S(d)`$, $`\mu_{\text{out}} = \max_{d \notin K} S(d)`$, $`\text{med}_{\text{out}} = \text{median}_{d \notin K} S(d)`$, and $`\sigma_{\text{out}} = 1.4826 \cdot \text{MAD}_{\text{out}}`$. Every valid candidate must satisfy both separation criteria below (with stricter $`4.0 \sigma_{\text{out}}`$ and $`0.40`$ relative gap for $`k = 2`$, which is trivially XOR-closed):
+* **Statistical Separation:** Define $`\mu_{\text{in}} = \min_{d \in K^{\ast}} S(d)`$, $`\mu_{\text{out}} = \max_{d \notin K} S(d)`$, $`\text{med}_{\text{out}} = \text{median}_{d \notin K} S(d)`$, and $`\sigma_{\text{out}} = 1.4826 \cdot \text{MAD}_{\text{out}}`$. Every valid candidate must satisfy both separation criteria below:
 
 $$
 \mu_{\text{in}} - \text{med}_{\text{out}} \ge 1.0, \qquad \mu_{\text{in}} - \mu_{\text{out}} \ge \max(2.5 \sigma_{\text{out}}, 0.25 (\mu_{\text{in}} - \text{med}_{\text{out}}))
 $$
 
-* **Intra-Subspace Uniformity:** Require $`\mu_{\text{in}} - \text{med}_{\text{out}} \ge 0.55 (\max_{d \in K^{\ast}} S(d) - \text{med}_{\text{out}})`$. This guarantees that a strong bank-group tier (+32 ticks) cannot be merged with a weaker sub-channel tier (+4 ticks) into a spurious larger subspace.
-* **Per-Pair Consistency:** At midpoint $`\tau = \frac{1}{2}(\mu_{\text{in}} + \mu_{\text{out}})`$, require at least 75% (85% for $`k = 2`$) of individual in-group pairs above $`\tau`$ and at least 85% of out-of-group pairs below $`\tau`$.
+* **Intra-Subspace Uniformity:** Require $`\mu_{\text{in}} - \text{med}_{\text{out}} \ge 0.55 (\max_{d \in K^{\ast}} S(d) - \text{med}_{\text{out}})`$ (bypassed only for an overwhelming dual-rank coset cliff with $`\ge 10\sigma_{\text{out}}`$, $`0.80`$ relative gap, and $`\ge 95\% / 90\%`$ pair separation when no smaller candidate matched). This guarantees that a strong bank-group tier (+32 ticks) cannot be merged with a weaker sub-channel tier (+4 ticks) into a spurious larger subspace.
+* **Per-Pair Consistency:** At midpoint $`\tau = \frac{1}{2}(\mu_{\text{in}} + \mu_{\text{out}})`$, require at least 75% of individual in-group pairs above $`\tau`$ and at least 85% of out-of-group pairs below $`\tau`$.
 
-Finally, select the valid $`k`$ maximizing the gap $`\mu_{\text{in}} - \mu_{\text{out}}`$, and compute $`V_{\text{BG}} = K_{\text{BG}}^\perp`$ via `orthogonal_masks()` ([mapping_solver.h](mapping_solver.h#L1846-L1862)).
+Finally, select the valid $`k`$ maximizing the gap $`\mu_{\text{in}} - \mu_{\text{out}}`$, and compute $`V_{\text{BG}} = K_{\text{BG}}^\perp`$ via `orthogonal_masks()` ([mapping_solver.h](mapping_solver.h#L2795-L2811)).
 
 ### 4.3 Level 2: Sub-Channel Recovery (`recover_region_hierarchy`)
 
-Implemented in [mapping_solver.h](mapping_solver.h#L2635-L2855). When bank groups are found ($`d_{\text{BG}} \ge 2`$):
+Implemented in `run_l2_subchannel()` inside `recover_region_hierarchy()` ([mapping_solver.h](mapping_solver.h#L3265-L4367), [L3717-L3954](mapping_solver.h#L3717-L3954)). When bank groups are found ($`d_{\text{BG}} \ge 2`$):
 
-1. Recompute per-bank baseline medians excluding same-BG pairs so the large `+32` tick BG penalty does not bias baselines.
+1. Remove per-controller / per-bank cross-BG baselines while excluding same-BG pairs so the large `+32` tick BG penalty does not bias baselines: when channels are already known, restrict to same-MC cross-BG pairs and subtract each MC's **25th-percentile** cross-BG latency; when unscoped, estimate additive per-bank baselines via an **8-iteration damped 15%-trimmed-mean polish** across all cross-BG pairs.
 2. Aggregate cross-BG normalized deltas to the **BG-pair level**: for each distinct BG pair $`(g_1, g_2)`$, compute the median across all $`k_{\text{BG}}^2`$ bank pairs between $`g_1`$ and $`g_2`$ (e.g., 16 bank pairs per BG pair, cutting per-pair noise by $`4\times`$).
-3. Pool BG-pair medians by $`x = g_1 \oplus g_2 \in \mathbb{F}_2^{d_{\text{BG}}} \setminus \lbrace 0 \rbrace`$ and invoke `detect_pairwise_subspace()` to recover $`V_{\text{subch}} \subset V_{\text{BG}}`$.
+3. Pool BG-pair medians by $`x = g_1 \oplus g_2 \in \mathbb{F}_2^{d_{\text{BG}}} \setminus \lbrace 0 \rbrace`$ and invoke `detect_pairwise_subspace()` (up to $`k = 32`$) to recover $`V_{\text{subch}} \subset V_{\text{BG}}`$ (falling back to `detect_dual_rank_coset()` or `detect_fast_subspace_rank()` when cross-rank turnaround dominates).
 
-### 4.4 Level 3: Channel / Memory-Controller Recovery (`detect_baseline_channel_subspace`)
+### 4.4 Level 3: Channel / Memory-Controller Recovery (`detect_baseline_channel_subspace_vec`)
 
-Implemented in [mapping_solver.h](mapping_solver.h#L1907-L2119). Skipped when `interleave` already partitions channels without `has_channel`.
+Implemented in [mapping_solver.h](mapping_solver.h#L2856-L3068). Skipped when `interleave` already partitions channels without `has_channel`.
 
-Choose the coarsest available unit space $`V_{\text{unit}}`$ (sub-channels if found, else bank groups, else banks) of dimension $`p`$, and compute each unit's median latency $`L[u]`$ from `bank_latencies` (falling back to pairwise `bank_med` when single-address latencies are unavailable). For every nonzero diff $`d \in \mathbb{F}_2^p \setminus \lbrace 0 \rbrace`$, compute the dual baseline-difference metric:
+Choose the coarsest available unit space $`V_{\text{unit}}`$ (sub-channels if found, else ranks, else bank groups, else banks) of dimension $`p`$, and compute each unit's median latency vector $`L[u] \in \mathbb{R}^D`$ across the $`D \ge 1`$ probed CPU clusters from `bank_latency_vecs` (falling back to scalar `bank_latencies` or pairwise `bank_med` when multi-cluster latencies are unavailable). For every nonzero diff $`d \in \mathbb{F}_2^p \setminus \lbrace 0 \rbrace`$, compute the dual baseline-difference metric:
 
 $$
-D(d) = \text{median}_{u} \lvert L[u] - L[u \oplus d] \rvert
+D(d) = \text{median}_{u} \lVert L[u] - L[u \oplus d] \rVert_\infty
 $$
 
 Same-controller pairs satisfy $`D(d) \approx 0`$, whereas cross-controller pairs satisfy $`D(d) \gg 0`$. Rank diffs **ascending** by $`D(d)`$ and test kernel dimensions $`s \in [s_{\min}, p - 1]`$ (smallest $`s`$ = most channels $`C = 2^{p-s}`$ first, allowing $`s_{\min} = 0`$ only when a coarser pairwise tier already exists):
 
 * **GF(2) Closure:** Verify $`K_{\text{ch}} = \lbrace 0, d_0, \dots, d_{2^s - 2} \rbrace`$ is closed under XOR.
 * **Diff Separation:** Require $`D_{\text{out,min}} \ge 1.5`$ and $`D_{\text{out,min}} - D_{\text{in,max}} \ge \max(1.5, 1.5 D_{\text{in,max}})`$.
-* **Coset Interval Separation:** Partition units into the $`C`$ cosets of $`K_{\text{ch}}`$ (trimming 10% tails when coset size $`\ge 8`$), let $`w_{\max}`$ be the maximum within-coset latency spread, sort cosets by median latency, and require strictly disjoint intervals ($`\text{hi}_{i-1} < \text{lo}_i`$) and median separation $`\ge \max(1.5, 1.5 w_{\max})`$.
-* **Tier Promotion:** If $`s = 0`$ (every unit of the coarsest pairwise tier is its own distinct memory controller), promote that tier directly to `Channel / memory controller` and clear the redundant `subchannel` or `bank_group` label. This cleanly handles multi-controller LPDDR4 platforms without bank groups (e.g., Jetson TX2).
+* **Coset Interval Separation:** Partition units into the $`C`$ cosets of $`K_{\text{ch}}`$ (trimming `max(1, size / 10)` tails on each axis when coset size $`\ge 6`$), let $`w_c`$ be the maximum within-coset latency spread on axis $`c`$, and require every pair of cosets to have strictly disjoint intervals ($`\text{edge\_gap} > 0`$) and median separation $`\ge \max(1.5, 1.5 w_c)`$ along at least one cluster axis (relaxed to $`\ge 80\%`$ of coset pairs disjoint—with every coset disjoint from at least half and $`D_{\text{out,min}} \ge \max(1.5, 3.0 D_{\text{in,max}})`$—when $`C \ge 8`$ to tolerate symmetric equidistant controller subsets).
+* **Tier Promotion:** If $`s = 0`$ (every unit of the coarsest pairwise tier is its own distinct memory controller), promote that tier directly to `Channel / memory controller` and clear the redundant `subchannel` or `bank_group` label (re-running MC-scoped L2 if finer BG bits remain). Likewise, when no latency skew exists, a lone pairwise L2 parent tier—or any $`\ge 8`$-bank/group pairwise contention subspace without a coarser tier (since all JEDEC BG architectures use 4 banks/BG)—is promoted directly to `Channel / memory controller`.
 
 ### 4.5 Dual-Rank Affine-Coset & Rank Recovery
 
@@ -186,7 +187,7 @@ On multi-rank DDR4/DDR5 channels (2 ranks = 32 banks/ch, or 4 ranks / 2 DIMMs = 
 1. **10th-percentile baseline & full 64-bank coverage:** `probe_x86_bank_groups_read()` probes all `sz * (sz - 1) / 2` intra-channel pairs up to `sz <= 64` (2,016 pairs for a 4R DDR4 / 2R DDR5 channel, using a coprime anchor stride for `sz > 64`), and the fast-complement path anchors each bank at its **10th percentile** (scoped to `ch_basis` when channels are already known) so 4-rank channels stay centered in the fast tier.
 2. **Exact fast-complement GF(2) decomposition:** For `F = K_rank \ K_BG` (`n_fast = k_rk - 4` fastest diffs, with `k_rk ∈ {8, 16, 32}`), `span(F)` equals the exact rank kernel $`K_{\text{rank}}`$ of dimension $`r_{\text{rk}}`$, and its complement $`K_{\text{rank}} \setminus F`$ equals the exact 2D XOR-closed bank-group kernel $`K_{\text{BG}}`$ whose 3 nonzero diffs sit in the slow tier alongside all cross-rank diffs outside $`K_{\text{rank}}`$.
 3. **In-page prefetcher-alias accounting:** Computing `in_page_diffs` directly from each `Region`'s functions and selectors over bits `6..11` (a 4 KiB page) allows `K_rank \ F_clean` to contain `{0} ∪ K_BG* ∪ A` with `A ⊆ in_page_diffs` whenever `K_BG*` is the **unique** XOR-closed triple in the complement, simultaneously recovering `Bank-within-BG`, `BG-within-rank`, and `Rank` (2R or 4R) with zero magic constants.
-4. **L2 4-rank fallback:** When `tCCD_L` exceeds `tRTRS` enough for L1 bank-group recovery to succeed directly on a 4-rank channel, `detect_fast_subspace_rank()` checks the bottom `k_rk - 1` BG-diffs in L2 for an exact XOR-closed same-rank subspace cleanly below all `3 * k_rk` cross-rank BG-diffs.
+4. **L2 4-rank fallback & multi-channel slow-set triple:** When `tCCD_L` exceeds `tRTRS` enough for L1 bank-group recovery to succeed directly on a 4-rank channel, `detect_fast_subspace_rank()` checks the bottom `k_rk - 1` BG-diffs in L2 for an exact XOR-closed same-rank subspace cleanly below all `3 * k_rk` cross-rank BG-diffs. Conversely, on multi-channel multi-rank regions where channels are not yet separated, `detect_slow_rank_bg_ch_triple()` recovers $`K_{\text{BG}}`$, $`K_{\text{rank}}`$, and $`K_{\text{parent}}`$ simultaneously from the combined top slow set $`S = K_{\text{BG}}^* \cup (K_{\text{parent}} \setminus K_{\text{rank}})`$.
 
 ### 4.7 Top-Down Minimal-Weight Nested Basis & Map Format
 
@@ -369,7 +370,7 @@ In Stage-2 streaming reads (`sudo ./measure -s 96 -g 30 -A -P map.txt -v 2`), sa
 ### Known Limitations & Future Extensions
 1. **Low-MLP Symmetric Single-Rank ARM64 SoCs:** While high-MLP performance cores (such as Apple M1 Firestorm) easily saturate a single 16-bit LPDDR4X channel with 2 cores via `probe_arm64_bw_read()`, older low-MLP cores with tight shared-L2/ACE bandwidth ceilings (e.g., Cortex-A57) may require >2 cores to saturate wider 32-bit/64-bit symmetric channels when single-core latency is completely flat.
 2. **Rank Selection When Cross-Rank Turnaround Is Masked:** On platforms where read-only cross-rank `tRTRS` is too small to separate from same-rank pairs, separating ranks requires write-to-read turnaround (`tWTR`/`tRTW`) or `tFAW` probes.
-3. **Symmetric Single-Rank LPDDR4 Channel-vs-BG Ambiguity:** If a single-rank symmetric LPDDR4 platform has *no* bank groups and *no* controller latency skew, yet exhibits strong pairwise bus contention across all 8 banks of a channel in Pass 1 (`probe_bank_groups`), a single pairwise timing probe cannot distinguish an 8-bank/BG geometry from an 8-bank/channel LPDDR4 geometry without the bandwidth-contention pass (`channel_timings`) or a `tFAW` probe.
+3. **Hypothetical 4-Bank/Channel vs. 4-Bank/BG Ambiguity:** For symmetric single-rank LPDDR4/DDR3 with 8+ banks/channel, `recover_region_hierarchy()` automatically promotes any $`\ge 8`$-bank/group pairwise contention subspace without a coarser tier directly to `Channel` (since all JEDEC BG architectures use 4 banks/BG). On a hypothetical non-JEDEC architecture with only 4 banks per channel and no controller latency skew, a single pairwise timing probe would still require a bandwidth-contention pass or `tFAW` probe to distinguish 4-bank channels from 4-bank bank groups.
 
 ---
 

@@ -26,17 +26,17 @@ Asymmetric DIMM configurations violate all three assumptions:
 
 ## 2. Multi-Region Map Model (`drama::Region`)
 
-Instead of one flat list of XOR functions, [bank_mapping.h](bank_mapping.h#L73-L194) represents a machine's DRAM map as an ordered list of disjoint **`Region`** objects. Each `Region` specifies:
+Instead of one flat list of XOR functions, [bank_mapping.h](bank_mapping.h#L73-L209) represents a machine's DRAM map as an ordered list of disjoint **`Region`** objects. Each `Region` specifies:
 
 1. **Inclusive physical address bounds** `[first-last]` (always system physical addresses, never allocation offsets).
 2. **Optional address normalization** (`hole START-END` or `offset BYTES`) applied first (`PA -> DA`).
 3. **Optional non-power-of-two interleaving** (`interleave WAYS SHIFT OFFSET`, plus optional `channel C` when a region applies to a single channel `C`).
 4. **Zero or more XOR selector predicates** (`selector VALUE BIT...`), matched against the transformed address (`parity(target & mask) == value`). Selectors may be single bits (e.g., `selector 0 8`) or multi-bit XOR hashes (e.g., `selector 0 7 17`).
-5. **Local GF(2) XOR bank functions** (optionally grouped into nested hierarchy tiers: Bank-within-BG, BG, Subchannel, Channel).
+5. **Local GF(2) XOR bank functions** (optionally grouped into nested hierarchy tiers: Bank-within-BG, BG, Rank, Subchannel, Channel).
 
 ### Global Bank ID Assignment (`drama::bank_id`)
 
-In [bank_mapping.h](bank_mapping.h#L505-L520), `bank_id(regions, address)` assigns every region a **disjoint contiguous range** of global bank IDs:
+In [bank_mapping.h](bank_mapping.h#L518-L533), `bank_id(regions, address)` assigns every region a **disjoint contiguous range** of global bank IDs:
 
 * Each region contributes `region.bank_count()` IDs (`2^m`, or `WAYS * 2^m` for a symmetric unspecialized `interleave` region).
 * An address must match **exactly one** region (`region.contains(address)`). Matching zero regions (unmapped / in-hole) or more than one region (overlapping map) raises an error.
@@ -145,7 +145,7 @@ channel 2
 Before solving, live timing collection in `measure.cpp` adapts to asymmetric configurations in three ways:
 
 1. **Arbitrary bank count (`-s`):** `-s` accepts any integer $`\ge 2`$ (e.g., `-s 24`, `-s 32`, `-s 48`, `-s 160`) equal to the total number of physical banks across all installed ranks and channels; when omitted, `measure` auto-detects the per-module sum from SPD/SMBIOS/EDAC ([memory_info.h](memory_info.h)).
-2. **Relaxed per-set size filtering under `-A` / `-R` ([measure.cpp](measure.cpp#L2196-L2205)):** On uniform systems, `measure.cpp` rejects candidate sets smaller than `0.1 × expected_sz` or larger than `2 × expected_sz` to discard bad thresholds. On asymmetric systems, banks on a larger rank or single-channel tail naturally contain far more (or far fewer) addresses than average, so `-A` and `-R` disable the `[0.1×, 2×]` uniformity bounds and only require `new_set.size() >= 8`.
+2. **Relaxed per-set size filtering under `-A` / `-R` ([measure.cpp](measure.cpp#L3023-L3032)):** On uniform systems, `measure.cpp` rejects candidate sets smaller than `0.1 × expected_sz` or larger than `2 × expected_sz` to discard bad thresholds. On asymmetric systems, banks on a larger rank or single-channel tail naturally contain far more (or far fewer) addresses than average, so `-A` and `-R` disable the `[0.1×, 2×]` uniformity bounds and only require `new_set.size() >= 8`.
 3. **Explicit range pre-filtering (`-R <start:end>`):** Users who already know physical boundaries (e.g., from `/proc/iomem` or Flex-Mode capacities) can pass multiple non-overlapping `-R` ranges; the address pool only samples addresses inside those ranges and solves each range independently (and can still combine with `-A` to discover further splits inside each range).
 
 ---
@@ -171,7 +171,7 @@ flowchart TD
 
 ### 4.1 Non-Power-of-Two Asymmetric Interleaving (`try_interleave`, Mode 2)
 
-In [mapping_solver.h](mapping_solver.h#L553-L716), `try_interleave()` / `detect_interleave()` tests $`W \in \lbrace 3, 6, 5, 7, 12 \rbrace`$ and shift $`s \in [\text{low}, \min(\text{high}, 20)]`$. If every bank set has a consistent channel residue $`(\text{PA} \gg s) \bmod W`$:
+In [mapping_solver.h](mapping_solver.h#L331-L390) and [L553-L716](mapping_solver.h#L553-L716), `detect_interleave()` / `try_interleave()` tests $`W \in \lbrace 3, 6, 5, 7, 12 \rbrace`$ and shift $`s \in [\text{low}, \min(\text{high}, 20)]`$. If every bank set has a consistent channel residue $`(\text{PA} \gg s) \bmod W`$:
 * **Mode 1 (symmetric)** attempts a single shared XOR basis across all $`W`$ channels after trying candidate PCI-hole/TAD offsets.
 * **Mode 2 (asymmetric, `-A`)** activates when channels host different DIMM geometries: it ranks candidate offsets by how many channels fit cleanly, partitions bank sets by their dominant channel $`c \in \lbrace 0, \dots, W-1 \rbrace`$, attaches `channel c` to each child `Region`, and recurses with `discover()`—allowing each channel to recover its own XOR functions, bank count, or even further rank/range sub-splits.
 
@@ -213,13 +213,13 @@ Under tolerant fallback (`-n 1.0`, the default 1% outlier budget), a single misc
 
 ### 4.6 Post-Recovery Basis Alignment (`align_region_bases`)
 
-Different regions in an asymmetric map often share the same underlying bank XOR functions, except a smaller region has fewer varying upper address bits. `align_region_bases()` ([mapping_solver.h](mapping_solver.h#L1515-L1588)) projects the richer region's GF(2) basis onto each smaller region's active varying bits; whenever the projected masks span the exact same GF(2) subspace (including any recovered hierarchy tiers), the smaller region adopts the aligned basis for consistent, readable output.
+Different regions in an asymmetric map often share the same underlying bank XOR functions, except a smaller region has fewer varying upper address bits. `align_region_bases()` ([mapping_solver.h](mapping_solver.h#L1515-L1593)) projects the richer region's GF(2) basis onto each smaller region's active varying bits; whenever the projected masks span the exact same GF(2) subspace (including any recovered hierarchy tiers), the smaller region adopts the aligned basis for consistent, readable output.
 
 ---
 
 ## 5. DRAM Hierarchy Recovery on Asymmetric Maps
 
-`recover_hierarchy()` ([mapping_solver.h](mapping_solver.h#L2954-L2981)) runs independently on each recovered `Region`, discovering bank groups, sub-channels, and memory controllers within every region that has enough banks ($`\ge 4`$), and then re-runs `align_region_bases()` so matching tiers stay aligned across regions. `bank_id -g` and `bank_id -H` resolve disjoint hierarchy IDs across all regions automatically.
+`recover_hierarchy()` ([mapping_solver.h](mapping_solver.h#L4369-L4397)) runs independently on each recovered `Region`, discovering bank groups, ranks, sub-channels, and memory controllers within every region that has enough banks ($`\ge 4`$), and then re-runs `align_region_bases()` so matching tiers stay aligned across regions. `bank_id -g`, `bank_id -r`, and `bank_id -H` resolve disjoint hierarchy IDs across all regions automatically.
 
 ---
 

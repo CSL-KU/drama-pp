@@ -66,7 +66,9 @@ Notes:
 - `-r`: timing scale factor (advanced tuning).
 - `-i`/`-j`: outer/inner loop counts; ARM64 may benefit from a higher `-j`.
 - `-k`: target number of addresses to sample per set (default: `125`).
-- `-t`: timing threshold (cycles) to override auto gap detection.
+- `-t`: timing threshold (cycles) to override auto threshold detection (k-means
+  clustering on x86, gap search on ARM64; pass `0` to force gap search or `-2`
+  to force k-means).
 - `-T`: validation tolerance in cycles below threshold (`0` for strict
   `timing >= threshold`; default: auto `max(1, threshold / 50)` ≈ 2%).
 - `-b`/`-e`: search bit window (defaults: 5..40).
@@ -93,8 +95,8 @@ Notes:
 - `-L`: disable same-L1D-set filtering (enabled by default).
 - `-V`: disable validation of discovered set members (enabled by default).
 - `-D`: disable duplicate base-address checking across found sets.
-- `-H`: disable bank-group / sub-channel / channel hierarchy detection at the
-  end of `measure` (enabled by default; can also be run standalone via
+- `-H`: disable bank-group / rank / sub-channel / channel hierarchy detection at
+  the end of `measure` (enabled by default; can also be run standalone via
   `-P <map_file>`).
 - `-M`: auto-detect system memory type and expected bank count, print a
   per-device summary, and exit.
@@ -110,10 +112,10 @@ filter.
 
 - `setN.txt`: physical addresses of each discovered same-bank set.
 - `map.txt`: one line per XOR function with the physical address bit indices
-  (grouped under `# Bank-within-BG`, `# BG-within-subchannel`,
-  `# Subchannel-within-channel`, and `# Channel / memory controller` section
-  comments when hierarchy detection succeeds). With `-A` or `-R`, functions are
-  grouped under inclusive physical range headers.
+  (grouped under `# Bank-within-BG`, `# BG-within-rank`, `# Rank-within-subchannel`,
+  `# Subchannel-within-channel`, `# Channel / memory controller`, and similar
+  tier section comments when hierarchy detection succeeds). With `-A` or `-R`,
+  functions are grouped under inclusive physical range headers.
 
 ### Example
 
@@ -271,9 +273,11 @@ timing outliers from creating spurious fragments across split boundaries, and
 equivalent GF(2) bases are aligned across regions after recovery. The search
 allows eight splits along each path, 16 output regions, and up to 256 search
 nodes per input range. Use `-R` for known boundaries. Without `-R`, automatic
-output covers the sampled address envelope rounded to 4KiB; it does not
-establish the mapping of unsampled RAM (aside from PCI/MMIO holes inferred via
-`hole`/`offset`). Recovered boundaries are hypotheses supported by samples;
+output starts from the full `[0x0-0xffffffffffffffff]` range (bounding to the
+4KiB-rounded sampled envelope only when non-power-of-two `interleave` detects a
+non-zero offset, or raising the lower bound when `offset` is inferred); it does
+not establish the mapping of unsampled RAM (aside from PCI/MMIO holes inferred
+via `hole`/`offset`). Recovered boundaries are hypotheses supported by samples;
 measurements close to a boundary or explicit `-R` ranges are needed to establish
 its exact location. Capture both output streams to include recovery errors in a
 log:
@@ -307,7 +311,8 @@ accepted.
 
 - [re/ASYMMETRIC_DIMMS.md](re/ASYMMETRIC_DIMMS.md): Multi-region modeling, automatic partitioning, and asymmetric DIMM recovery.
 - [re/PCI_HOLE_ADDRESSING.md](re/PCI_HOLE_ADDRESSING.md): `PA -> DA -> bank_id` translation with PCI/MMIO holes and base offsets.
-- [re/HIERARCHY.md](re/HIERARCHY.md): Automatic bank-group, sub-channel, and memory-controller hierarchy recovery.
+- [re/HIERARCHY.md](re/HIERARCHY.md): Automatic bank-group, rank, sub-channel, and memory-controller hierarchy recovery.
+- [re/PAIRED_BL16_VS_BL32.md](re/PAIRED_BL16_VS_BL32.md): Paired 32-bit BL16 vs. independent 16-bit BL32 LPDDR4/4X/5 organizations and `row_size` detection.
 - [re/L1D_SET_CONFLICT.md](re/L1D_SET_CONFLICT.md): L1D cache-set conflict serialization in DRAMA timing loops and mitigation in `measure` and `row_size`.
 
 ## DRAM Bank Map Database

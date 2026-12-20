@@ -73,9 +73,9 @@ A common misconception is that LPDDR4/4X *cannot* run BL32 and that BL32 is excl
   - At LPDDR4-3200 (`tCK = 0.625 ns`, used on Jetson TX1 and Nano), a single-channel BL32 burst takes `10.0 ns` of bus serialization time, whereas a paired 32-bit BL16 burst delivers the same 64 B in `5.0 ns` — cutting critical-word-to-line-fill latency in half.
   - Legacy 32-bit memory controller IPs (NVIDIA Tegra X1/X2 EMC, Broadcom BCM2711/BCM2712 SDRAM controller) also save controller area and power by running one 32-bit scheduler, one reorder queue, and one open-page tracker per ganged pair rather than duplicating them for every 16-bit sub-channel.
 - **Why Apple M1 chose Independent 16-bit BL32 on LPDDR4X:**
-  - Apple M1 connects a **128-bit LPDDR4X-4266** bus as **8 independent 16-bit channels** rather than 4 paired 32-bit channels ([HIERARCHY.md](HIERARCHY.md#L317-L340)).
+  - Apple M1 connects a **128-bit LPDDR4X-4266** bus as **8 independent 16-bit channels** rather than 4 paired 32-bit channels ([HIERARCHY.md](HIERARCHY.md#L318-L341)).
   - At 4266 MT/s, a 32-beat BL32 transfer takes `7.5 ns` (`32 / 4.266 GT/s`). In a unified-memory SoC serving wide CPU cores (Firestorm/Icestorm), GPU, ANE, and media engines simultaneously, doubling the independent channel count (8 vs. 4) and doubling the visible bank count (64 vs. 32 in single-rank) drastically reduces bank and channel contention and cuts per-miss row activation energy in half (`2 KiB` vs. `4 KiB`).
-  - Empirically, M1's recovered channel hash includes **bit 7** (`128 B`, [HIERARCHY.md](HIERARCHY.md#L334-L337)) while excluding bit 6 (`64 B`), confirming that each 128-byte Apple Silicon L2/SLC cache line resides entirely within **one** independent 16-bit LPDDR4X channel (two sequential 64 B BL32 bursts / 64 B sub-line transfers) rather than striping across a lockstep pair.
+  - Empirically, M1's recovered channel hash includes **bit 7** (`128 B`, [HIERARCHY.md](HIERARCHY.md#L335-L338)) while excluding bit 6 (`64 B`), confirming that each 128-byte Apple Silicon L2/SLC cache line resides entirely within **one** independent 16-bit LPDDR4X channel (two sequential 64 B BL32 bursts / 64 B sub-line transfers) rather than striping across a lockstep pair.
 
 ### 2.2 LPDDR5 / LPDDR5X (JEDEC JESD209-5)
 
@@ -247,7 +247,7 @@ Combining `row_size` with `drama++`'s hierarchy recovery (`measure` / `bank_id -
 
 ### 5.1 Jetson TX2 — Paired 32-bit BL16 (Dual-Rank 128-bit LPDDR4)
 
-Measured on NVIDIA Jetson TX2 (`4 × K4F6E304HB-MGCJ`, Cortex-A57, 31.25 MHz timer, 2 MiB window; full details in [L1D_SET_CONFLICT.md](L1D_SET_CONFLICT.md#L150-L163) and [HIERARCHY.md](HIERARCHY.md#L289-L315)):
+Measured on NVIDIA Jetson TX2 (`4 × K4F6E304HB-MGCJ`, Cortex-A57, 31.25 MHz timer, 2 MiB window; full details in [L1D_SET_CONFLICT.md](L1D_SET_CONFLICT.md#L150-L163) and [HIERARCHY.md](HIERARCHY.md#L290-L316)):
 
 - **Standalone `./row_size -v` (unprivileged, no map):** `3/3` trials report **`64` row hits / `960` conflicts** (`1,024` same-bank lines), **`4 KiB` (`4,096 B`)** effective row size, `1 KiB` contiguous run, `~32.0` banks/window (`hit_max = 613–627` vs. `conf_min = 739` ticks).
 - **Map-guided `sudo ./row_size -m map.txt`:** Matches standalone **to the exact cache line** (`64` hits, `960` conflicts, `4 KiB`).
@@ -256,7 +256,7 @@ Measured on NVIDIA Jetson TX2 (`4 × K4F6E304HB-MGCJ`, Cortex-A57, 31.25 MHz tim
 
 ### 5.2 Jetson Orin Nano — Independent 16-bit BL32 (Single-Rank 128-bit LPDDR5 BG Mode)
 
-Measured on NVIDIA Jetson Orin Nano (8 GB, 128-bit LPDDR5-4266, Cortex-A78AE; full details in [HIERARCHY.md](HIERARCHY.md#L209-L260)):
+Measured on NVIDIA Jetson Orin Nano (8 GB, 128-bit LPDDR5-4266, Cortex-A78AE; full details in [HIERARCHY.md](HIERARCHY.md#L210-L260)):
 
 - **Row-size measurement (Bank 0 inside a 2 MiB hugepage):** Exactly **`32` row hits (`32 × 64 B = 2 KiB`)** (`slowest_hit = 631` ticks) and **`224` row conflicts** (`fastest_conflict = 699` ticks — clean 68-tick gap).
 - **Hierarchy recovery (`measure`):** Recovers all **4 tiers** across **128 banks**: `4 Memory Controllers × 2 Sub-channels/MC × 4 Bank Groups/SC × 4 Banks/BG`.
@@ -274,7 +274,7 @@ Measured on NVIDIA Jetson Orin Nano (8 GB, 128-bit LPDDR5-4266, Cortex-A78AE; fu
 
 ### 5.3 Apple M1 — Independent 16-bit BL32 (Single-Rank 128-bit LPDDR4X)
 
-Measured on Apple M1 (8 GiB, 128-bit single-rank LPDDR4X-4266, Firestorm/Icestorm, Asahi Linux; full details in [HIERARCHY.md](HIERARCHY.md#L317-L340)):
+Measured on Apple M1 (8 GiB, 128-bit single-rank LPDDR4X-4266, Firestorm/Icestorm, Asahi Linux; full details in [HIERARCHY.md](HIERARCHY.md#L318-L341)):
 
 - **Row-size measurement:** **`2 KiB`** effective row size — matching a single independent 16-bit LPDDR4X channel (`1,024 cols × 2 B`), immediately ruling out 32-bit lockstep pairing (which would yield `4 KiB`).
 - **Hierarchy recovery (`measure`, dual-core Firestorm pre-flushed streaming reads):** Recovers **64 banks** = **`8 Independent Channels × 8 Banks/channel`** (`min controller gap 6.0` vs. `within-controller spread 1.1` cycles/line), with each 16-bit LPDDR4X-4266 channel saturating at its ~8.53 GB/s ceiling and zero false bank groups or ranks.
@@ -305,8 +305,8 @@ sudo ./measure
 # 3. Cross-check effective row size against the recovered map
 sudo ./row_size -m map.txt -v
 
-# 4. Inspect full hierarchical bank/BG/rank/subchannel/channel mapping for any PA
-./bank_id -H map.txt 0x80000000
+# 4. Inspect full hierarchical bank/BG/subchannel/channel/rank mapping for any PA
+./bank_id -H -r map.txt 0x80000000
 ```
 
 ### 6.2 Practical Caveats & System-Level Implications
