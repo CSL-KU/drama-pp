@@ -73,7 +73,7 @@ inline MemoryType smbios_memory_type(uint8_t code) {
     case 0x21: return MemoryType::HBM2;
     case 0x22: return MemoryType::DDR5;
     case 0x23: return MemoryType::LPDDR5;
-    case 0x25: return MemoryType::HBM3;
+    case 0x24: return MemoryType::HBM3;
     default:   return MemoryType::Unknown;
     }
 }
@@ -679,6 +679,7 @@ inline SystemMemoryInfo parse_smbios_dmi_table(const uint8_t* data, size_t len) 
         uint16_t array_handle;
         MemoryDeviceInfo dev;
         bool has_volatile_fields;
+        uint8_t memory_technology;
         uint64_t volatile_size;
         uint64_t non_volatile_size;
         uint8_t raw_type_code;
@@ -730,6 +731,7 @@ inline SystemMemoryInfo parse_smbios_dmi_table(const uint8_t* data, size_t len) 
             RawType17 entry;
             entry.array_handle = detail::read_le16(rec + 0x04);
             entry.has_volatile_fields = false;
+            entry.memory_technology = 0;
             entry.volatile_size = 0;
             entry.non_volatile_size = 0;
             entry.raw_type_code = rec[0x12];
@@ -763,10 +765,14 @@ inline SystemMemoryInfo parse_smbios_dmi_table(const uint8_t* data, size_t len) 
             if (slen >= 0x1B) dev.part_number = get_str(rec[0x1A]);
             if (slen >= 0x1C) dev.ranks = rec[0x1B] & 0x0Fu;
 
+            if (slen >= 0x29) {
+                entry.memory_technology = rec[0x28];
+            }
             if (slen >= 0x44) {
                 entry.has_volatile_fields = true;
-                entry.volatile_size = detail::read_le64(rec + 0x34);
-                entry.non_volatile_size = detail::read_le64(rec + 0x3C);
+                // SMBIOS 3.2+ Type 17: 0x34 = Non-volatile Size, 0x3C = Volatile Size.
+                entry.non_volatile_size = detail::read_le64(rec + 0x34);
+                entry.volatile_size = detail::read_le64(rec + 0x3C);
             }
 
             raw_devices.push_back(entry);
@@ -787,8 +793,9 @@ inline SystemMemoryInfo parse_smbios_dmi_table(const uint8_t* data, size_t len) 
         if (entry.raw_size_field == 0xFFFF && entry.dev.type == MemoryType::Unknown) continue;
 
         // Skip pure non-volatile devices (e.g. NVDIMM / Optane App Direct).
-        if (entry.raw_type_code == 0x1F || entry.raw_type_code == 0x24) continue;
+        if (entry.raw_type_code == 0x1F) continue;
         if (entry.has_volatile_fields &&
+            entry.memory_technology != 0x03 && // Explicitly DRAM; guard against buggy BIOSes swapping 0x34/0x3C
             entry.non_volatile_size > 0 && entry.non_volatile_size != UINT64_MAX &&
             (entry.volatile_size == 0 || entry.volatile_size == UINT64_MAX)) {
             continue;

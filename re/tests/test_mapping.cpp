@@ -2460,8 +2460,9 @@ int main() {
                                  uint16_t total_w, uint16_t data_w, uint64_t size_mib,
                                  uint8_t mem_type, uint8_t ranks,
                                  const std::string& locator, const std::string& part,
-                                 uint64_t vol_size = UINT64_MAX, uint64_t nv_size = UINT64_MAX) {
-            const bool extended_hdr = (vol_size != UINT64_MAX || nv_size != UINT64_MAX);
+                                 uint64_t vol_size = UINT64_MAX, uint64_t nv_size = UINT64_MAX,
+                                 uint8_t mem_tech = 0) {
+            const bool extended_hdr = (vol_size != UINT64_MAX || nv_size != UINT64_MAX || mem_tech != 0);
             const uint8_t slen = extended_hdr ? 0x44 : 0x28;
             const size_t start = tbl.size();
             tbl.resize(start + slen, 0);
@@ -2490,9 +2491,11 @@ int main() {
             tbl[start + 0x12] = mem_type;
             tbl[start + 0x1B] = ranks & 0x0Fu;
             if (extended_hdr) {
+                tbl[start + 0x28] = mem_tech;
+                // SMBIOS 3.2+ Type 17: 0x34 = Non-volatile Size, 0x3C = Volatile Size.
                 for (int i = 0; i < 8; ++i) {
-                    tbl[start + 0x34 + i] = static_cast<uint8_t>((vol_size >> (8 * i)) & 0xFFu);
-                    tbl[start + 0x3C + i] = static_cast<uint8_t>((nv_size >> (8 * i)) & 0xFFu);
+                    tbl[start + 0x34 + i] = static_cast<uint8_t>((nv_size >> (8 * i)) & 0xFFu);
+                    tbl[start + 0x3C + i] = static_cast<uint8_t>((vol_size >> (8 * i)) & 0xFFu);
                 }
             }
             uint8_t next_str = 1;
@@ -2586,11 +2589,14 @@ int main() {
         {
             std::vector<uint8_t> dmi;
             append_type16(dmi, 0x0010, 0x03);
-            append_type17(dmi, 0x0011, 0x0010, 80, 64, 32768, 0x22, 2, "DIMM_A1", "");
-            append_type17(dmi, 0x0012, 0x0010, 80, 64, 32768, 0x22, 2, "DIMM_B1", "");
+            append_type17(dmi, 0x0011, 0x0010, 80, 64, 32768, 0x22, 2, "DIMM_A1", "",
+                          32768ULL << 20, 0);
+            append_type17(dmi, 0x0012, 0x0010, 80, 64, 32768, 0x22, 2, "DIMM_B1", "",
+                          32768ULL << 20, 0);
             append_type127(dmi);
             const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
-            assert(info.memory_type == MemoryType::DDR5 && info.total_banks == 256);
+            assert(info.memory_type == MemoryType::DDR5 && info.devices.size() == 2 &&
+                   info.total_banks == 256);
         }
         {
             std::vector<uint8_t> dmi;
@@ -2658,6 +2664,28 @@ int main() {
             const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
             assert(info.memory_type == MemoryType::LPDDR3 && info.total_banks == 8 && info.exact);
             assert(info.devices.size() == 1 && info.devices[0].subchannels == 1);
+        }
+        // 5b. HBM3 (SMBIOS Type 17 code 0x24) is recognized rather than skipped as non-volatile,
+        //     and explicit Memory Technology = DRAM (0x03) guards against buggy BIOSes swapping 0x34/0x3C.
+        {
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x0010, 0x03);
+            append_type17(dmi, 0x0011, 0x0010, 1024, 1024, 65536, 0x24, 1, "HBM3-0", "");
+            append_type127(dmi);
+            const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
+            assert(info.memory_type == MemoryType::HBM3 && info.devices.size() == 1 && info.total_banks == 0);
+        }
+        {
+            std::vector<uint8_t> dmi;
+            append_type16(dmi, 0x0010, 0x03);
+            append_type17(dmi, 0x0011, 0x0010, 64, 64, 32768, 0x22, 2, "DIMM_BUGGY_BIOS", "",
+                          0, 32768ULL << 20, 0x03); // DRAM tech with swapped 0x34/0x3C -> kept
+            append_type17(dmi, 0x0012, 0x0010, 72, 64, 131072, 0x1A, 2, "OPTANE_0", "",
+                          0, 131072ULL << 20, 0x07); // Intel Optane PMEM -> skipped
+            append_type127(dmi);
+            const auto info = parse_smbios_dmi_table(dmi.data(), dmi.size());
+            assert(info.memory_type == MemoryType::DDR5 && info.devices.size() == 1 &&
+                   info.total_banks == 128);
         }
 
         // 6. SPD EEPROM parsing (DDR5 1Rx8, DDR5 1Rx16, DDR5 asym, DDR5 3DS, DDR4 1Rx16, DDR3 2Rx8).
