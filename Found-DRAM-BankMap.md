@@ -176,17 +176,19 @@
 ## AMD Ryzen 9 9900X 12-Core Processor (Zen 5, 2x 32GB DDR5 dimm, 2 ranks/dimm)
 
 	Inferred mapping:
-	[0x0-0xffffffffffffffff]
-	hole 0x80000000-0xffffffff
+	[0x100000000-0xffffffffffffffff]
+	offset 0x80000000
 	# Bank-within-BG (2 bits)
 	12 21 26 31
 	11 20 25 30 35
 
-	# BG-within-subchannel (4 bits)
-	19
+	# BG-within-rank (3 bits)
 	9 22 27 32
 	10 23 28 33
 	13 24 29 34
+
+	# Rank-within-subchannel (1 bit)
+	19
 
 	# Subchannel-within-channel (1 bit)
 	6 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35
