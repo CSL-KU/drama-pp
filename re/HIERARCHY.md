@@ -5,8 +5,9 @@
 - NVIDIA Jetson TX2 (8 GiB, 128-bit Dual-Rank LPDDR4, Cortex-A57)
 - Apple M1 (8 GiB, 128-bit Single-Rank LPDDR4X-4266, Firestorm/Icestorm, Asahi Linux)
 - Intel Core i7-5930K (Haswell-E, Quad-Channel DDR4-2133, 4×4 GiB 1R, Gigabyte X99-Gaming 5)
+- Intel x86_64 Flex-Mode Asymmetric DDR4-2133 (3×16 GiB 2Rx8 = 48 GiB: Ch A 4R / 2 DIMMs + Ch B 2R / 1 DIMM)
 
-**Scope:** End-to-end recovery of **Banks**, **Bank Groups**, **Sub-Channels**, and **Memory Controllers / Channels** via software timing side-channels and GF(2) linear subspace decomposition.
+**Scope:** End-to-end recovery of **Banks**, **Bank Groups**, **Ranks**, **Sub-Channels**, and **Memory Controllers / Channels** via software timing side-channels and GF(2) linear subspace decomposition.
 
 ---
 
@@ -171,9 +172,23 @@ On dual-rank platforms where alternating cross-rank accesses incur a larger rank
 
 1. **Affine-coset closure:** Given the top $`k_{\text{rk}} = 2^q`$ ($`q \ge 2`$) diffs $`C`$ with representative $`r`$, translate by $`r`$ to obtain $`K_{\text{rank}} = \lbrace r \oplus x : x \in C \rbrace`$ and verify that $`K_{\text{rank}}`$ is closed under XOR.
 2. **Simultaneous rank & parent recovery:** Whenever $`C`$ is an exact affine coset cleanly separated above the remaining diffs, $`K_{\text{rank}}`$ directly defines the **rank** subspace ($`V_{\text{rank}} = K_{\text{rank}}^\perp`$) and $`K_{\text{parent}} = K_{\text{rank}} \cup C`$ directly defines the enclosing **channel / sub-channel** subspace ($`V_{\text{parent}} = K_{\text{parent}}^\perp`$).
-3. **L1 & L2 integration:** At L1 (when no bank-group subspace was found, e.g., LPDDR4/DDR3 without bank groups), `detect_dual_rank_coset()` recovers both `Rank-within-channel` and `Channel` (or `Rank` alone on single-channel 2R systems). At L2 (above bank groups, e.g., dual-rank DDR4/DDR5), `detect_rank_split_in_kernel()` splits an already-recovered dual-rank sub-channel/channel subspace into `BG-within-rank` and `Rank-within-subchannel` / `Rank-within-channel`.
+3. **L1 & L2 integration:** At L1 (when no bank-group subspace was found, e.g., LPDDR4/DDR3 without bank groups), `detect_dual_rank_coset()` recovers both `Rank-within-channel` and `Channel` (or `Rank` alone on single-channel 2R systems, with relaxed uniformity for large `k_rk >= 8` affine cosets that exhibit x86 L3-slice spread above a `>= 50%` cliff). At L2 (above bank groups, e.g., dual-rank DDR4/DDR5), `detect_rank_split_in_kernel()` splits an already-recovered dual-rank sub-channel/channel subspace into `BG-within-rank` and `Rank-within-subchannel` / `Rank-within-channel`.
 
-### 4.6 Top-Down Minimal-Weight Nested Basis & Map Format
+### 4.6 Multi-Rank Fast-Complement Recovery (2R / 4R DDR4 & In-Page Prefetcher Aliasing)
+
+On multi-rank DDR4/DDR5 channels (2 ranks = 32 banks/ch, or 4 ranks / 2 DIMMs = 64 banks/ch), Stage-2 dual-core streaming reads trigger **both** same-BG contention (`tCCD_L`) and cross-rank read turnaround (`tRTRS`) at nearly identical penalties (`~+8`–`+9` cycles/line). This breaks both single-tier elevated-diff detectors:
+1. Same-BG diffs (`K_BG*`, 3 diffs) and cross-rank diffs (`16` diffs on 2R; `48` diffs = 3 cosets on 4R) sit at the same height, so neither the top 3 diffs nor the top 16 diffs form a clean isolated subspace or affine coset.
+2. On 4-rank channels, only `12 / 63 = 19.0%` of pairs are fast (same-rank, different-BG), so a 25th-percentile per-bank baseline overshoots into the slow cross-rank plateau.
+3. When a bank-group bit falls inside a 4 KiB OS page (e.g., Intel DDR4 `BG0 = 7 ^ 14` or `6 ^ 13`), Intel's L2 spatial/adjacent-line prefetcher on Core 0 speculatively fetches the sibling bank `c ^ 0x01` inside the same 4 KiB page, triggering same-bank row-buffer conflicts against Core 1 streaming `c ^ 0x01` and elevating that single diff by `+7`–`+9` cycles/line.
+
+`detect_fast_rank_bg_pair()` and `detect_fast_subspace_rank()` ([mapping_solver.h](mapping_solver.h)) solve all three effects algebraically in one pass:
+
+1. **10th-percentile baseline & full 64-bank coverage:** `probe_x86_bank_groups_read()` probes all `sz * (sz - 1) / 2` intra-channel pairs up to `sz <= 64` (2,016 pairs for a 4R DDR4 / 2R DDR5 channel, using a coprime anchor stride for `sz > 64`), and the fast-complement path anchors each bank at its **10th percentile** (scoped to `ch_basis` when channels are already known) so 4-rank channels stay centered in the fast tier.
+2. **Exact fast-complement GF(2) decomposition:** For `F = K_rank \ K_BG` (`n_fast = k_rk - 4` fastest diffs, with `k_rk ∈ {8, 16, 32}`), `span(F)` equals the exact rank kernel $`K_{\text{rank}}`$ of dimension $`r_{\text{rk}}`$, and its complement $`K_{\text{rank}} \setminus F`$ equals the exact 2D XOR-closed bank-group kernel $`K_{\text{BG}}`$ whose 3 nonzero diffs sit in the slow tier alongside all cross-rank diffs outside $`K_{\text{rank}}`$.
+3. **In-page prefetcher-alias accounting:** Computing `in_page_diffs` directly from each `Region`'s functions and selectors over bits `6..11` (a 4 KiB page) allows `K_rank \ F_clean` to contain `{0} ∪ K_BG* ∪ A` with `A ⊆ in_page_diffs` whenever `K_BG*` is the **unique** XOR-closed triple in the complement, simultaneously recovering `Bank-within-BG`, `BG-within-rank`, and `Rank` (2R or 4R) with zero magic constants.
+4. **L2 4-rank fallback:** When `tCCD_L` exceeds `tRTRS` enough for L1 bank-group recovery to succeed directly on a 4-rank channel, `detect_fast_subspace_rank()` checks the bottom `k_rk - 1` BG-diffs in L2 for an exact XOR-closed same-rank subspace cleanly below all `3 * k_rk` cross-rank BG-diffs.
+
+### 4.7 Top-Down Minimal-Weight Nested Basis & Map Format
 
 Once the nested subspaces $`V_{\text{ch}} \subseteq V_{\text{subch}} \subseteq V_{\text{rank}} \subseteq V_{\text{BG}} \subseteq V_{\text{bank}}`$ are recovered, `extend_minimal_basis()` ([mapping_solver.h](mapping_solver.h)) builds a canonical basis **top-down** (coarsest to finest), picking the shortest-weight linearly independent masks at each tier, and concatenates them **lowest-to-highest**:
 
@@ -324,6 +339,20 @@ Recovered nested `map.txt`:
 
 *(Algebraic confirmation: all 3 pure channel masks have weight 12—heavier than the mixed bank-plus-channel masks of weight 6–9 chosen by unguided minimal-weight basis selection—and the 1st and 3rd channel masks form a completely disjoint 12+12 partition of physical address bits `9..32`, whose XOR is all 24 consecutive bits `9..32`.)*
 
+### 5.6 Empirical Evaluation on Asymmetric Flex-Mode DDR4-2133 (3×16 GiB 2Rx8, 4R + 2R)
+
+On an Intel desktop system populated with **3 × 16 GiB 2Rx8 DDR4-2133** DIMMs (48 GiB total: Channel A with 2×16 GiB = 4 ranks / 64 banks; Channel B with 1×16 GiB = 2 ranks / 32 banks), Intel Flex Mode splits physical memory at `bit 35` into a 32 GiB dual-channel interleaved zone (`selector 0 35`, channel hash `8 9 12 13 18 19`) and a 16 GiB single-channel zone on Channel A (`selector 1 35`), yielding 3 single-channel regions (`64 + 32 + 64 = 160` loaded banks across 96 physical banks).
+
+In Stage-2 streaming reads (`sudo ./measure -s 96 -g 30 -A -P map.txt -v 2`), same-BG `tCCD_L` (`+8.7` to `+9.0` cycles/line), cross-rank `tRTRS` (`+7.9` to `+8.6` cycles/line), and the L2-prefetcher-aliased in-page `BG0` diff `0x01` (`7 14` in Regions 0/1; `6 13` in Region 2, at `+6.9` to `+8.9` cycles/line) all sit in the slow tier above the 11 clean same-rank diff-BG diffs (`-0.3` to `+1.8` cycles/line). `detect_fast_rank_bg_pair()` recovers all 3 nested tiers across every region with **100.0% pair separation** and zero false channel splits:
+
+| Region | Geometry | Bank-within-BG | BG-within-rank | Rank | Measured Signal |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Region 0** (Ch A, interleaved) | 4R × 4 BG × 4 bk (64) | `17 22`, `19 24` | `7 14`, `15 20` | `16 21`, `18 23` | BG `+8.9` vs `+1.5` (**100.0%**); Rank `+8.6` vs `+1.5` |
+| **Region 1** (Ch B, interleaved) | 2R × 4 BG × 4 bk (32) | `17 21`, `18 22` | `7 14`, `15 19` | `16 20` | BG `+8.7` vs `+1.3` (**100.0%**); Rank `+7.9` vs `+1.3` |
+| **Region 2** (Ch A, Flex 1-ch) | 4R × 4 BG × 4 bk (64) | `16 21`, `18 23` | `6 13`, `14 19` | `15 20`, `17 22` | BG `+9.0` vs `+1.8` (**100.0%**); Rank `+8.4` vs `+1.8` |
+
+*(Region 2's recovered `Bank-within-BG`, `BG-within-rank`, and `Rank` masks are the exact 1-bit downward shift of Region 0's masks, matching Intel's single-channel vs. dual-channel IMC bit assignment across all three tiers.)*
+
 ---
 
 ## 6. Cross-Platform Behavior & Limitations
@@ -332,7 +361,7 @@ Recovered nested `map.txt`:
 | :--- | :--- |
 | **LPDDR5 BL32 (Orin Nano / NX / AGX)** | Full 4-level hierarchy: `Bank-within-BG`, `BG-within-subchannel`, `Subchannel-within-channel`, `Channel / memory controller`. |
 | **DDR5 (Dual-channel, dual 32-bit sub-ch/DIMM)** | Full 4- or 5-level hierarchy (`Bank-within-BG`, `BG-within-rank`, `Rank-within-subchannel` when dual-rank turnaround separates ranks, `Subchannel-within-channel`, `Channel / memory controller`). |
-| **DDR4 (Symmetric dual/quad-channel, `x86_64`)** | Full 3-level hierarchy (`Bank-within-BG`, `BG-within-channel`, `Channel / memory controller`), plus `Rank-within-channel` on dual-rank configurations with measurable cross-rank turnaround. |
+| **DDR4 (Symmetric or asymmetric 1R / 2R / 4R, `x86_64`)** | Full 3- or 4-level hierarchy (`Bank-within-BG`, `BG-within-rank` / `BG-within-channel`, `Rank` / `Rank-within-channel` on 2R and 4R/2-DIMM channels via fast-complement recovery, and `Channel / memory controller` when channels share a region). |
 | **Independent-16b LPDDR4X, single-rank (Apple M1)** | Full 2-level hierarchy: `Bank-within-channel` (3 bits) and `Channel / memory controller` (3 bits, 8 × 16-bit channels) via the AArch64 dual-core pre-flushed streaming-read fallback. |
 | **Paired-BL16 LPDDR4/4X, single MC (RPi 4 / 5)** | Logical banks (plus `Rank` on dual-rank systems with measurable `tRTRS`); single-rank cleanly emits standard flat map. |
 | **Paired-BL16 LPDDR4/4X, multi-channel (Jetson TX2)** | Full 3-level hierarchy: `Bank-within-rank`, `Rank-within-channel`, `Channel / memory controller` via L1 dual-rank affine-coset recovery (or `Channel / memory controller` via tier promotion on single-rank multi-MC). |
@@ -352,6 +381,7 @@ Unit and CLI regression coverage in [tests/test_mapping.cpp](tests/test_mapping.
 * Full 3-level dual-rank LPDDR4 recovery (Jetson TX2 64-bank model: `8 banks/rank` $`\to`$ `2 ranks/channel` (`31 32`) $`\to`$ `4 Channels` under symmetric latencies and bimodal `DC CIVAC` phase noise) plus single-channel 2R recovery (`Rank` + `Bank-within-rank`).
 * Full 2-level single-rank 128-bit LPDDR4X recovery (Apple M1 64-bank model: `8 banks/channel` $`\to`$ `8 Channels` via pairwise bandwidth contention under flat single-core timings and symmetric 2-cluster latencies).
 * Non-power-of-two 3-channel interleaved DDR4/5 bank-group & sub-channel recovery.
-* Symmetric `x86_64` DDR4 pairwise bandwidth hierarchy recovery (quad-, dual-, and single-channel) and DDR3 1R/2R channel promotion.
+* Symmetric `x86_64` DDR4 pairwise bandwidth hierarchy recovery (quad-, dual-, and single-channel, including 2R 4-level `Bank-within-BG` $`\to`$ `BG-within-rank` $`\to`$ `Rank-within-channel` $`\to`$ `Channel`) and DDR3 1R/2R channel promotion.
+* Asymmetric Flex-Mode 3×16 GiB 2Rx8 DDR4 recovery (4R + 2R + 4R regions with equal `tCCD_L`/`tRTRS`, in-page L2 prefetcher aliasing on `BG0`, wide L3-slice `clflush` cosets, and L2 4-rank separation).
 * Negative tests: pure noise and random outlier spikes produce zero false hierarchy detections.
 * Map serialization round-trips (flat, sectioned, comment-grouped hierarchy including `# Rank`, legacy `bank_group` keyword, malformed rejection) and `bank_id -g` / `bank_id -r` / `bank_id -H` CLI outputs.

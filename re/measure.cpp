@@ -1254,11 +1254,25 @@ static std::vector<std::vector<double>> probe_x86_bank_groups_read(
             by_ch[ch_key].push_back(idx);
         }
 
+        auto gcd_sz = [](size_t a, size_t b) {
+            while (b != 0) {
+                const size_t t = a % b;
+                a = b;
+                b = t;
+            }
+            return a;
+        };
+
         size_t total_pairs = 0;
         for (const auto& kv : by_ch) {
             const size_t sz = kv.second.size();
             if (sz < 4) continue;
-            total_pairs += (sz <= 32) ? (sz * (sz - 1)) / 2 : 16 * (sz - 1);
+            if (sz <= 64) {
+                total_pairs += (sz * (sz - 1)) / 2;
+            } else {
+                const size_t anchors = std::min<size_t>(32, sz);
+                total_pairs += anchors * (sz - 1) - (anchors * (anchors - 1)) / 2;
+            }
         }
         if (total_pairs == 0) continue;
         logInfo("Region %zu: x86 streaming-read bank-group probe (%zu intra-channel pairs across %zu channel%s, CPUs %d,%d)...\n",
@@ -1268,7 +1282,7 @@ static std::vector<std::vector<double>> probe_x86_bank_groups_read(
             const auto& cb = kv.second;
             const size_t sz = cb.size();
             if (sz < 4) continue;
-            if (sz <= 32) {
+            if (sz <= 64) {
                 for (size_t a = 0; a < sz; ++a) {
                     for (size_t b = a + 1; b < sz; ++b) {
                         const size_t ia = cb[a], ib = cb[b];
@@ -1278,9 +1292,15 @@ static std::vector<std::vector<double>> probe_x86_bank_groups_read(
                     }
                 }
             } else {
-                const size_t anchors = 16;
+                // Pick anchors with a coprime stride so low GF(2) bank-code bits
+                // cycle evenly instead of locking to 0 (which power-of-two strides do).
+                const size_t anchors = std::min<size_t>(32, sz);
+                size_t step = (sz * 5) / 8;
+                if ((step & 1) == 0) ++step;
+                while (step < sz && gcd_sz(step, sz) != 1) step += 2;
+                if (step >= sz || gcd_sz(step, sz) != 1) step = 1;
                 for (size_t k = 0; k < anchors; ++k) {
-                    const size_t ia = cb[(k * sz) / anchors];
+                    const size_t ia = cb[(k * step) % sz];
                     for (size_t b = 0; b < sz; ++b) {
                         const size_t ib = cb[b];
                         if (ia == ib || bg_timings[ia][ib] > 0.0) continue;

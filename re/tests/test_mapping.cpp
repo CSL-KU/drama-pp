@@ -2171,6 +2171,264 @@ int main() {
                    !hres[0].subchannel_found && !hres[0].channel_found);
             assert(rec16[0].bank_group_bits == 0 && rec16[0].channel_bits == 0);
         }
+
+        // 13. Asymmetric Flex-Mode 3x16 GiB 2Rx8 DDR4 (Channel A = 2 DIMMs / 4R / 64 banks
+        //     in Regions 0 & 2; Channel B = 1 DIMM / 2R / 32 banks in Region 1; channel
+        //     selection already externalized into region selectors).
+        //     In streaming reads, same-BG tCCD_L (~+8.5) and cross-rank tRTRS (~+6.5..+8.4)
+        //     have nearly identical penalties, leaving only the 12 same-rank diff-BG diffs
+        //     fast (~33.7). Must simultaneously recover Bank-within-BG, BG-within-rank, and
+        //     Rank (2R in Region 1; 4R in Regions 0 & 2) with zero false channels.
+        {
+            const uint64_t ch_sel = bits({8, 9, 12, 13, 18, 19});
+            const uint64_t flex_sel = bits({35});
+
+            Region r0;
+            r0.first = 0x100000000ULL;
+            r0.last  = 0x9ffffffffULL;
+            r0.selectors = {Selector{flex_sel, 0}, Selector{ch_sel, 0}};
+            r0.functions = {bits({7, 14}), bits({15, 20}), bits({16, 21}),
+                            bits({17, 22}), bits({18, 23}), bits({19, 24})};
+
+            Region r1;
+            r1.first = 0x100000000ULL;
+            r1.last  = 0x9ffffffffULL;
+            r1.selectors = {Selector{flex_sel, 0}, Selector{ch_sel, 1}};
+            r1.functions = {bits({7, 14}), bits({15, 19}), bits({16, 20}),
+                            bits({17, 21}), bits({18, 22})};
+
+            Region r2;
+            r2.first = 0x100000000ULL;
+            r2.last  = 0x9ffffffffULL;
+            r2.selectors = {Selector{flex_sel, 1}};
+            r2.functions = {bits({6, 13}), bits({14, 19}), bits({15, 20}),
+                            bits({16, 21}), bits({17, 22}), bits({18, 23})};
+
+            std::vector<Region> flex_regions = {r0, r1, r2};
+            const auto sets160 = samples(flex_regions, 16, 18611);
+            const size_t N = sets160.size();
+            assert(N == 160); // 64 + 32 + 64
+
+            std::mt19937_64 rng(18612);
+            std::normal_distribution<double> rd_noise(0.0, 0.35);
+            std::normal_distribution<double> nt_noise(0.0, 0.12);
+            std::vector<std::vector<double>> rd_t(N, std::vector<double>(N, 0.0));
+            std::vector<std::vector<double>> nt_t(N, std::vector<double>(N, 0.0));
+
+            auto reg_of = [&](uint64_t a) -> size_t {
+                for (size_t r = 0; r < flex_regions.size(); ++r)
+                    if (flex_regions[r].contains(a)) return r;
+                return flex_regions.size();
+            };
+            auto bg_of = [&](size_t r, uint64_t a) -> uint64_t {
+                return eval_masks(a, {flex_regions[r].functions[0], flex_regions[r].functions[1]});
+            };
+            auto rk_of = [&](size_t r, uint64_t a) -> uint64_t {
+                if (r == 1) return parity(a & flex_regions[r].functions[2]);
+                return eval_masks(a, {flex_regions[r].functions[2], flex_regions[r].functions[4]});
+            };
+
+            for (size_t i = 0; i < N; ++i) {
+                const uint64_t ai = sets160[i].front();
+                const size_t ri = reg_of(ai);
+                for (size_t j = i + 1; j < N; ++j) {
+                    const uint64_t aj = sets160[j].front();
+                    if (reg_of(aj) != ri) continue;
+                    nt_t[i][j] = nt_t[j][i] = 12.6 + nt_noise(rng);
+                    const uint64_t rki = rk_of(ri, ai), rkj = rk_of(ri, aj);
+                    const uint64_t bgi = bg_of(ri, ai), bgj = bg_of(ri, aj);
+                    const uint64_t ci = eval_masks(ai, flex_regions[ri].functions);
+                    const uint64_t cj = eval_masks(aj, flex_regions[ri].functions);
+                    const uint64_t d = ci ^ cj;
+                    double t = 33.7 + rd_noise(rng);
+                    if (rki != rkj) {
+                        // Two cross-rank levels on 4R (within-DIMM +7.8, cross-DIMM +8.5);
+                        // single cross-rank level on 2R (+8.2).
+                        if (ri == 1) t += 8.2;
+                        else t += ((rki ^ rkj) & 2ULL) ? 8.5 : 7.8;
+                    } else if (bgi == bgj) {
+                        t += 9.0; // same-BG tCCD_L nearly matches cross-rank tRTRS
+                    } else if (d == 0x01ULL) {
+                        // Model Intel L2 spatial/adjacent-line prefetcher row-conflict
+                        // artifact on the in-page sibling bank bit (7^14 or 6^13).
+                        t += (ri == 2) ? 6.9 : 8.5;
+                    } else if (d == 0x02ULL || d == 0x03ULL) {
+                        t += 1.4;
+                    }
+                    rd_t[i][j] = rd_t[j][i] = t;
+                }
+            }
+
+            auto rec_flex = flex_regions;
+            const auto hres = recover_hierarchy(
+                sets160, rec_flex, rd_t, BankGroupOptions(), nullptr, nullptr, &nt_t);
+            assert(hres.size() == 3);
+
+            // Region 0: 64 banks -> 16 BGs (4 bk/BG), 4 Ranks (4 BGs/rk), 0 channels.
+            assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 16 &&
+                   hres[0].bank_group.banks_per_group == 4);
+            assert(hres[0].rank_found && hres[0].ranks == 4 && hres[0].units_per_rank == 4);
+            assert(!hres[0].subchannel_found && !hres[0].channel_found);
+            assert(rec_flex[0].bank_group_bits == 4 && rec_flex[0].rank_bits == 2 &&
+                   rec_flex[0].subchannel_bits == 0 && rec_flex[0].channel_bits == 0);
+            assert(same_gf2_span(
+                std::vector<uint64_t>(rec_flex[0].functions.end() - 2, rec_flex[0].functions.end()),
+                {bits({16, 21}), bits({18, 23})}));
+            assert(same_gf2_span(
+                std::vector<uint64_t>(rec_flex[0].functions.end() - 4, rec_flex[0].functions.end()),
+                {bits({7, 14}), bits({15, 20}), bits({16, 21}), bits({18, 23})}));
+
+            // Region 1: 32 banks -> 8 BGs (4 bk/BG), 2 Ranks (4 BGs/rk), 0 channels.
+            assert(hres[1].bank_group.found && hres[1].bank_group.bank_groups == 8 &&
+                   hres[1].bank_group.banks_per_group == 4);
+            assert(hres[1].rank_found && hres[1].ranks == 2 && hres[1].units_per_rank == 4);
+            assert(!hres[1].subchannel_found && !hres[1].channel_found);
+            assert(rec_flex[1].bank_group_bits == 3 && rec_flex[1].rank_bits == 1 &&
+                   rec_flex[1].subchannel_bits == 0 && rec_flex[1].channel_bits == 0);
+            assert(rec_flex[1].functions.back() == bits({16, 20}));
+
+            // Region 2: 64 banks -> 16 BGs (4 bk/BG), 4 Ranks (4 BGs/rk), 0 channels.
+            assert(hres[2].bank_group.found && hres[2].bank_group.bank_groups == 16 &&
+                   hres[2].bank_group.banks_per_group == 4);
+            assert(hres[2].rank_found && hres[2].ranks == 4 && hres[2].units_per_rank == 4);
+            assert(!hres[2].subchannel_found && !hres[2].channel_found);
+            assert(rec_flex[2].bank_group_bits == 4 && rec_flex[2].rank_bits == 2 &&
+                   rec_flex[2].subchannel_bits == 0 && rec_flex[2].channel_bits == 0);
+            assert(same_gf2_span(
+                std::vector<uint64_t>(rec_flex[2].functions.end() - 2, rec_flex[2].functions.end()),
+                {bits({15, 20}), bits({17, 22})}));
+
+            // Map serialization round-trip preserves all 3 regions' BG + Rank tiers.
+            std::ostringstream out;
+            write_map(out, rec_flex, true);
+            assert(out.str().find("# Bank-within-BG (2 bits)") != std::string::npos);
+            assert(out.str().find("# BG-within-rank (2 bits)") != std::string::npos);
+            assert(out.str().find("# Rank (2 bits)") != std::string::npos);
+            assert(out.str().find("# Rank (1 bit)") != std::string::npos);
+            std::istringstream in(out.str());
+            const auto rt = read_map(in);
+            assert(rt.size() == 3);
+            assert(rt[0].bank_group_bits == 4 && rt[0].rank_bits == 2);
+            assert(rt[1].bank_group_bits == 3 && rt[1].rank_bits == 1);
+            assert(rt[2].bank_group_bits == 4 && rt[2].rank_bits == 2);
+
+            // Also verify Region 1 Pass-1 clflush wide L3-slice cross-rank coset
+            // (coset=[288..663] vs same-rank <= 125) passes relaxed uniformity.
+            {
+                const auto sets32 = samples({r1}, 16, 18613);
+                std::vector<std::vector<double>> cl_t(32, std::vector<double>(32, 0.0));
+                std::mt19937_64 rng_cl(18614);
+                std::normal_distribution<double> cl_noise(0.0, 25.0);
+                for (size_t i = 0; i < 32; ++i) {
+                    const uint64_t ci = eval_masks(sets32[i].front(), r1.functions);
+                    for (size_t j = i + 1; j < 32; ++j) {
+                        const uint64_t cj = eval_masks(sets32[j].front(), r1.functions);
+                        const uint64_t d = ci ^ cj;
+                        double t = 5928.0 + cl_noise(rng_cl);
+                        if (d & 0x04ULL) {
+                            // Wide L3-slice-like spread across the 16 cross-rank diffs: +310..+640.
+                            t += 310.0 + double((d & 0x1BULL) * 12);
+                        } else {
+                            t += double((d & 0x03ULL) * 20);
+                        }
+                        cl_t[i][j] = cl_t[j][i] = t;
+                    }
+                }
+                std::vector<Region> rec_cl = {r1};
+                const auto h_cl = recover_hierarchy(sets32, rec_cl, cl_t);
+                assert(h_cl.size() == 1 && !h_cl[0].bank_group.found && !h_cl[0].channel_found);
+                assert(h_cl[0].rank_found && h_cl[0].ranks == 2 && h_cl[0].units_per_rank == 16);
+                assert(rec_cl[0].rank_bits == 1 && rec_cl[0].functions.back() == bits({16, 20}));
+            }
+
+            // Also verify 4-rank single-channel DDR4 where L1 BG already succeeds
+            // (tCCD_L = +13.0 > cross-rank = +5.0 > fast = 0.0) recovers 4 Ranks via L2.
+            {
+                const auto sets64 = samples({r0}, 16, 18615);
+                std::vector<std::vector<double>> sep_t(64, std::vector<double>(64, 0.0));
+                std::mt19937_64 rng_sep(18616);
+                std::normal_distribution<double> snoise(0.0, 0.35);
+                for (size_t i = 0; i < 64; ++i) {
+                    const uint64_t ai = sets64[i].front();
+                    const uint64_t rki = rk_of(0, ai), bgi = bg_of(0, ai);
+                    for (size_t j = i + 1; j < 64; ++j) {
+                        const uint64_t aj = sets64[j].front();
+                        const uint64_t rkj = rk_of(0, aj), bgj = bg_of(0, aj);
+                        double t = 34.0 + snoise(rng_sep);
+                        if (rki != rkj) t += 5.0;
+                        else if (bgi == bgj) t += 13.0;
+                        sep_t[i][j] = sep_t[j][i] = t;
+                    }
+                }
+                std::vector<Region> rec_sep = {r0};
+                const auto h_sep = recover_hierarchy(sets64, rec_sep, sep_t);
+                assert(h_sep.size() == 1);
+                assert(h_sep[0].bank_group.found && h_sep[0].bank_group.bank_groups == 16);
+                assert(h_sep[0].rank_found && h_sep[0].ranks == 4 && h_sep[0].units_per_rank == 4);
+                assert(!h_sep[0].subchannel_found && !h_sep[0].channel_found);
+                assert(rec_sep[0].bank_group_bits == 4 && rec_sep[0].rank_bits == 2);
+            }
+        }
+
+        // 14. Symmetric 2-channel 2R DDR4 (64 banks in 1 Region = 2 ch x 2 rk x 4 BG x 4 bk):
+        //     Stage-1 movntdq separates the 2 channels; Stage-2 intra-channel streaming reads
+        //     have equal same-BG (+8.6) and cross-rank (+8.3) penalties above fast same-rank
+        //     diff-BG (33.7). Must recover all 4 nested levels cleanly.
+        {
+            const uint64_t d_ba0 = bits({17, 21});
+            const uint64_t d_ba1 = bits({18, 22});
+            const uint64_t d_bg0 = bits({7, 14});
+            const uint64_t d_bg1 = bits({15, 19});
+            const uint64_t d_rk0 = bits({16, 20});
+            const uint64_t d_ch0 = bits({8, 9, 12, 13, 18, 19});
+            Region dual2r;
+            dual2r.first = 0x100000000ULL;
+            dual2r.last  = 0x9ffffffffULL;
+            dual2r.functions = {d_ba0, d_ba1, d_bg0, d_bg1, d_rk0, d_ch0};
+            const auto sets64 = samples({dual2r}, 16, 18617);
+            assert(sets64.size() == 64);
+
+            std::mt19937_64 rng(18618);
+            std::normal_distribution<double> rd_noise(0.0, 0.35);
+            std::normal_distribution<double> nt_noise(0.0, 0.20);
+            std::vector<std::vector<double>> nt_t(64, std::vector<double>(64, 0.0));
+            std::vector<std::vector<double>> rd_t(64, std::vector<double>(64, 0.0));
+            for (size_t i = 0; i < 64; ++i) {
+                const uint64_t ai = sets64[i].front();
+                const uint64_t chi = parity(ai & d_ch0);
+                const uint64_t rki = parity(ai & d_rk0);
+                const uint64_t bgi = eval_masks(ai, {d_bg0, d_bg1});
+                for (size_t j = i + 1; j < 64; ++j) {
+                    const uint64_t aj = sets64[j].front();
+                    const uint64_t chj = parity(aj & d_ch0);
+                    const uint64_t rkj = parity(aj & d_rk0);
+                    const uint64_t bgj = eval_masks(aj, {d_bg0, d_bg1});
+                    nt_t[i][j] = nt_t[j][i] = 12.5 + (chi == chj ? 9.5 : 0.0) + nt_noise(rng);
+                    if (chi == chj) {
+                        double t = 33.7 + rd_noise(rng);
+                        if (rki != rkj) t += 8.3;
+                        else if (bgi == bgj) t += 8.6;
+                        rd_t[i][j] = rd_t[j][i] = t;
+                    }
+                }
+            }
+
+            std::vector<Region> rec64 = {dual2r};
+            const auto hres = recover_hierarchy(
+                sets64, rec64, rd_t, BankGroupOptions(), nullptr, nullptr, &nt_t);
+            assert(hres.size() == 1);
+            assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 16 &&
+                   hres[0].bank_group.banks_per_group == 4);
+            assert(hres[0].rank_found && hres[0].ranks == 4 && hres[0].units_per_rank == 4);
+            assert(!hres[0].subchannel_found);
+            assert(hres[0].channel_found && hres[0].channels == 2);
+            assert(rec64[0].bank_group_bits == 4 && rec64[0].rank_bits == 2 &&
+                   rec64[0].subchannel_bits == 0 && rec64[0].channel_bits == 1);
+            assert(rec64[0].functions.back() == d_ch0);
+            assert(same_gf2_span(
+                std::vector<uint64_t>(rec64[0].functions.end() - 2, rec64[0].functions.end()),
+                {d_rk0, d_ch0}));
+        }
     }
 
     // Memory type & expected bank count auto-detection tests.
