@@ -68,27 +68,55 @@ bool g_user_pinned_cpu = false;
 
 // ----------------------------------------------
 const char *getCPUModel() {
-    static char model[64];
+    static char model[256] = "unknown";
     char *buffer = NULL;
-    size_t n, idx;
+    size_t n = 0;
+    std::string hardware;
     FILE *f = fopen("/proc/cpuinfo", "r");
-    while (getline(&buffer, &n, f) > 0) {
-        idx = 0;
-        if (strncmp(buffer, "Model", 5) == 0 || 
-            strncmp(buffer, "model name", 10) == 0) 
-	    {
-            while (buffer[idx] != ':')
-                idx++;
-            idx += 2;
-            strcpy(model, &buffer[idx]);
-            idx = 0;
-            while (model[idx] != '\n')
-                idx++;
-            model[idx] = 0;
-            break;
+    if (f) {
+        while (getline(&buffer, &n, f) > 0) {
+            const bool is_model = (strncmp(buffer, "Model", 5) == 0 ||
+                                   strncmp(buffer, "model name", 10) == 0);
+            const bool is_hw = (strncmp(buffer, "Hardware", 8) == 0);
+            if (!is_model && !is_hw) continue;
+            const char *colon = strchr(buffer, ':');
+            if (!colon) continue;
+            const char *val = colon + 1;
+            while (*val == ' ' || *val == '\t') ++val;
+            size_t len = strlen(val);
+            while (len > 0 && (val[len - 1] == '\n' || val[len - 1] == '\r' ||
+                               val[len - 1] == ' ' || val[len - 1] == '\t')) {
+                --len;
+            }
+            if (len == 0) continue;
+            if (is_model) {
+                snprintf(model, sizeof(model), "%.*s", (int)len, val);
+                free(buffer);
+                fclose(f);
+                return model;
+            }
+            if (hardware.empty()) hardware.assign(val, len);
+        }
+        free(buffer);
+        fclose(f);
+    }
+    // Fallback for ARM64 boards (e.g. Jetson) whose /proc/cpuinfo omits Model/model name.
+    FILE *dt = fopen("/proc/device-tree/model", "r");
+    if (dt) {
+        size_t got = fread(model, 1, sizeof(model) - 1, dt);
+        fclose(dt);
+        while (got > 0 && (model[got - 1] == '\0' || model[got - 1] == '\n' ||
+                           model[got - 1] == '\r' || model[got - 1] == ' ')) {
+            --got;
+        }
+        if (got > 0) {
+            model[got] = '\0';
+            return model;
         }
     }
-    fclose(f);
+    if (!hardware.empty()) {
+        snprintf(model, sizeof(model), "%s", hardware.c_str());
+    }
     return model;
 }
 
@@ -2656,6 +2684,7 @@ int main(int argc, char *argv[]) {
         }
     }
     if (detect_memory_only) {
+        printf("CPU: %s\n", getCPUModel());
         const drama::SystemMemoryInfo mem_info = drama::detect_system_memory();
         drama::print_memory_info(mem_info);
         return (!mem_info.devices.empty() &&
@@ -2672,6 +2701,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    printf("Detected CPU: %s\n", getCPUModel());
     {
         const drama::SystemMemoryInfo mem_info = drama::detect_system_memory();
         if (!mem_info.devices.empty()) {
@@ -2702,7 +2732,6 @@ int main(int argc, char *argv[]) {
 
     logInfo("Mapping has %zu MB\n", mapping_size / 1024 / 1024);
 
-    logDebug("CPU: %s\n", getCPUModel());
     logDebug("Number of reads: %lu x %lu\n", num_reads_outer, num_reads_inner);
     logDebug("Expected sets: %lu\n", expected_sets);
 
