@@ -2432,6 +2432,269 @@ int main() {
                 std::vector<uint64_t>(rec64[0].functions.end() - 2, rec64[0].functions.end()),
                 {d_rk0, d_ch0}));
         }
+
+        // Rocket Lake dual-channel 2Rx8 DDR4-2600 (64 banks: 2 Ch x 2 Rk x 4 BG x 4 Banks)
+        // when Stage-1 movntdq is flat (WPQ coalescing) so Stage-2 streaming reads probe
+        // all 64 banks together: top 19 diffs = K_BG* (3) U cross-rank coset (16) at
+        // +19.1..+19.8 vs bottom 44 diffs = diff-ch (32) U same-rank diff-BG (12) at 0..+0.6.
+        // Verifies detect_slow_rank_bg_ch_triple() recovers all 4 tiers simultaneously
+        // (both clean and with an in-page BG0 L2-prefetcher alias diff).
+        {
+            const uint64_t r_bg0 = (1ULL << 6) | (1ULL << 14);
+            const uint64_t r_rk0 = (1ULL << 16) | (1ULL << 21);
+            const uint64_t r_bg1 = (1ULL << 15) | (1ULL << 20) | (1ULL << 27) | (1ULL << 30) | (1ULL << 33);
+            const uint64_t r_ch0 = (1ULL << 8) | (1ULL << 9) | (1ULL << 12) | (1ULL << 13) | (1ULL << 18) | (1ULL << 19);
+            const uint64_t r_ba0 = (1ULL << 17) | (1ULL << 22) | (1ULL << 25) | (1ULL << 28) | (1ULL << 31) | (1ULL << 34);
+            const uint64_t r_ba1 = (1ULL << 19) | (1ULL << 24) | (1ULL << 26) | (1ULL << 29) | (1ULL << 32) | (1ULL << 35);
+            const uint64_t r_sel = (1ULL << 18) | (1ULL << 23);
+
+            Region rkl0;
+            rkl0.selectors = {Selector{r_sel, 0}};
+            rkl0.functions = {r_bg0, r_rk0, r_bg1, r_ch0, r_ba0, r_ba1};
+            std::map<uint64_t, std::vector<uint64_t>> by_code;
+            std::mt19937_64 rng(0x11700CFULL);
+            for (size_t iter = 0; iter < 50000 && by_code.size() < 64; ++iter) {
+                uint64_t pa = (0x100000000ULL + ((rng() & 0x3FFFFFFFULL) & ~63ULL));
+                if (parity(pa & r_sel) != 0) pa ^= (1ULL << 23);
+                const uint64_t c = rkl0.color(pa);
+                if (by_code[c].size() < 8) by_code[c].push_back(pa);
+            }
+            assert(by_code.size() == 64);
+            BankSets sets64;
+            for (auto& kv : by_code) sets64.push_back(kv.second);
+
+            for (int with_alias = 0; with_alias <= 1; ++with_alias) {
+                std::vector<std::vector<double>> rd_t(64, std::vector<double>(64, 0.0));
+                std::vector<std::vector<double>> flat_nt(64, std::vector<double>(64, 0.0));
+                std::uniform_real_distribution<double> rd_noise(-0.2, 0.2);
+                std::uniform_real_distribution<double> nt_noise(-0.05, 0.05);
+                for (size_t i = 0; i < 64; ++i) {
+                    const uint64_t ai = sets64[i].front();
+                    const uint64_t chi = parity(ai & r_ch0);
+                    const uint64_t rki = parity(ai & r_rk0);
+                    const uint64_t bgi = eval_masks(ai, {r_bg0, r_bg1});
+                    const uint64_t ci = eval_masks(ai, rkl0.functions);
+                    for (size_t j = i + 1; j < 64; ++j) {
+                        const uint64_t aj = sets64[j].front();
+                        const uint64_t chj = parity(aj & r_ch0);
+                        const uint64_t rkj = parity(aj & r_rk0);
+                        const uint64_t bgj = eval_masks(aj, {r_bg0, r_bg1});
+                        const uint64_t cj = eval_masks(aj, rkl0.functions);
+                        flat_nt[i][j] = flat_nt[j][i] = 11.1 + nt_noise(rng);
+                        double t = 26.4 + rd_noise(rng);
+                        if (chi == chj) {
+                            if (rki != rkj) t += 19.2;
+                            else if (bgi == bgj) t += 19.7;
+                            else if (with_alias && ((ci ^ cj) == 0x01ULL)) t += 18.8;
+                            else t += 0.3;
+                        }
+                        rd_t[i][j] = rd_t[j][i] = t;
+                    }
+                }
+                std::vector<Region> rec = {rkl0};
+                const auto hres = recover_hierarchy(
+                    sets64, rec, rd_t, BankGroupOptions(), nullptr, nullptr, &flat_nt);
+                assert(hres.size() == 1);
+                assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 16 &&
+                       hres[0].bank_group.banks_per_group == 4);
+                assert(hres[0].rank_found && hres[0].ranks == 4 && hres[0].units_per_rank == 4);
+                assert(!hres[0].subchannel_found);
+                assert(hres[0].channel_found && hres[0].channels == 2);
+                assert(rec[0].bank_group_bits == 4 && rec[0].rank_bits == 2 &&
+                       rec[0].subchannel_bits == 0 && rec[0].channel_bits == 1);
+                assert(rec[0].functions.back() == r_ch0);
+                assert(same_gf2_span(
+                    std::vector<uint64_t>(rec[0].functions.end() - 2, rec[0].functions.end()),
+                    {r_rk0, r_ch0}));
+                assert(same_gf2_span(
+                    std::vector<uint64_t>(rec[0].functions.end() - 4, rec[0].functions.end()),
+                    {r_bg0, r_bg1, r_rk0, r_ch0}));
+            }
+
+            // Negative check: pure noise across 64 banks triggers no false slow-set tiers.
+            {
+                std::vector<std::vector<double>> noise_t(64, std::vector<double>(64, 0.0));
+                std::uniform_real_distribution<double> n_dist(-0.5, 0.5);
+                for (size_t i = 0; i < 64; ++i)
+                    for (size_t j = i + 1; j < 64; ++j)
+                        noise_t[i][j] = noise_t[j][i] = 26.4 + n_dist(rng);
+                std::vector<Region> rec = {rkl0};
+                const auto hres = recover_hierarchy(sets64, rec, noise_t);
+                assert(!hres[0].bank_group.found && !hres[0].rank_found &&
+                       !hres[0].subchannel_found && !hres[0].channel_found);
+            }
+        }
+
+        // Dual-channel 4-rank DDR4 (128 banks: 2 Ch x 4 Rk x 4 BG x 4 Banks) without
+        // prior channel separation, with two distinct cross-rank levels (within-DIMM vs
+        // cross-DIMM turnaround): detect_slow_rank_bg_ch_triple() recovers all 4 tiers.
+        {
+            const uint64_t f_bg0 = (1ULL << 7) | (1ULL << 14);
+            const uint64_t f_bg1 = (1ULL << 15) | (1ULL << 20);
+            const uint64_t f_ba0 = (1ULL << 17) | (1ULL << 22);
+            const uint64_t f_ba1 = (1ULL << 19) | (1ULL << 24);
+            const uint64_t f_rk0 = (1ULL << 16) | (1ULL << 21);
+            const uint64_t f_rk1 = (1ULL << 18) | (1ULL << 23);
+            const uint64_t f_ch0 = (1ULL << 8) | (1ULL << 9) | (1ULL << 12);
+
+            Region reg128;
+            reg128.functions = {f_ba0, f_bg0, f_rk0, f_ch0, f_ba1, f_bg1, f_rk1};
+            std::map<uint64_t, std::vector<uint64_t>> by_code;
+            std::mt19937_64 rng(0x2C4D128ULL);
+            for (size_t iter = 0; iter < 120000 && by_code.size() < 128; ++iter) {
+                const uint64_t pa = 0x100000000ULL + ((rng() & 0x3FFFFFFFULL) & ~63ULL);
+                const uint64_t c = reg128.color(pa);
+                if (by_code[c].size() < 6) by_code[c].push_back(pa);
+            }
+            assert(by_code.size() == 128);
+            BankSets sets128;
+            for (auto& kv : by_code) sets128.push_back(kv.second);
+
+            std::vector<std::vector<double>> rd_t(128, std::vector<double>(128, 0.0));
+            std::uniform_real_distribution<double> noise(-0.25, 0.25);
+            for (size_t i = 0; i < 128; ++i) {
+                const uint64_t ai = sets128[i].front();
+                const uint64_t chi = parity(ai & f_ch0);
+                const uint64_t rki = eval_masks(ai, {f_rk0, f_rk1});
+                const uint64_t bgi = eval_masks(ai, {f_bg0, f_bg1});
+                for (size_t j = i + 1; j < 128; ++j) {
+                    const uint64_t aj = sets128[j].front();
+                    const uint64_t chj = parity(aj & f_ch0);
+                    const uint64_t rkj = eval_masks(aj, {f_rk0, f_rk1});
+                    const uint64_t bgj = eval_masks(aj, {f_bg0, f_bg1});
+                    double t = 28.0 + noise(rng);
+                    if (chi == chj) {
+                        if (rki != rkj) t += ((rki ^ rkj) == 1ULL) ? 14.5 : 18.5;
+                        else if (bgi == bgj) t += 19.2;
+                        else t += 0.4;
+                    }
+                    rd_t[i][j] = rd_t[j][i] = t;
+                }
+            }
+            std::vector<Region> rec = {reg128};
+            const auto hres = recover_hierarchy(sets128, rec, rd_t);
+            assert(hres.size() == 1);
+            assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 32 &&
+                   hres[0].bank_group.banks_per_group == 4);
+            assert(hres[0].rank_found && hres[0].ranks == 8 && hres[0].units_per_rank == 4);
+            assert(!hres[0].subchannel_found);
+            assert(hres[0].channel_found && hres[0].channels == 2);
+            assert(rec[0].functions.back() == f_ch0);
+            assert(same_gf2_span(
+                std::vector<uint64_t>(rec[0].functions.end() - 3, rec[0].functions.end()),
+                {f_rk0, f_rk1, f_ch0}));
+        }
+
+        // Rocket Lake dual-channel 1Rx8 Region 1 (32 banks: 2 Ch x 4 BG x 4 Banks) with
+        // streaming reads recovering 8 BGs (+19.5 vs +0.3) + BG-level cross-BG channel
+        // recovery from: (a) sparse BG-representative R/W channel probe, and (b) dense
+        // channel timings with a stronger same-BG tWTR_L/tCCD_L spike (must NOT clobber BG).
+        {
+            const uint64_t r_bg0 = (1ULL << 6) | (1ULL << 14);
+            const uint64_t r_bg1 = (1ULL << 15) | (1ULL << 20) | (1ULL << 27) | (1ULL << 30) | (1ULL << 33);
+            const uint64_t r_ch0 = (1ULL << 8) | (1ULL << 9) | (1ULL << 12) | (1ULL << 13) | (1ULL << 18) | (1ULL << 19);
+            const uint64_t r_ba0 = (1ULL << 16) | (1ULL << 21) | (1ULL << 25) | (1ULL << 28) | (1ULL << 31) | (1ULL << 34);
+            const uint64_t r_ba1 = (1ULL << 17) | (1ULL << 22) | (1ULL << 26) | (1ULL << 29) | (1ULL << 32) | (1ULL << 35);
+            const uint64_t r_sel = (1ULL << 18) | (1ULL << 23);
+
+            Region rkl1;
+            rkl1.selectors = {Selector{r_sel, 1}};
+            rkl1.functions = {r_ba0, r_ba1, r_bg0, r_bg1, r_ch0};
+            std::map<uint64_t, std::vector<uint64_t>> by_code;
+            std::mt19937_64 rng(0x11701CFULL);
+            for (size_t iter = 0; iter < 50000 && by_code.size() < 32; ++iter) {
+                uint64_t pa = (0x100000000ULL + ((rng() & 0x3FFFFFFFULL) & ~63ULL));
+                if (parity(pa & r_sel) != 1) pa ^= (1ULL << 23);
+                const uint64_t c = rkl1.color(pa);
+                if (by_code[c].size() < 8) by_code[c].push_back(pa);
+            }
+            assert(by_code.size() == 32);
+            BankSets sets32;
+            for (auto& kv : by_code) sets32.push_back(kv.second);
+
+            std::vector<std::vector<double>> rd_t(32, std::vector<double>(32, 0.0));
+            std::vector<std::vector<double>> rw_sparse(32, std::vector<double>(32, 0.0));
+            std::vector<std::vector<double>> rw_spiked(32, std::vector<double>(32, 0.0));
+            std::uniform_real_distribution<double> noise(-0.2, 0.2);
+
+            // Pick 2 representative banks per (ch, bg) for sparse cross-BG R/W probing.
+            std::map<uint64_t, std::vector<size_t>> bg_reps;
+            for (size_t i = 0; i < 32; ++i) {
+                const uint64_t ai = sets32[i].front();
+                const uint64_t g = eval_masks(ai, {r_bg0, r_bg1, r_ch0});
+                if (bg_reps[g].size() < 2) bg_reps[g].push_back(i);
+            }
+            std::set<size_t> rep_set;
+            for (const auto& kv : bg_reps)
+                for (size_t idx : kv.second) rep_set.insert(idx);
+
+            for (size_t i = 0; i < 32; ++i) {
+                const uint64_t ai = sets32[i].front();
+                const uint64_t chi = parity(ai & r_ch0);
+                const uint64_t bgi = eval_masks(ai, {r_bg0, r_bg1});
+                for (size_t j = i + 1; j < 32; ++j) {
+                    const uint64_t aj = sets32[j].front();
+                    const uint64_t chj = parity(aj & r_ch0);
+                    const uint64_t bgj = eval_masks(aj, {r_bg0, r_bg1});
+                    const bool same_bg = (chi == chj && bgi == bgj);
+                    rd_t[i][j] = rd_t[j][i] = 26.4 + (same_bg ? 19.5 : (chi == chj ? 0.3 : 0.0)) + noise(rng);
+                    if (!same_bg && rep_set.count(i) && rep_set.count(j)) {
+                        rw_sparse[i][j] = rw_sparse[j][i] = 27.0 + (chi == chj ? 12.0 : 0.0) + noise(rng);
+                    }
+                    rw_spiked[i][j] = rw_spiked[j][i] =
+                        27.0 + (same_bg ? 26.0 : (chi == chj ? 9.0 : 0.0)) + noise(rng);
+                }
+            }
+
+            for (const auto* ch_mat : {&rw_sparse, &rw_spiked}) {
+                std::vector<Region> rec = {rkl1};
+                const auto hres = recover_hierarchy(
+                    sets32, rec, rd_t, BankGroupOptions(), nullptr, nullptr, ch_mat);
+                assert(hres.size() == 1);
+                assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 8 &&
+                       hres[0].bank_group.banks_per_group == 4);
+                assert(!hres[0].rank_found && !hres[0].subchannel_found);
+                assert(hres[0].channel_found && hres[0].channels == 2);
+                assert(rec[0].bank_group_bits == 3 && rec[0].channel_bits == 1);
+                assert(rec[0].functions.back() == r_ch0);
+                assert(same_gf2_span(
+                    std::vector<uint64_t>(rec[0].functions.end() - 3, rec[0].functions.end()),
+                    {r_bg0, r_bg1, r_ch0}));
+            }
+
+            // Single-channel 1R 4-BG negative check: flat R/W channel matrix must not
+            // invent a false channel split via the BG-level fallback.
+            {
+                Region sc1r;
+                sc1r.functions = {r_ba0, r_ba1, r_bg0, r_bg1};
+                std::map<uint64_t, std::vector<uint64_t>> by_c16;
+                for (size_t iter = 0; iter < 20000 && by_c16.size() < 16; ++iter) {
+                    const uint64_t pa = 0x100000000ULL + ((rng() & 0x3FFFFFFFULL) & ~63ULL);
+                    const uint64_t c = sc1r.color(pa);
+                    if (by_c16[c].size() < 8) by_c16[c].push_back(pa);
+                }
+                assert(by_c16.size() == 16);
+                BankSets sets16;
+                for (auto& kv : by_c16) sets16.push_back(kv.second);
+                std::vector<std::vector<double>> rd16(16, std::vector<double>(16, 0.0));
+                std::vector<std::vector<double>> rw16(16, std::vector<double>(16, 0.0));
+                for (size_t i = 0; i < 16; ++i) {
+                    const uint64_t bgi = eval_masks(sets16[i].front(), {r_bg0, r_bg1});
+                    for (size_t j = i + 1; j < 16; ++j) {
+                        const uint64_t bgj = eval_masks(sets16[j].front(), {r_bg0, r_bg1});
+                        rd16[i][j] = rd16[j][i] = 26.4 + (bgi == bgj ? 18.0 : 0.0) + noise(rng);
+                        if (bgi != bgj) rw16[i][j] = rw16[j][i] = 320.0 + noise(rng);
+                    }
+                }
+                std::vector<Region> rec = {sc1r};
+                const auto hres = recover_hierarchy(
+                    sets16, rec, rd16, BankGroupOptions(), nullptr, nullptr, &rw16);
+                assert(hres.size() == 1);
+                assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 4 &&
+                       hres[0].bank_group.banks_per_group == 4);
+                assert(!hres[0].channel_found && !hres[0].rank_found && !hres[0].subchannel_found);
+            }
+        }
     }
 
     // Memory type & expected bank count auto-detection tests.

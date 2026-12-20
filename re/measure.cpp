@@ -857,11 +857,15 @@ struct X86DualCorePool {
     std::atomic<int> done{0};
 
     // Task descriptor (written by main before bumping epoch, read by worker1).
-    int mode = 0; // 0 = movntdq (8 lines), 1 = pre-flushed streaming read
+    int mode = 0; // 0 = movntdq (8 lines), 1 = pre-flushed streaming read,
+                  // 2 = half-duplex read vs movntdq write
     uint8_t* nt_lines[2][8];
     size_t nt_iters = 0;
     const uint8_t* const* rd_lines[2] = {nullptr, nullptr};
     size_t rd_count = 0;
+    size_t wr_count = 0;
+    std::atomic<int> wr_ready{0};
+    std::atomic<int> rw_stop{0};
     double cyc_per_line[2] = {0.0, 0.0};
 
     inline void barrier_wait(int& local_sense) {
@@ -905,7 +909,7 @@ struct X86DualCorePool {
             _mm_sfence();
             const uint64_t t1 = rdtscp_fast();
             cyc_per_line[id] = double(t1 - t0) / double(iters * 8);
-        } else {
+        } else if (mode == 1) {
             const uint8_t* const* ptrs = rd_lines[id];
             const size_t n = rd_count;
             // Pre-flush all target lines OUTSIDE the timed region so reads miss L3
@@ -927,6 +931,72 @@ struct X86DualCorePool {
             uint64_t sink = s0 + s1 + s2 + s3;
             asm volatile("" : "+r"(sink));
             cyc_per_line[id] = n ? (double(t1 - t0) / double(n)) : 0.0;
+        } else {
+            // Mode 2: Half-duplex channel contention probe.
+            // Worker 0 pre-flushes and times streaming reads on Bank A while
+            // Worker 1 continuously drives distinct-line movntdq writes into
+            // Bank B's IMC WPQ, triggering R<->W turnaround and WPQ drain stalls
+            // iff Bank A and Bank B share a half-duplex DRAM channel.
+            if (id == 0) {
+                const uint8_t* const* ptrs = rd_lines[0];
+                const size_t n = rd_count;
+                for (size_t j = 0; j < n; ++j) {
+                    _mm_clflush(ptrs[j]);
+                }
+                asm volatile("mfence" ::: "memory");
+                barrier_wait(ls);
+                while (wr_ready.load(std::memory_order_acquire) == 0) {
+                    asm volatile("pause");
+                }
+                uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                const uint64_t t0 = rdtscp_fast();
+                for (size_t j = 0; j + 3 < n; j += 4) {
+                    s0 += *reinterpret_cast<const uint64_t*>(ptrs[j + 0]);
+                    s1 += *reinterpret_cast<const uint64_t*>(ptrs[j + 1]);
+                    s2 += *reinterpret_cast<const uint64_t*>(ptrs[j + 2]);
+                    s3 += *reinterpret_cast<const uint64_t*>(ptrs[j + 3]);
+                }
+                const uint64_t t1 = rdtscp_fast();
+                rw_stop.store(1, std::memory_order_release);
+                uint64_t sink = s0 + s1 + s2 + s3;
+                asm volatile("" : "+r"(sink));
+                cyc_per_line[0] = n ? (double(t1 - t0) / double(n)) : 0.0;
+            } else {
+                const __m128i v = _mm_set1_epi32(0x12345678);
+                const uint8_t* const* ptrs = rd_lines[1];
+                const size_t n = wr_count;
+                // Pre-flush write targets in parallel with Worker 0's read flush so
+                // movntdq does not snoop lines pulled into L1/L2/L3 by the previous
+                // opposite-direction run.
+                for (size_t j = 0; j < n; ++j) {
+                    _mm_clflush(ptrs[j]);
+                }
+                asm volatile("mfence" ::: "memory");
+                barrier_wait(ls);
+                // Prime the channel WPQ before releasing the reader.
+                const size_t prime = std::min<size_t>(n, 64);
+                for (size_t j = 0; j < prime; ++j) {
+                    __m128i* d = reinterpret_cast<__m128i*>(const_cast<uint8_t*>(ptrs[j]));
+                    _mm_stream_si128(d + 0, v);
+                    _mm_stream_si128(d + 1, v);
+                    _mm_stream_si128(d + 2, v);
+                    _mm_stream_si128(d + 3, v);
+                }
+                wr_ready.store(1, std::memory_order_release);
+                size_t j = prime % n;
+                while (rw_stop.load(std::memory_order_acquire) == 0) {
+                    for (int chunk = 0; chunk < 16; ++chunk) {
+                        __m128i* d = reinterpret_cast<__m128i*>(const_cast<uint8_t*>(ptrs[j]));
+                        _mm_stream_si128(d + 0, v);
+                        _mm_stream_si128(d + 1, v);
+                        _mm_stream_si128(d + 2, v);
+                        _mm_stream_si128(d + 3, v);
+                        if (++j == n) j = 0;
+                    }
+                }
+                _mm_sfence();
+                cyc_per_line[1] = 0.0;
+            }
         }
     }
 
@@ -996,6 +1066,26 @@ struct X86DualCorePool {
         exec_body(0);
         while (done.load(std::memory_order_acquire) == 0) asm volatile("pause");
         return 0.5 * (cyc_per_line[0] + cyc_per_line[1]);
+    }
+
+    double run_rw(const uint8_t* const* rd_a, size_t n_rd,
+                  const uint8_t* const* wr_b, size_t n_wr) {
+        n_rd &= ~size_t(3);
+        if (n_rd < 64 || n_wr < 64) return 0.0;
+        mode = 2;
+        rd_lines[0] = rd_a;
+        rd_lines[1] = wr_b;
+        rd_count = n_rd;
+        wr_count = n_wr;
+        wr_ready.store(0, std::memory_order_relaxed);
+        rw_stop.store(0, std::memory_order_relaxed);
+        bar_cnt.store(0, std::memory_order_relaxed);
+        bar_sense.store(0, std::memory_order_relaxed);
+        done.store(0, std::memory_order_relaxed);
+        epoch.fetch_add(1, std::memory_order_release);
+        exec_body(0);
+        while (done.load(std::memory_order_acquire) == 0) asm volatile("pause");
+        return cyc_per_line[0];
     }
 
     void shutdown() {
@@ -1221,6 +1311,7 @@ static void probe_x86_nt_bg_dense(
 // (+35% cliff) independent of L3 cache capacity.
 static std::vector<std::vector<double>> probe_x86_bank_groups_read(
     X86DualCorePool& pool,
+    const std::vector<std::vector<const uint8_t*>>& bank_lines,
     const drama::BankSets& banks,
     const std::vector<drama::Region>& regions,
     const std::vector<std::vector<size_t>>& region_banks,
@@ -1228,14 +1319,6 @@ static std::vector<std::vector<double>> probe_x86_bank_groups_read(
     const std::vector<std::vector<uint64_t>>& known_ch_masks) {
     const size_t n = banks.size();
     std::vector<std::vector<double>> bg_timings(n, std::vector<double>(n, 0.0));
-
-    std::vector<bool> need_bank(n, false);
-    for (size_t r = 0; r < regions.size(); ++r) {
-        if (!probe_region[r]) continue;
-        for (size_t idx : region_banks[r]) need_bank[idx] = true;
-    }
-
-    const auto bank_lines = collect_bank_read_lines(banks, regions, need_bank, 8192);
 
     auto measure_pair = [&](size_t ia, size_t ib) -> double {
         const size_t len = std::min(bank_lines[ia].size(), bank_lines[ib].size()) & ~size_t(3);
@@ -1329,6 +1412,134 @@ static std::vector<std::vector<double>> probe_x86_bank_groups_read(
         }
     }
     return bg_timings;
+}
+
+// Stage 3 (x86 DDR4/5 fallback): Half-duplex Read-vs-Write channel probe.
+// When single-bank movntdq writes and streaming reads both stay below a fast
+// channel's peak bandwidth (e.g. single-rank DDR4-2600+ where 2 * tCCD_L < 1 ch),
+// running streaming reads on Core 0 against continuous distinct-line movntdq
+// writes on Core 1 triggers half-duplex R<->W turnaround and IMC WPQ drain stalls
+// iff both banks share a memory channel. When Bank Groups are already known,
+// probing cross-BG pairs across 1-2 representative banks per BG resolves channels
+// in milliseconds.
+static std::vector<std::vector<double>> probe_x86_channels_rw(
+    X86DualCorePool& pool,
+    const std::vector<std::vector<const uint8_t*>>& bank_lines,
+    const drama::BankSets& banks,
+    const std::vector<drama::Region>& orig_regions,
+    const std::vector<drama::Region>& cur_regions,
+    const std::vector<std::vector<size_t>>& region_banks,
+    const std::vector<drama::HierarchyResult>& hier_results,
+    const std::vector<bool>& probe_region) {
+    const size_t n = banks.size();
+    std::vector<std::vector<double>> rw_timings(n, std::vector<double>(n, 0.0));
+
+    auto measure_pair = [&](size_t ia, size_t ib) -> double {
+        const size_t rd_a = std::min<size_t>(1024, bank_lines[ia].size()) & ~size_t(3);
+        const size_t rd_b = std::min<size_t>(1024, bank_lines[ib].size()) & ~size_t(3);
+        const size_t wr_a = std::min<size_t>(256, bank_lines[ia].size());
+        const size_t wr_b = std::min<size_t>(256, bank_lines[ib].size());
+        if (rd_a < 256 || rd_b < 256 || wr_a < 128 || wr_b < 128) return 0.0;
+        double best = 1e18;
+        for (int r = 0; r < 4; ++r) {
+            const double t_ab = pool.run_rw(bank_lines[ia].data(), rd_a, bank_lines[ib].data(), wr_b);
+            const double t_ba = pool.run_rw(bank_lines[ib].data(), rd_b, bank_lines[ia].data(), wr_a);
+            if (t_ab > 0.0 && t_ba > 0.0) {
+                best = std::min(best, 0.5 * (t_ab + t_ba));
+            }
+        }
+        return (best < 1e17) ? best : 0.0;
+    };
+
+    // Warm up the R/W probe path before timing region pairs.
+    for (size_t a = 0; a < n; ++a) {
+        if (bank_lines[a].size() < 256) continue;
+        for (size_t b = a + 1; b < n; ++b) {
+            if (bank_lines[b].size() < 256) continue;
+            for (int w = 0; w < 6; ++w) measure_pair(a, b);
+            a = n;
+            break;
+        }
+    }
+
+    for (size_t r = 0; r < orig_regions.size(); ++r) {
+        if (!probe_region[r]) continue;
+        const auto& rb = region_banks[r];
+        if (rb.size() < 4) continue;
+        const auto& hr = hier_results[r];
+        const auto& reg = cur_regions[r];
+
+        if (hr.bank_group.found && reg.bank_group_bits >= 2 &&
+            reg.functions.size() > reg.bank_group_bits &&
+            hr.bank_group.bank_groups <= 64) {
+            const size_t within_bits = reg.functions.size() - reg.bank_group_bits;
+            const size_t reps_per_bg =
+                (hr.bank_group.bank_groups <= 16) ? 4 :
+                ((hr.bank_group.bank_groups <= 32) ? 2 : 1);
+            std::map<std::pair<uint64_t, uint64_t>, std::vector<size_t>> by_bg;
+            for (size_t idx : rb) {
+                if (bank_lines[idx].size() < 256) continue;
+                uint64_t pa = 0;
+                for (auto a : banks[idx]) if (reg.contains(a)) { pa = a; break; }
+                const uint64_t adj = reg.addr_offset.apply(pa);
+                const uint64_t ch = (reg.interleave.enabled() && !reg.interleave.has_channel)
+                                        ? reg.interleave.channel_of(adj) : 0;
+                const uint64_t local_code = drama::eval_masks(reg.interleave.transform(adj),
+                                                              reg.functions);
+                const uint64_t bg_code = local_code >> within_bits;
+                auto& vec = by_bg[std::make_pair(ch, bg_code)];
+                if (vec.size() < reps_per_bg) vec.push_back(idx);
+            }
+            if (by_bg.size() < 4) continue;
+            std::vector<std::pair<std::pair<uint64_t, uint64_t>, size_t>> reps;
+            for (const auto& kv : by_bg)
+                for (size_t idx : kv.second) reps.push_back(std::make_pair(kv.first, idx));
+            logInfo("Region %zu: x86 read-vs-write channel probe (%zu reps across %zu bank groups, CPUs %d,%d)...\n",
+                    r, reps.size(), by_bg.size(), pool.cpu0, pool.cpu1);
+            for (size_t a = 0; a < reps.size(); ++a) {
+                for (size_t b = a + 1; b < reps.size(); ++b) {
+                    if (reps[a].first.first != reps[b].first.first) continue;
+                    if (reps[a].first.second == reps[b].first.second) continue;
+                    const size_t ia = reps[a].second, ib = reps[b].second;
+                    if (rw_timings[ia][ib] > 0.0) continue;
+                    const double t = measure_pair(ia, ib);
+                    rw_timings[ia][ib] = rw_timings[ib][ia] = t;
+                }
+            }
+        } else {
+            std::vector<size_t> valid_rb;
+            for (size_t idx : rb)
+                if (bank_lines[idx].size() >= 256) valid_rb.push_back(idx);
+            const size_t nr = valid_rb.size();
+            if (nr < 4) continue;
+            if (nr <= 64) {
+                logInfo("Region %zu: x86 read-vs-write channel probe (%zu x %zu banks, CPUs %d,%d)...\n",
+                        r, nr, nr, pool.cpu0, pool.cpu1);
+                for (size_t a = 0; a < nr; ++a) {
+                    for (size_t b = a + 1; b < nr; ++b) {
+                        const size_t ia = valid_rb[a], ib = valid_rb[b];
+                        if (rw_timings[ia][ib] > 0.0) continue;
+                        const double t = measure_pair(ia, ib);
+                        rw_timings[ia][ib] = rw_timings[ib][ia] = t;
+                    }
+                }
+            } else {
+                const size_t anchors = 16;
+                logInfo("Region %zu: x86 read-vs-write channel probe (%zu anchors x %zu banks, CPUs %d,%d)...\n",
+                        r, anchors, nr, pool.cpu0, pool.cpu1);
+                for (size_t k = 0; k < anchors; ++k) {
+                    const size_t ia = valid_rb[(k * nr) / anchors];
+                    for (size_t b = 0; b < nr; ++b) {
+                        const size_t ib = valid_rb[b];
+                        if (ia == ib || rw_timings[ia][ib] > 0.0) continue;
+                        const double t = measure_pair(ia, ib);
+                        rw_timings[ia][ib] = rw_timings[ib][ia] = t;
+                    }
+                }
+            }
+        }
+    }
+    return rw_timings;
 }
 
 #elif defined(__aarch64__)
@@ -1709,14 +1920,22 @@ static std::vector<drama::HierarchyResult> run_hierarchy_recovery(
                     }
                 }
 
+                // Collect PA-sorted cache lines lazily only for regions that need
+                // Stage-2 streaming reads (or Stage-3 half-duplex R/W fallback).
                 any_bg = false;
                 for (bool b : needs_bg) if (b) any_bg = true;
+                std::vector<std::vector<const uint8_t*>> bank_lines(banks.size());
                 std::vector<std::vector<double>> x86_bg_timings;
                 if (any_bg) {
+                    std::vector<bool> need_bank(banks.size(), false);
+                    for (size_t r = 0; r < regions.size(); ++r) {
+                        if (!needs_bg[r]) continue;
+                        for (size_t idx : region_banks[r]) need_bank[idx] = true;
+                    }
+                    bank_lines = collect_bank_read_lines(banks, orig_regions, need_bank, 8192);
                     x86_bg_timings = probe_x86_bank_groups_read(
-                        pool, banks, orig_regions, region_banks, needs_bg, known_ch_masks);
+                        pool, bank_lines, banks, orig_regions, region_banks, needs_bg, known_ch_masks);
                 }
-                pool.shutdown();
 
                 bool updated = false;
                 for (size_t r = 0; r < regions.size(); ++r) {
@@ -1747,6 +1966,72 @@ static std::vector<drama::HierarchyResult> run_hierarchy_recovery(
                         hier_results[r].diag += res.diag;
                     }
                 }
+
+                // Stage 3 fallback: for any region that still lacks channel separation
+                // (e.g. fast 1Rx8 DDR4-2600+ where single-bank movntdq/reads stay below
+                // channel peak or hit IMC WPQ coalescing), run a half-duplex Read-vs-Write
+                // channel probe. Skip regions where ranks were already recovered without
+                // channels (all cross-rank diffs were slow, proving single-channel 2R/4R).
+                std::vector<bool> needs_rw(regions.size(), false);
+                bool any_rw = false;
+                for (size_t r = 0; r < regions.size(); ++r) {
+                    if (!needs_ch[r] || hier_results[r].channel_found) continue;
+                    if (hier_results[r].rank_found) continue;
+                    needs_rw[r] = true;
+                    any_rw = true;
+                }
+                if (any_rw) {
+                    std::vector<bool> need_extra(banks.size(), false);
+                    bool any_extra = false;
+                    for (size_t r = 0; r < regions.size(); ++r) {
+                        if (!needs_rw[r]) continue;
+                        for (size_t idx : region_banks[r]) {
+                            if (bank_lines[idx].size() < 256) {
+                                need_extra[idx] = true;
+                                any_extra = true;
+                            }
+                        }
+                    }
+                    if (any_extra) {
+                        auto extra_lines = collect_bank_read_lines(banks, orig_regions, need_extra, 2048);
+                        for (size_t i = 0; i < banks.size(); ++i) {
+                            if (need_extra[i] && extra_lines[i].size() > bank_lines[i].size()) {
+                                bank_lines[i] = std::move(extra_lines[i]);
+                            }
+                        }
+                    }
+                    const auto rw_timings = probe_x86_channels_rw(
+                        pool, bank_lines, banks, orig_regions, regions, region_banks,
+                        hier_results, needs_rw);
+                    for (size_t r = 0; r < regions.size(); ++r) {
+                        if (!needs_rw[r]) continue;
+                        const auto& eff_bg = nt_is_bg[r] ? nt_timings : (needs_bg[r] ? x86_bg_timings : bg_timings);
+                        auto res = drama::recover_region_hierarchy(
+                            banks, orig_regions[r], eff_bg, drama::BankGroupOptions(),
+                            nullptr, nullptr, &rw_timings);
+                        const size_t new_tiers = hierarchy_tier_count(res);
+                        const size_t old_tiers = hierarchy_tier_count(hier_results[r]);
+                        const bool promoted_to_channel =
+                            (new_tiers == old_tiers) && res.channel_found &&
+                            !hier_results[r].channel_found;
+                        if (res.channel_found &&
+                            (new_tiers > old_tiers || promoted_to_channel) &&
+                            !res.nested_functions.empty()) {
+                            regions[r] = orig_regions[r];
+                            regions[r].functions = res.nested_functions;
+                            regions[r].bank_group_bits = res.bank_group_bits;
+                            regions[r].rank_bits = res.rank_bits;
+                            regions[r].subchannel_bits = res.subchannel_bits;
+                            regions[r].channel_bits = res.channel_bits;
+                            hier_results[r] = std::move(res);
+                            updated = true;
+                        } else if (!res.diag.empty()) {
+                            hier_results[r].diag += res.diag;
+                        }
+                    }
+                }
+                pool.shutdown();
+
                 if (updated) {
                     drama::align_region_bases(banks, regions);
                     for (size_t r = 0; r < regions.size(); ++r) {
