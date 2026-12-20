@@ -1985,6 +1985,85 @@ int main() {
             assert(out.str().find("# Bank-within-rank (3 bits)") != std::string::npos);
             assert(out.str().find("# Rank (1 bit)") != std::string::npos);
         }
+
+        // 10. Single-rank 8-channel LPDDR4X without bank groups (Apple M1 64-bank model:
+        //     8 independent 16-bit channels x 8 banks/channel, flat single-core DC CIVAC
+        //     and symmetric 2-cluster latencies; AArch64 2-core streaming-read bandwidth
+        //     probe exposes the 3-bit channel subspace cleanly above weight-6..9 mixed masks).
+        {
+            const uint64_t m1_b0 = bits({11, 13, 14, 15, 16, 32});
+            const uint64_t m1_b1 = bits({7, 12, 14, 16, 18, 24, 27, 29});
+            const uint64_t m1_b2 = bits({9, 10, 18, 19, 22, 25, 27, 28, 30});
+            const uint64_t m1_c0 = bits({10, 11, 14, 16, 17, 19, 22, 24, 26, 27, 29, 31});
+            const uint64_t m1_c1 = bits({7, 9, 10, 11, 17, 18, 21, 24, 26, 27, 30, 32});
+            const uint64_t m1_c2 = bits({9, 12, 13, 15, 18, 20, 21, 23, 25, 28, 30, 32});
+            Region m1;
+            m1.first = 0x800000000ULL;
+            m1.last  = 0x9ffffffffULL;
+            m1.functions = {m1_b0, m1_b1, m1_b2, m1_c0, m1_c1, m1_c2};
+            const auto sets64 = samples({m1}, 24, 18605);
+            SolverOptions opt;
+            opt.low = 6;
+            opt.high = 33;
+            auto rec64 = recover(sets64, {}, opt);
+            assert(rec64.size() == 1 && rec64[0].functions.size() == 6);
+            const size_t N = sets64.size();
+            assert(N == 64);
+
+            std::mt19937_64 rng(18606);
+            std::normal_distribution<double> flat_noise(0.0, 0.8);
+            std::normal_distribution<double> lat_noise(0.0, 4.0);
+            std::normal_distribution<double> bw_noise(0.0, 0.45);
+            std::vector<std::vector<double>> flat_pw(N, std::vector<double>(N, 0.0));
+            std::vector<std::vector<double>> bw_t(N, std::vector<double>(N, 0.0));
+            std::vector<std::vector<double>> sym_lats(N, std::vector<double>(2, 0.0));
+            for (size_t i = 0; i < N; ++i) {
+                sym_lats[i][0] = 1218.0 + lat_noise(rng);
+                sym_lats[i][1] = 1160.0 + lat_noise(rng);
+                const uint64_t ai = sets64[i].front();
+                const uint64_t chi = parity(ai & m1_c0) | (parity(ai & m1_c1) << 1) |
+                                     (parity(ai & m1_c2) << 2);
+                for (size_t j = i + 1; j < N; ++j) {
+                    const uint64_t aj = sets64[j].front();
+                    const uint64_t chj = parity(aj & m1_c0) | (parity(aj & m1_c1) << 1) |
+                                         (parity(aj & m1_c2) << 2);
+                    flat_pw[i][j] = flat_pw[j][i] = 324.0 + flat_noise(rng);
+                    bw_t[i][j] = bw_t[j][i] = 24.0 + (chi == chj ? 6.0 : 0.0) + bw_noise(rng);
+                }
+            }
+
+            // Pass 1 (flat single-core DC CIVAC + symmetric 2-cluster latency): no false tiers.
+            auto rec_p1 = rec64;
+            const auto p1 = recover_hierarchy(sets64, rec_p1, flat_pw, BankGroupOptions(),
+                                              nullptr, &sym_lats, nullptr);
+            assert(p1.size() == 1 && !p1[0].bank_group.found && !p1[0].rank_found &&
+                   !p1[0].subchannel_found && !p1[0].channel_found);
+
+            // Pass 2 (AArch64 2-core streaming-read bandwidth matrix): exact 8 channels.
+            const auto p2 = recover_hierarchy(sets64, rec64, flat_pw, BankGroupOptions(),
+                                              nullptr, nullptr, &bw_t);
+            assert(p2.size() == 1);
+            assert(!p2[0].bank_group.found && !p2[0].rank_found && !p2[0].subchannel_found);
+            assert(p2[0].channel_found && p2[0].channels == 8);
+            assert(rec64[0].channel_bits == 3 && rec64[0].bank_group_bits == 0 &&
+                   rec64[0].rank_bits == 0 && rec64[0].subchannel_bits == 0);
+            const std::vector<uint64_t> got_ch(rec64[0].functions.end() - 3, rec64[0].functions.end());
+            const std::vector<uint64_t> exp_ch = {m1_c0, m1_c1, m1_c2};
+            assert(same_gf2_span(got_ch, exp_ch));
+            assert(same_gf2_span(rec64[0].functions, m1.functions));
+
+            std::ostringstream out;
+            write_map(out, rec64, false);
+            assert(out.str().find("# Bank-within-channel (3 bits)") != std::string::npos);
+            assert(out.str().find("# Channel / memory controller (3 bits)") != std::string::npos);
+            std::istringstream in(out.str());
+            const auto rt = read_map(in);
+            assert(rt.size() == 1 && rt[0].channel_bits == 3 && rt[0].channel_count() == 8);
+            for (const auto& bank : sets64) {
+                const uint64_t a = bank.front();
+                assert(channel_id(rt, a) == bank_id(rt, a) / 8);
+            }
+        }
     }
 
     // Memory type & expected bank count auto-detection tests.

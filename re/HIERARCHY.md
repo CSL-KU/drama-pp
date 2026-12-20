@@ -2,6 +2,8 @@
 
 **Platforms Evaluated:**
 - NVIDIA Jetson Orin Nano (8 GB, 128-bit LPDDR5, Cortex-A78AE, Linux 5.15.136-tegra)
+- NVIDIA Jetson TX2 (8 GiB, 128-bit Dual-Rank LPDDR4, Cortex-A57)
+- Apple M1 (8 GiB, 128-bit Single-Rank LPDDR4X-4266, Firestorm/Icestorm, Asahi Linux)
 - Intel Core i7-5930K (Haswell-E, Quad-Channel DDR4-2133, 4×4 GiB 1R, Gigabyte X99-Gaming 5)
 
 **Scope:** End-to-end recovery of **Banks**, **Bank Groups**, **Sub-Channels**, and **Memory Controllers / Channels** via software timing side-channels and GF(2) linear subspace decomposition.
@@ -91,6 +93,16 @@ When the standard `clflush`/latency pass does not detect channels or bank groups
 
 1. **Stage 1 — Channel Detection (`probe_x86_channels_nt`):** Two physical cores stream SSE2 non-temporal stores (`_mm_stream_si128` / `movntdq`) across 8 same-bank lines per bank (drawn from distinct 4 KB pages per pair to prevent 128B false sharing). Bypassing L1/L2/L3 eliminates L3-slice noise completely; same-channel pairs saturate the IMC per-channel write-drain ceiling while cross-channel pairs run at full per-core write-combining speed, producing a sharp pairwise channel matrix fed into `recover_region_hierarchy(..., &ch_timings)` (using per-bank 25th-percentile baselines so dual-channel 50%/50% splits stay centered in the cross-channel half).
 2. **Stage 2 — Bank-Group Detection (`probe_x86_bank_groups_read`):** Using the channels recovered in Stage 1 (or `region.interleave`), `collect_bank_read_lines()` gathers ~512 KB of **PA-sorted** same-bank cache lines per bank via bulk `/proc/self/pagemap` reads (coalescing contiguous 4 KB pages in the same DRAM row). For intra-channel bank pairs only, the two cores pre-flush their lines with `_mm_clflush` + `mfence` *outside* the timed loop, synchronize on a spin barrier, and time a pure 4-way-unrolled streaming read burst. Reads bypass the IMC write-drain ceiling, hitting JEDEC `tCCD_L` on same-BG pairs vs. full channel read bandwidth on different-BG pairs independent of L3 cache size.
+
+### 3.5 Phase 3 (`aarch64` Fallback): Dual-Core Pre-Flushed Streaming-Read Probe
+
+On symmetric single-rank multi-channel `aarch64` platforms—such as Apple M1 (8 GiB, 128-bit single-rank LPDDR4X-4266 behind a unified fabric/SLC)—there are neither bank groups (`tCCD_L`) nor cross-rank turnaround (`tRTRS`), and per-controller baseline latencies are symmetric across CPU clusters. Furthermore, AArch64 `stnp` is only a non-temporal hint (not guaranteed to bypass L1/L2/SLC caches, and hits L1 at ~18 GB/s on M1).
+
+When the standard `DC CIVAC` and serialized-latency passes do not detect channels on `aarch64`, `run_hierarchy_recovery()` runs a 2-core pre-flushed streaming-read fallback (`Arm64DualCorePool` / `probe_arm64_bw_read()` in [measure.cpp](measure.cpp)):
+
+1. **Performance-Core Selection (`discover_physical_cpus`):** Ranks online physical cores by `(cpu_capacity DESC, cpuinfo_max_freq DESC, cpu ASC)` within the same package, automatically selecting big/performance cores on big.LITTLE SoCs (e.g., Firestorm P-cores `cpu4, cpu5` on Apple M1 rather than Icestorm E-cores `cpu0, cpu1`).
+2. **Pre-Flushed Synchronized Streaming Reads:** Collects up to 8,192 PA-sorted same-bank cache lines (~512 KB/bank) via `collect_bank_read_lines()`, pre-flushes them with `DC CIVAC` + `dsb sy` outside the timed region, synchronizes both cores on a spin barrier, and times a 4-way-unrolled streaming read burst terminated by `dsb sy`. Elapsed `cntvct_el0` ticks are normalized via `cntfrq_el0` to 3 GHz-equivalent cycles/line (`3.0e9 * ticks / (cntfrq * n)`), making detection thresholds invariant across AArch64 counter frequencies (19.2 MHz–1 GHz).
+3. **Full-Bank Backfill (`collect_live_banks_from_mapping`):** On platforms without SMBIOS/SPD/EDAC (such as DeviceTree-booted Asahi Linux), a live `measure` run without `-s` falls back to measuring 16 sets while still recovering all 64 bank functions. Before invoking `run_hierarchy_recovery()`, `solve_mapping()` automatically samples all recovered banks from the still-resident mapping so hierarchy recovery always operates on the full bank set.
 
 ---
 
@@ -287,6 +299,31 @@ Recovered nested `map.txt`:
 
 *(Because TX2's 8 GiB RAM starts at `0x80000000`, `31 32` is algebraically $`1 \oplus \text{DA}[32]`$—the exact 4 GiB Rank-0 vs. Rank-1 split.)*
 
+### 5.5 Empirical Evaluation on Apple M1 (Single-Rank 128-bit LPDDR4X-4266)
+
+On Apple M1 (8 GiB, 128-bit single-rank LPDDR4X-4266, 8 independent 16-bit channels × 8 banks/channel = 64 banks, 2 KiB effective row size, Asahi Linux 16 KiB pages), single-core `DC CIVAC` pairwise timing is completely flat (`out_med = +1.0`, top diffs `+2.0`–`+3.0` ticks at 24 MHz) and 2-cluster serialized single-address latencies (`cpu0` Icestorm + `cpu4` Firestorm) are symmetric across controllers (`smallest D(d) = 8.0` ticks out of an 18–22 tick span). The AArch64 dual-core pre-flushed streaming-read fallback automatically selects Firestorm P-cores `CPUs 4,5` and saturates each 16-bit LPDDR4X-4266 channel (~8.53 GB/s peak), cleanly separating all 8 channels with zero false bank groups or ranks:
+
+| Hierarchy Level | Count | Bits | Detection Method | Measured Signal |
+| :--- | :---: | :---: | :--- | :--- |
+| **Banks** | 64 | 6 | Row-buffer conflict | 64 banks, 2 KiB effective row size |
+| **Channels** | 8 | 3 | AArch64 2-core pre-flushed streaming reads (`CPUs 4,5`) | `min controller gap 6.0` vs. `within-controller spread 1.1` (`5.5:1`) |
+
+Recovered nested `map.txt`:
+
+```text
+# Bank-within-channel (3 bits)
+11 13 14 15 16 32
+7 12 14 16 18 24 27 29
+9 10 18 19 22 25 27 28 30
+
+# Channel / memory controller (3 bits)
+10 11 14 16 17 19 22 24 26 27 29 31
+7 9 10 11 17 18 21 24 26 27 30 32
+9 12 13 15 18 20 21 23 25 28 30 32
+```
+
+*(Algebraic confirmation: all 3 pure channel masks have weight 12—heavier than the mixed bank-plus-channel masks of weight 6–9 chosen by unguided minimal-weight basis selection—and the 1st and 3rd channel masks form a completely disjoint 12+12 partition of physical address bits `9..32`, whose XOR is all 24 consecutive bits `9..32`.)*
+
 ---
 
 ## 6. Cross-Platform Behavior & Limitations
@@ -296,13 +333,14 @@ Recovered nested `map.txt`:
 | **LPDDR5 BL32 (Orin Nano / NX / AGX)** | Full 4-level hierarchy: `Bank-within-BG`, `BG-within-subchannel`, `Subchannel-within-channel`, `Channel / memory controller`. |
 | **DDR5 (Dual-channel, dual 32-bit sub-ch/DIMM)** | Full 4- or 5-level hierarchy (`Bank-within-BG`, `BG-within-rank`, `Rank-within-subchannel` when dual-rank turnaround separates ranks, `Subchannel-within-channel`, `Channel / memory controller`). |
 | **DDR4 (Symmetric dual/quad-channel, `x86_64`)** | Full 3-level hierarchy (`Bank-within-BG`, `BG-within-channel`, `Channel / memory controller`), plus `Rank-within-channel` on dual-rank configurations with measurable cross-rank turnaround. |
+| **Independent-16b LPDDR4X, single-rank (Apple M1)** | Full 2-level hierarchy: `Bank-within-channel` (3 bits) and `Channel / memory controller` (3 bits, 8 × 16-bit channels) via the AArch64 dual-core pre-flushed streaming-read fallback. |
 | **Paired-BL16 LPDDR4/4X, single MC (RPi 4 / 5)** | Logical banks (plus `Rank` on dual-rank systems with measurable `tRTRS`); single-rank cleanly emits standard flat map. |
 | **Paired-BL16 LPDDR4/4X, multi-channel (Jetson TX2)** | Full 3-level hierarchy: `Bank-within-rank`, `Rank-within-channel`, `Channel / memory controller` via L1 dual-rank affine-coset recovery (or `Channel / memory controller` via tier promotion on single-rank multi-MC). |
 
 ### Known Limitations & Future Extensions
-1. **Symmetric Single-Rank Multi-Channel Systems on Non-`x86_64` Platforms:** On dual-rank ARM64 platforms like TX2, cross-rank turnaround exposes both ranks and channels in the standard pairwise probe. On *single-rank* symmetric ARM64 servers with zero controller latency skew and no bank-group/channel contention in single-thread `DC CIVAC` loops, channels may require a dedicated multi-core bandwidth probe (noting that on Cortex-A57, shared L2/ACE bandwidth ceilings can prevent 2 cores from saturating a single 32-bit LPDDR4 channel).
+1. **Low-MLP Symmetric Single-Rank ARM64 SoCs:** While high-MLP performance cores (such as Apple M1 Firestorm) easily saturate a single 16-bit LPDDR4X channel with 2 cores via `probe_arm64_bw_read()`, older low-MLP cores with tight shared-L2/ACE bandwidth ceilings (e.g., Cortex-A57) may require >2 cores to saturate wider 32-bit/64-bit symmetric channels when single-core latency is completely flat.
 2. **Rank Selection When Cross-Rank Turnaround Is Masked:** On platforms where read-only cross-rank `tRTRS` is too small to separate from same-rank pairs, separating ranks requires write-to-read turnaround (`tWTR`/`tRTW`) or `tFAW` probes.
-3. **Symmetric Single-Rank LPDDR4 Channel-vs-BG Ambiguity:** If a single-rank symmetric LPDDR4 platform has *no* bank groups and *no* controller latency skew, yet exhibits strong pairwise bus contention across all 8 banks of a channel, a single pairwise timing probe cannot distinguish an 8-bank/BG geometry from an 8-bank/channel LPDDR4 geometry without a secondary bandwidth or `tFAW` probe.
+3. **Symmetric Single-Rank LPDDR4 Channel-vs-BG Ambiguity:** If a single-rank symmetric LPDDR4 platform has *no* bank groups and *no* controller latency skew, yet exhibits strong pairwise bus contention across all 8 banks of a channel in Pass 1 (`probe_bank_groups`), a single pairwise timing probe cannot distinguish an 8-bank/BG geometry from an 8-bank/channel LPDDR4 geometry without the bandwidth-contention pass (`channel_timings`) or a `tFAW` probe.
 
 ---
 
@@ -312,6 +350,7 @@ Unit and CLI regression coverage in [tests/test_mapping.cpp](tests/test_mapping.
 * Full 4-level Orin Nano / AGX Orin recovery (128 / 256 banks $`\to`$ BGs $`\to`$ sub-channels $`\to`$ MCs) under controller skew, multi-cluster latency vectors, and noise.
 * Full 5-level dual-rank DDR5 recovery (Ryzen 9 9900X 256-bank model: `64 BGs` $`\to`$ `8 Ranks` $`\to`$ `4 Sub-channels` $`\to`$ `2 Channels`, both with 2-CCD latency skew and single-CCD symmetric).
 * Full 3-level dual-rank LPDDR4 recovery (Jetson TX2 64-bank model: `8 banks/rank` $`\to`$ `2 ranks/channel` (`31 32`) $`\to`$ `4 Channels` under symmetric latencies and bimodal `DC CIVAC` phase noise) plus single-channel 2R recovery (`Rank` + `Bank-within-rank`).
+* Full 2-level single-rank 128-bit LPDDR4X recovery (Apple M1 64-bank model: `8 banks/channel` $`\to`$ `8 Channels` via pairwise bandwidth contention under flat single-core timings and symmetric 2-cluster latencies).
 * Non-power-of-two 3-channel interleaved DDR4/5 bank-group & sub-channel recovery.
 * Symmetric `x86_64` DDR4 pairwise bandwidth hierarchy recovery (quad-, dual-, and single-channel) and DDR3 1R/2R channel promotion.
 * Negative tests: pure noise and random outlier spikes produce zero false hierarchy detections.
