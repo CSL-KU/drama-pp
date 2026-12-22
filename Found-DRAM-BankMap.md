@@ -1,12 +1,16 @@
 
-## Dell XPS-13/i5-6200U (Skylake, 8 GB, 4 ranks, 2GB/rank)
+## Dell XPS-13/i5-6200U (Skylake, LPDDR3 2x4 GB, 2 ch x 2rk x 8 bk = 32 banks)
 
-	Inferred mapping:  
+	Inferred full-hierarchy mapping:
+	# Bank-within-channel (4 bits)
 	14 18
 	15 19
 	16 20
 	17 21
-	8 9 12 13 14 15
+	
+	# Channel / memory controller (1 bit)
+	8 9 12 13 18 19
+
 
 ## Toshiba PORTEGE R835P-56X (Sandybridge)
 
@@ -16,13 +20,17 @@
 	16 20
 	17 21
 
-## Dell E6420/i5-2520M (Sandybridge, 16GB, 2-dimms)
+## Dell E6420/i5-2520M (Sandybridge, DDR3 2x4GB, 2 ch x 2 rk x 8 bk = 32 banks)
 
-	Inferred mapping:
+	Inferred full-hierarchy mapping:
+	# Bank-within-channel (4 bits)
 	14 18
 	15 19
 	16 20
-	17 21
+	17 21 33
+	
+	# Channel / memory controller (1 bit)
+	6
 
 ## Intel Xeon W3553 (Nehalem, 2xdimms) 
 
