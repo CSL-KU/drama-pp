@@ -1,7 +1,6 @@
 
 ## Dell XPS-13/i5-6200U (Skylake, LPDDR3 2x4 GB, 2 ch x 2rk x 8 bk = 32 banks)
 
-	Inferred full-hierarchy mapping:
 	# Bank-within-channel (4 bits)
 	14 18
 	15 19
@@ -14,7 +13,6 @@
 
 ## Toshiba PORTEGE R835P-56X (Sandybridge)
 
-	Inferred mapping:
 	14 18
 	15 19
 	16 20
@@ -22,7 +20,6 @@
 
 ## Dell E6420/i5-2520M (Sandybridge, DDR3 2x4GB, 2 ch x 2 rk x 8 bk = 32 banks)
 
-	Inferred full-hierarchy mapping:
 	# Bank-within-channel (4 bits)
 	14 18
 	15 19
@@ -34,16 +31,14 @@
 
 ## Intel Xeon W3553 (Nehalem, 2xdimms) 
 
-	Inferred mapping:
 	13
 	14
 	16
 	20
 	21
 
-## Intel E3-1220 v5 (Skylake, 4xdimms, 1 dimm = DDR4 4GB)
+## Intel Xeon E3-1220 v5 (Skylake, 4xdimms, 1 dimm = DDR4 4GB)
 
-	Inferred mapping:
 	7 14
 	15 19
 	16 20
@@ -51,19 +46,21 @@
 	18 22
 	8 9 12 13 15 18
 
-## Intel(R) Xeon(R) CPU E5-2608L v3 (Haswell, 4xdimms, 1 dimm = DDR4 4GB)
+## Intel Xeon E5-2608L v3 (Haswell-EP, DDR4 4x8GB, 4 ch x 1 rk x 16 bk = 64 banks)
 
-	Inferred mapping:
+	# Bank-within-channel (4 bits)
 	6 22
 	19 23
 	20 24
 	21 25
-	8 13 15 17 27
-	6 7 12 14 16 18 26
+	
+	# Channel / memory controller (2 bits)
+	7 12 14 16 18 20 22 24 26
+	8 13 15 17 19 21 23 25 27
+
 
 ## Intel Core i7-5930K (Haswell-E, DDR4 4x4GB, 4ch x 1rk x 16bk = 64 banks)
 
-	Inferred full-hierarchy mapping:
 	# Bank-within-BG (2 bits)
 	20 24
 	21 25
@@ -78,21 +75,20 @@
 
 ## Raspberry Pi Zero 2 (Cortex-A53, LPDDR2, 512MB)
 
-	Inferred mapping:
 	12
 	13
 	14
 
 ## Raspberry Pi 4 (Cortex-A72, LPDDR4, 2GB)
 
-	Inferred mapping:
 	12
 	13
 	14
 
 ## Raspberry Pi 5 (Cortex-A76, 32bit LPDDR4X, 4GB)
 
-	Inferred full-hierarchy mapping (SDRAM_BANKLOW = 4):
+SDRAM_BANKLOW = 4:
+
 	# Bank-within-rank (3 bits)
 	12
 	13
@@ -104,7 +100,8 @@
 
 ## Raspberry Pi 5 (Cortex-A76, 32bit LPDDR4X, 8GB)
 
-	Inferred full-hierarchy mapping (SDRAM_BANKLOW = 1, default):
+SDRAM_BANKLOW = 1 (default):
+
 	# Bank-within-rank (3 bits)
 	12
 	30
@@ -116,7 +113,8 @@
 
 ## Raspberry Pi 5 (Cortex-A76, 32bit LPDDR4X, 16GB)
 
-	Inferred full-hierarchy mapping (SDRAM_BANKLOW = 1, default):
+SDRAM_BANKLOW = 1 (default):
+
 	# Bank-within-rank (3 bits)
 	12
 	31
@@ -128,14 +126,12 @@
 
 ## AMD/Xilinx KRIA KR260/ZCU102 (Cortex-A53, 64bit DDR4, 4GB)
 
-	Inferred mapping:
 	6
 	14
 	15
 
 ## NVIDIA Jetson TX1 (Cortex-A57, 64bit LPDDR4, 4GB, 32 banks)
 
-	Inferred full-hierarchy mapping:
 	# Bank-within-rank (3 bits)
 	13 19 20 21 24 25 26 28
 	10 12 14 16 17 21 25 27 28
@@ -149,7 +145,6 @@
 
 ## NVIDIA Jetson TX2 (Cortex-A57, 128bit LPDDR4, 8GB, 64 banks)
 
-	Inferred full-hierarchy mapping:
 	# Bank-within-rank (3 bits)
 	10 11 17 19 21 23 27 28
 	10 16 17 18 19 25 26 29
@@ -164,7 +159,6 @@
 
 ## NVIDIA Jetson Nano (Cortex-A57, 64bit LPDDR4, 4GB, 16 banks)
 
-    Inferred full-hierarchy mapping:
 	# Bank-within-channel (3 bits)
 	10 12 14 16 17 21 25 27 28
 	10 16 17 18 22 23 27 29 30
@@ -175,7 +169,6 @@
 
 ## NVIDIA Jetson Orin Nano (Cortex-A78E, LPDDR5, 8GB, 128 banks)
 
-    Inferred full-hierarchy mapping:
 	# Bank-within-BG (2 bits)
 	11 17 19 25 27 28 31
 	9 12 22 23 24 31 33
@@ -194,7 +187,6 @@
 
 ## NVIDIA Jetson Orin AGX (Cortex-A78E, LPDDR5, 32GB, 512 banks)
 
-	Inferred full-hierarchy mapping:
 	# Bank-within-BG (2 bits: m_0..1)
 	11 14 16 20 21 22 33
 	11 12 13 16 19 24 33
@@ -218,7 +210,6 @@
 
 ## AMD Ryzen 9 9900X 12-Core Processor (Zen 5, 2x 32GB DDR5 dimm, 2 ranks/dimm)
 
-	Inferred mapping:
 	[0x100000000-0xffffffffffffffff]
 	offset 0x80000000
 	# Bank-within-BG (2 bits)
@@ -241,7 +232,6 @@
 
 ## Intel i7-8700 6-Core Processor (Coffee Lake, 4x 8GB DDR4 dimm, 2 ranks/dimm)
 
-	Inferred mapping:
 	7 14
 	15 20
 	16 21
@@ -252,7 +242,6 @@
 
 ## Apple M1 (Firestorm/Icestorm, 128bit LPDDR4X-4266, 8GB, 64 banks)
 
-	Inferred full-hierarchy mapping:
 	# Bank-within-channel (3 bits)
 	11 13 14 15 16 32
 	7 12 14 16 18 24 27 29
