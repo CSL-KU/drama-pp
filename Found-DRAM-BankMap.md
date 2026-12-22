@@ -70,26 +70,38 @@
 ## Raspberry Pi 5 (Cortex-A76, 32bit LPDDR4X, 4GB)
 
 	Inferred mapping (SDRAM_BANKLOW = 4):
+	# Bank-within-rank (3 bits)
 	12
 	13
 	14
+	
+	# Rank (1 bit)
 	31
+
 
 ## Raspberry Pi 5 (Cortex-A76, 32bit LPDDR4X, 8GB)
 
 	Inferred mapping (SDRAM_BANKLOW = 1, default):
+	# Bank-within-rank (3 bits)
 	12
 	30
 	31
+	
+	# Rank (1 bit)
 	32
+
 
 ## Raspberry Pi 5 (Cortex-A76, 32bit LPDDR4X, 16GB)
 
 	Inferred mapping (SDRAM_BANKLOW = 1, default):
+	# Bank-within-rank (3 bits)
 	12
 	31
 	32
+	
+	# Rank (1 bit)
 	33
+
 
 ## AMD/Xilinx KRIA KR260/ZCU102 (Cortex-A53, 64bit DDR4, 4GB)
 
@@ -124,11 +136,14 @@
 
 ## NVIDIA Jetson Nano (Cortex-A57, 64bit LPDDR4, 4GB, 16 banks)
 
-	Inferred mapping:
+    Inferred full-hierarchy mapping:
+	# Bank-within-channel (3 bits)
 	10 12 14 16 17 21 25 27 28
 	10 16 17 18 22 23 27 29 30
-	13 19 20 21 24 25 26 28 31
 	10 11 13 15 16 20 22 24 25 29
+	
+	# Channel / memory controller (1 bit)
+	10 13 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
 
 ## NVIDIA Jetson Orin Nano (Cortex-A78E, LPDDR5, 8GB, 128 banks)
 
