@@ -61,6 +61,21 @@
 	8 13 15 17 27
 	6 7 12 14 16 18 26
 
+## Intel Core i7-5930K (Haswell-E, DDR4 4x4GB, 4ch x 1rk x 16bk = 64 banks)
+
+	Inferred full-hierarchy mapping:
+	# Bank-within-BG (2 bits)
+	20 24
+	21 25
+	
+	# BG-within-channel (2 bits)
+	6 22
+	19 23
+	
+	# Channel / memory controller (2 bits)
+	7 12 14 16 18 20 22 24 26
+	8 13 15 17 19 21 23 25 27
+
 ## Raspberry Pi Zero 2 (Cortex-A53, LPDDR2, 512MB)
 
 	Inferred mapping:
