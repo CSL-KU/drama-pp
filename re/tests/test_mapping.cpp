@@ -3246,6 +3246,8 @@ int main() {
             assert(snap_bank_count(161.0, &snapped) == 160 && snapped);
             // Midpoint between 96 and 128 (~109) stays unsnapped so Stage 3 refines it.
             assert(snap_bank_count(109.0, &snapped) == 108 && !snapped);
+            // Borderline ~600 (e.g. noisy 512 estimate) must NOT prematurely snap to 640 (5*128).
+            assert(snap_bank_count(600.0, &snapped) == 600 && !snapped);
         }
 
         // 3. Uniform systems (Orin Nano 128, AGX Orin 256, 3-ch 48, 16-bank).
@@ -3254,7 +3256,8 @@ int main() {
                 {8192, 62}, {8192, 66}, {8192, 60}, {8192, 68}, {8192, 63}, {8192, 65}
             };
             const auto est = estimate_banks_from_probes(orin);
-            assert(est.estimated_banks == 128 && est.snapped && !est.asymmetric && est.used_samples == 6);
+            assert(est.estimated_banks == 128 && est.snapped && !est.asymmetric &&
+                   !est.dropped_outlier && est.used_samples == 6);
 
             const std::vector<BankProbeSample> agx = {
                 {16384, 65}, {16384, 61}, {16384, 67}, {16384, 63}, {16384, 64}, {16384, 62}
@@ -3269,17 +3272,20 @@ int main() {
             assert(est_48.estimated_banks == 48 && est_48.snapped && !est_48.asymmetric);
         }
 
-        // 4. Single outlier probe (e.g. merged same-BG on 1 of 6 bases) is dropped via LOO chi2.
+        // 4. Single outlier probe (e.g. merged same-BG on 1 of 6 bases) is dropped via LOO chi2
+        //    and flags dropped_outlier so live Stage 3 can confirm glitch vs minority region.
         {
             const std::vector<BankProbeSample> with_glitch = {
                 {8192, 63}, {8192, 65}, {8192, 62}, {8192, 256}, {8192, 66}, {8192, 64}
             };
             const auto est = estimate_banks_from_probes(with_glitch);
-            assert(est.estimated_banks == 128 && est.snapped && !est.asymmetric && est.used_samples == 5);
+            assert(est.estimated_banks == 128 && est.snapped && !est.asymmetric &&
+                   est.dropped_outlier && est.used_samples == 5);
         }
 
-        // 5. Asymmetric 24-bank (16 banks @ 1/32 + 8 banks @ 1/16) and 160-bank
-        //    (128 banks @ 1/256 + 32 banks @ 1/64): harmonic-density mean recovers exact B.
+        // 5. Asymmetric 24-bank (16 banks @ 1/32 + 8 banks @ 1/16), 160-bank
+        //    (128 banks @ 1/256 + 32 banks @ 1/64), and unequal 2-region 512-bank
+        //    (37/63 split across 12 PA strata -> 4 @ ~696 + 8 @ ~405, and 25/75 -> 3 @ ~1024 + 9 @ ~341).
         {
             const std::vector<BankProbeSample> asym24 = {
                 {2048, 64}, {2048, 128}, {2048, 63}, {2048, 127},
@@ -3294,6 +3300,24 @@ int main() {
             };
             const auto est160 = estimate_banks_from_probes(asym160);
             assert(est160.asymmetric && est160.estimated_banks == 160 && est160.snapped);
+
+            // Unequal 2-region 512-bank (37/63 split across 12 PA strata: 4 in R0, 8 in R1).
+            const std::vector<BankProbeSample> agx_37_63 = {
+                {32768, 47}, {32768, 46}, {32768, 48}, {32768, 47},
+                {32768, 81}, {32768, 80}, {32768, 82}, {32768, 79},
+                {32768, 81}, {32768, 80}, {32768, 82}, {32768, 81}
+            };
+            const auto est512_a = estimate_banks_from_probes(agx_37_63);
+            assert(est512_a.asymmetric && est512_a.estimated_banks == 512 && est512_a.snapped);
+
+            // Unequal 2-region 512-bank (25/75 split across 12 PA strata: 3 in R0, 9 in R1).
+            const std::vector<BankProbeSample> agx_25_75 = {
+                {32768, 32}, {32768, 31}, {32768, 33},
+                {32768, 96}, {32768, 95}, {32768, 97}, {32768, 94}, {32768, 96},
+                {32768, 95}, {32768, 97}, {32768, 96}, {32768, 95}
+            };
+            const auto est512_b = estimate_banks_from_probes(agx_25_75);
+            assert(est512_b.asymmetric && est512_b.estimated_banks == 512 && est512_b.snapped);
         }
 
         // 6. Empty / invalid probe samples fail cleanly with 0.

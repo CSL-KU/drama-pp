@@ -379,6 +379,7 @@ struct BankCountEstimate {
     double raw_estimate = 0.0;
     bool snapped = false;
     bool asymmetric = false;
+    bool dropped_outlier = false;
     size_t used_samples = 0;
 };
 
@@ -413,7 +414,7 @@ inline size_t snap_bank_count(double est, bool *snapped_out = nullptr) {
     size_t snapped = 0;
     if (try_family(1, 2, 0.12, snapped) ||
         try_family(3, 12, 0.10, snapped) ||
-        try_family(5, 20, 0.07, snapped)) {
+        try_family(5, 20, 0.045, snapped)) {
         if (snapped_out) *snapped_out = true;
         return snapped;
     }
@@ -501,6 +502,7 @@ inline BankCountEstimate estimate_banks_from_probes(const std::vector<BankProbeS
             out.raw_estimate = best_pooled;
             out.estimated_banks = snap_bank_count(out.raw_estimate, &out.snapped);
             out.asymmetric = false;
+            out.dropped_outlier = true;
             out.used_samples = n - 1;
             return out;
         }

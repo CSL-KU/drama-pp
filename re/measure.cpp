@@ -2508,24 +2508,28 @@ static bool sample_random_in_ranges(const std::vector<drama::Region>& physical_r
 }
 
 static int find_pilot_threshold(const std::vector<size_t>& hist, int min_b, int max_b,
-                                int samebank_threshold) {
+                                int samebank_threshold, size_t measured) {
     if (samebank_threshold > 0) return samebank_threshold;
     if (samebank_threshold == -2) {
         return find_kmeans_threshold(hist.data(), min_b, max_b).threshold;
     }
-    return find_gap_threshold(hist.data(), min_b, max_b, 5, 3);
+    const size_t tail_trim = (measured >= 8192) ? 5 : 3;
+    return find_gap_threshold(hist.data(), min_b, max_b, 5, tail_trim);
 }
 
-// Probe a single random base address against unique random candidates, growing
-// the probe set up to max_n_addrs until at least min_hits validated same-bank
-// conflicts are observed (or max_n_addrs is reached).
+// Probe a single base address against unique random candidates, growing the
+// probe set up to max_n_addrs until at least min_hits validated same-bank
+// conflicts are observed (or max_n_addrs is reached). If forced_base is 0, a
+// random base in physical_ranges is sampled.
 static bool probe_single_base_for_bank_count(const std::vector<drama::Region>& physical_ranges,
                                              int samebank_threshold, bool validate_sets,
                                              int validation_tolerance,
                                              size_t target_n_addrs, size_t min_hits,
-                                             size_t max_n_addrs, BankProbeSample& sample_out) {
-    pointer base = 0, base_phys = 0;
-    if (!sample_random_in_ranges(physical_ranges, base, base_phys)) return false;
+                                             size_t max_n_addrs, BankProbeSample& sample_out,
+                                             pointer forced_base = 0,
+                                             pointer forced_base_phys = 0) {
+    pointer base = forced_base, base_phys = forced_base_phys;
+    if (base == 0 && !sample_random_in_ranges(physical_ranges, base, base_phys)) return false;
 
     std::set<addrpair> seen;
     seen.insert(std::make_pair(base, base_phys));
@@ -2584,7 +2588,7 @@ static bool probe_single_base_for_bank_count(const std::vector<drama::Region>& p
             continue;
         }
 
-        const int th = find_pilot_threshold(hist, min_b, max_b, samebank_threshold);
+        const int th = find_pilot_threshold(hist, min_b, max_b, samebank_threshold, measured);
         std::vector<addrpair> candidates;
         if (th > 0) {
             for (auto it = timing.lower_bound(th); it != timing.end(); ++it) {
@@ -2652,14 +2656,63 @@ static BankCountEstimate estimate_bank_count_by_timing(
     probe_n = std::max<size_t>(std::min<size_t>(2048, max_probe_n),
                                std::min<size_t>(probe_n, max_probe_n));
 
-    // Stage 2: unbiased fixed-N probes (~64 hits each -> ~384 total hits for 6 probes).
+    // Build a PA-sorted address pool so Stage 2/3 can stratify pilot bases across
+    // physical-address quantiles. On multi-region allocations with unequal region
+    // shares (e.g. two 256-bank regions split 37/63), PA stratification eliminates
+    // Binomial region-draw variance while remaining equivalent to random sampling
+    // on uniform or bit-interleaved systems.
+    const size_t kNumStrata = 12;
+    const size_t pa_pool_target = std::min<size_t>(1024, max_probe_n);
+    std::vector<addrpair> pa_pool;
+    pa_pool.reserve(pa_pool_target);
+    {
+        std::set<addrpair> pa_seen;
+        const size_t limit = std::max<size_t>(pa_pool_target * 20, 4096);
+        for (size_t att = 0; att < limit && pa_pool.size() < pa_pool_target; ++att) {
+            pointer v = 0, p = 0;
+            if (!sample_random_in_ranges(physical_ranges, v, p)) break;
+            const addrpair ap = std::make_pair(v, p);
+            if (pa_seen.insert(ap).second) pa_pool.push_back(ap);
+        }
+        std::sort(pa_pool.begin(), pa_pool.end(),
+                  [](const addrpair& a, const addrpair& b) { return a.second < b.second; });
+    }
+
+    auto probe_stratum = [&](size_t stratum, size_t p_n, BankProbeSample& out) -> bool {
+        if (pa_pool.size() < kNumStrata) {
+            for (int r = 0; r < 2; ++r) {
+                if (probe_single_base_for_bank_count(
+                        physical_ranges, samebank_threshold, validate_sets, validation_tolerance,
+                        p_n, 4, p_n, out)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        const size_t lo = (stratum * pa_pool.size()) / kNumStrata;
+        const size_t hi = ((stratum + 1) * pa_pool.size()) / kNumStrata;
+        const size_t mid = lo + (hi - lo) / 2;
+        const int offsets[3] = {0, 1, -1};
+        for (int oi = 0; oi < 3; ++oi) {
+            const long idx = (long)mid + offsets[oi];
+            if (idx < (long)lo || idx >= (long)hi) continue;
+            if (probe_single_base_for_bank_count(
+                    physical_ranges, samebank_threshold, validate_sets, validation_tolerance,
+                    p_n, 4, p_n, out,
+                    pa_pool[(size_t)idx].first, pa_pool[(size_t)idx].second)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Stage 2: 6 symmetric PA-stratified fixed-N probes (~64 hits each).
+    static const size_t stage2_strata[6] = {0, 2, 4, 7, 9, 11};
+    static const size_t stage3_strata[6] = {1, 3, 5, 6, 8, 10};
     std::vector<BankProbeSample> samples;
-    const size_t initial_probes = 6;
-    for (int attempt = 0; attempt < 12 && samples.size() < initial_probes; ++attempt) {
+    for (size_t i = 0; i < 6; ++i) {
         BankProbeSample s;
-        if (probe_single_base_for_bank_count(
-                physical_ranges, samebank_threshold, validate_sets, validation_tolerance,
-                probe_n, 4, probe_n, s)) {
+        if (probe_stratum(stage2_strata[i], probe_n, s)) {
             samples.push_back(s);
         }
     }
@@ -2671,15 +2724,25 @@ static BankCountEstimate estimate_bank_count_by_timing(
 
     BankCountEstimate est = estimate_banks_from_probes(samples);
 
-    // Stage 3: sharpen if estimate fell in an ambiguous snapping zone or showed
-    // heterogeneous per-base bank densities (asymmetric channels or single glitch).
-    if (!est.snapped || est.asymmetric) {
-        const size_t refined_probes = 10;
-        for (int attempt = 0; attempt < 8 && samples.size() < refined_probes; ++attempt) {
+    // Stage 3: complete all 12 PA strata if estimate fell in an ambiguous snapping
+    // zone, showed heterogeneous per-base bank densities, or triggered a single-probe
+    // outlier drop (which on 6 probes could actually be a minority physical region).
+    if (!est.snapped || est.asymmetric || est.dropped_outlier) {
+        // If a sparser region was observed, raise Stage 3 probe_n (up to max_probe_n)
+        // so minority-region probes get enough hits for low variance.
+        size_t s3_probe_n = probe_n;
+        double max_bi = 0.0;
+        for (size_t i = 0; i < samples.size(); ++i) {
+            const double bi = double(samples[i].measured + 1) / double(samples[i].hits + 1);
+            if (bi > max_bi) max_bi = bi;
+        }
+        if (max_bi > 0.0) {
+            const size_t want_n = static_cast<size_t>(std::ceil(max_bi * 48.0));
+            s3_probe_n = std::max(probe_n, std::min(want_n, max_probe_n));
+        }
+        for (size_t i = 0; i < 6; ++i) {
             BankProbeSample s;
-            if (probe_single_base_for_bank_count(
-                    physical_ranges, samebank_threshold, validate_sets, validation_tolerance,
-                    probe_n, 4, probe_n, s)) {
+            if (probe_stratum(stage3_strata[i], s3_probe_n, s)) {
                 samples.push_back(s);
             }
         }
