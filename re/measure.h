@@ -301,4 +301,194 @@ inline int median_threshold(const std::vector<int> &thresholds) {
     return sorted[sorted.size() / 2];
 }
 
+// Outlier-resistant right-to-left gap search for histograms (used on ARM64
+// where gap search separates the same-bank conflict peak from lower clusters).
+// Trims isolated extreme right-tail interrupt/refresh spikes (< tail_trim
+// cumulative samples when total >= 32) before scanning for min_gap consecutive
+// low-count bins (hist[b] <= 1).
+inline int find_gap_threshold(const size_t *hist, int min_bin, int max_bin,
+                              int min_gap = 5, size_t tail_trim = 3) {
+    if (!hist || min_bin < 0 || max_bin <= min_bin || min_gap <= 0) return 0;
+
+    size_t total = 0;
+    for (int b = min_bin; b <= max_bin; ++b) total += hist[b];
+    if (total < 2) return 0;
+
+    int hi = max_bin;
+    if (total >= 32 && tail_trim > 1) {
+        size_t cum = 0;
+        for (int b = max_bin; b >= min_bin; --b) {
+            cum += hist[b];
+            if (cum >= tail_trim) {
+                hi = b;
+                break;
+            }
+        }
+    }
+
+    int empty = 0;
+    for (int b = hi; b >= min_bin; --b) {
+        if (hist[b] <= 1) {
+            ++empty;
+        } else {
+            empty = 0;
+        }
+        if (empty >= min_gap) {
+            const int found = b + empty;
+            return (found <= max_bin) ? found : 0;
+        }
+    }
+    return 0;
+}
+
+struct BankProbeSample {
+    size_t measured;
+    size_t hits;
+    BankProbeSample(size_t m = 0, size_t h = 0) : measured(m), hits(h) {}
+};
+
+struct BankCountEstimate {
+    size_t estimated_banks = 0;
+    double raw_estimate = 0.0;
+    bool snapped = false;
+    bool asymmetric = false;
+    size_t used_samples = 0;
+};
+
+// Snap a raw bank-count estimate (1 / conflict_fraction) to a canonical DRAM
+// bank count (2^k, 3*2^k, 5*2^k) when clearly within tolerance; otherwise round
+// to the nearest multiple of 4 (or 2 for < 8).
+inline size_t snap_bank_count(double est, bool *snapped_out = nullptr) {
+    if (snapped_out) *snapped_out = false;
+    if (!(est >= 1.5)) return 0;
+    if (est > 1048576.0) est = 1048576.0;
+
+    auto try_family = [&](size_t mult, size_t min_cand, double rel_tol, size_t &out) -> bool {
+        size_t best_c = 0;
+        double best_err = rel_tol + 1.0;
+        for (size_t shift = 0; shift <= 20; ++shift) {
+            if (mult > (1048576ULL >> shift)) break;
+            const size_t cand = mult << shift;
+            if (cand < min_cand || cand > 1048576) continue;
+            const double err = std::fabs(est - double(cand)) / double(cand);
+            if (err <= rel_tol && err < best_err) {
+                best_err = err;
+                best_c = cand;
+            }
+        }
+        if (best_c > 0) {
+            out = best_c;
+            return true;
+        }
+        return false;
+    };
+
+    size_t snapped = 0;
+    if (try_family(1, 2, 0.12, snapped) ||
+        try_family(3, 12, 0.10, snapped) ||
+        try_family(5, 20, 0.07, snapped)) {
+        if (snapped_out) *snapped_out = true;
+        return snapped;
+    }
+
+    const size_t step = (est >= 8.0) ? 4 : 2;
+    size_t rounded = static_cast<size_t>(std::floor(est / double(step) + 0.5)) * step;
+    if (rounded < 2) rounded = 2;
+    if (rounded > 1048576) rounded = 1048576;
+    return rounded;
+}
+
+// Aggregate independent fixed-N bank-conflict probes into a bank count estimate.
+// - Uniform banks: uses pooled MLE (sum_m + 1) / (sum_h + 1).
+// - Single-probe glitch: detected via leave-one-out Pearson chi-square test when
+//   >= 5 probes are available, and excluded.
+// - Asymmetric banks (different bank densities across channels/regions): uses
+//   the unbiased harmonic-density mean E[(N+1)/(H+1)] = sum_b w_b * (1/w_b) = B.
+inline BankCountEstimate estimate_banks_from_probes(const std::vector<BankProbeSample> &samples) {
+    BankCountEstimate out;
+    std::vector<BankProbeSample> valid;
+    valid.reserve(samples.size());
+    for (size_t i = 0; i < samples.size(); ++i) {
+        if (samples[i].measured == 0 || samples[i].hits == 0) continue;
+        if (samples[i].hits * 2 > samples[i].measured) continue; // requires B >= 2
+        valid.push_back(samples[i]);
+    }
+    if (valid.empty()) return out;
+
+    auto subset_stats = [&](int skip_idx, double &chi2_out, double &pooled_est_out,
+                            double &mean_est_out, double &min_est_out, double &max_est_out) {
+        size_t sum_m = 0, sum_h = 0, cnt = 0;
+        double sum_b = 0.0;
+        min_est_out = 1e30;
+        max_est_out = 0.0;
+        for (size_t i = 0; i < valid.size(); ++i) {
+            if ((int)i == skip_idx) continue;
+            sum_m += valid[i].measured;
+            sum_h += valid[i].hits;
+            const double bi = double(valid[i].measured + 1) / double(valid[i].hits + 1);
+            sum_b += bi;
+            if (bi < min_est_out) min_est_out = bi;
+            if (bi > max_est_out) max_est_out = bi;
+            ++cnt;
+        }
+        pooled_est_out = (sum_h > 0) ? (double(sum_m + 1) / double(sum_h + 1)) : 0.0;
+        mean_est_out = (cnt > 0) ? (sum_b / double(cnt)) : 0.0;
+        chi2_out = 0.0;
+        if (cnt < 2 || sum_m == 0 || sum_h == 0 || sum_h >= sum_m) return;
+        const double p_bar = double(sum_h) / double(sum_m);
+        const double q_bar = 1.0 - p_bar;
+        for (size_t i = 0; i < valid.size(); ++i) {
+            if ((int)i == skip_idx) continue;
+            const double exp_h = double(valid[i].measured) * p_bar;
+            const double var_h = exp_h * q_bar;
+            if (var_h > 0.0) {
+                const double diff = double(valid[i].hits) - exp_h;
+                chi2_out += (diff * diff) / var_h;
+            }
+        }
+    };
+
+    double chi2 = 0.0, pooled_est = 0.0, mean_est = 0.0, min_est = 0.0, max_est = 0.0;
+    subset_stats(-1, chi2, pooled_est, mean_est, min_est, max_est);
+
+    const size_t n = valid.size();
+    const double het_thresh = (n >= 2) ? (3.5 * double(n - 1) + 4.0) : 0.0;
+    bool heterogeneous = (n >= 2 && chi2 > het_thresh && min_est > 0.0 && (max_est / min_est) >= 1.45);
+
+    if (heterogeneous && n >= 5) {
+        // Check if a single outlier probe caused the high dispersion.
+        int best_drop = -1;
+        double best_chi2 = 1e30;
+        double best_pooled = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            double c2 = 0.0, pe = 0.0, me = 0.0, mn = 0.0, mx = 0.0;
+            subset_stats((int)i, c2, pe, me, mn, mx);
+            if (c2 < best_chi2) {
+                best_chi2 = c2;
+                best_drop = (int)i;
+                best_pooled = pe;
+            }
+        }
+        const double clean_thresh = 2.2 * double(n - 2) + 3.0;
+        if (best_drop >= 0 && best_chi2 <= clean_thresh) {
+            out.raw_estimate = best_pooled;
+            out.estimated_banks = snap_bank_count(out.raw_estimate, &out.snapped);
+            out.asymmetric = false;
+            out.used_samples = n - 1;
+            return out;
+        }
+    }
+
+    if (heterogeneous) {
+        out.asymmetric = true;
+        out.raw_estimate = mean_est;
+    } else {
+        out.asymmetric = false;
+        out.raw_estimate = pooled_est;
+    }
+    out.estimated_banks = snap_bank_count(out.raw_estimate, &out.snapped);
+    out.used_samples = n;
+    return out;
+}
+
 #endif

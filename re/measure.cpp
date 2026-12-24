@@ -2485,6 +2485,210 @@ static inline bool same_l1d_set(uint64_t pa1, uint64_t pa2)
     return l1d_filter_enabled && ((pa1 ^ pa2) & l1d_set_mask) == 0;
 }
 
+static bool sample_random_in_ranges(const std::vector<drama::Region>& physical_ranges,
+                                    pointer& virt_out, pointer& phys_out,
+                                    size_t max_attempts = 100000) {
+    for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
+        pointer v = 0, p = 0;
+        getRandomAddress(&v, &p);
+        if (physical_ranges.empty()) {
+            virt_out = v;
+            phys_out = p;
+            return true;
+        }
+        for (size_t i = 0; i < physical_ranges.size(); ++i) {
+            if (physical_ranges[i].contains(p)) {
+                virt_out = v;
+                phys_out = p;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static int find_pilot_threshold(const std::vector<size_t>& hist, int min_b, int max_b,
+                                int samebank_threshold) {
+    if (samebank_threshold > 0) return samebank_threshold;
+    if (samebank_threshold == -2) {
+        return find_kmeans_threshold(hist.data(), min_b, max_b).threshold;
+    }
+    return find_gap_threshold(hist.data(), min_b, max_b, 5, 3);
+}
+
+// Probe a single random base address against unique random candidates, growing
+// the probe set up to max_n_addrs until at least min_hits validated same-bank
+// conflicts are observed (or max_n_addrs is reached).
+static bool probe_single_base_for_bank_count(const std::vector<drama::Region>& physical_ranges,
+                                             int samebank_threshold, bool validate_sets,
+                                             int validation_tolerance,
+                                             size_t target_n_addrs, size_t min_hits,
+                                             size_t max_n_addrs, BankProbeSample& sample_out) {
+    pointer base = 0, base_phys = 0;
+    if (!sample_random_in_ranges(physical_ranges, base, base_phys)) return false;
+
+    std::set<addrpair> seen;
+    seen.insert(std::make_pair(base, base_phys));
+    std::map<int, std::vector<addrpair>> timing;
+    std::vector<size_t> hist(MAX_HIST_SIZE, 0);
+
+    size_t measured = 0;
+    size_t cur_target = std::min(target_n_addrs, max_n_addrs);
+    const size_t row_hit_t = getTiming(base, base ^ 64);
+
+    while (true) {
+        size_t attempts = 0;
+        const size_t attempt_limit = std::max<size_t>(cur_target * 200, 10000);
+        while (measured < cur_target && attempts < attempt_limit) {
+            ++attempts;
+            pointer cand = 0, cand_phys = 0;
+            getRandomAddress(&cand, &cand_phys);
+            if (!physical_ranges.empty()) {
+                bool in_range = false;
+                for (size_t i = 0; i < physical_ranges.size(); ++i) {
+                    if (physical_ranges[i].contains(cand_phys)) { in_range = true; break; }
+                }
+                if (!in_range) continue;
+            }
+            if (same_l1d_set(base_phys, cand_phys)) continue;
+            const addrpair pair = std::make_pair(cand, cand_phys);
+            if (!seen.insert(pair).second) continue;
+
+            const size_t t = getTiming(base, cand);
+            ++measured;
+            if (t < MAX_HIST_SIZE) {
+                timing[(int)t].push_back(pair);
+            }
+        }
+        if (measured < 64) return false;
+
+        std::fill(hist.begin(), hist.end(), 0);
+        int min_b = MAX_HIST_SIZE;
+        int max_b = 0;
+        for (auto it = timing.begin(); it != timing.end(); ++it) {
+            if (it->first < 0 || it->first >= MAX_HIST_SIZE) continue;
+            hist[it->first] = it->second.size();
+            if (it->first < min_b) min_b = it->first;
+            if (it->first > max_b) max_b = it->first;
+        }
+        // Include synthetic row-hit sample in hist only (not in measured/timing)
+        // so k-means/gap search always sees the low-latency anchor.
+        if (row_hit_t < MAX_HIST_SIZE) {
+            hist[row_hit_t] += 1;
+            if ((int)row_hit_t < min_b) min_b = (int)row_hit_t;
+            if ((int)row_hit_t > max_b) max_b = (int)row_hit_t;
+        }
+        if (min_b >= max_b) {
+            if (cur_target >= max_n_addrs) return false;
+            cur_target = std::min(max_n_addrs, cur_target * 2);
+            continue;
+        }
+
+        const int th = find_pilot_threshold(hist, min_b, max_b, samebank_threshold);
+        std::vector<addrpair> candidates;
+        if (th > 0) {
+            for (auto it = timing.lower_bound(th); it != timing.end(); ++it) {
+                candidates.insert(candidates.end(), it->second.begin(), it->second.end());
+            }
+        }
+
+        const bool at_limit = (cur_target >= max_n_addrs || measured < cur_target);
+        if (th > 0 && (candidates.size() >= min_hits || (at_limit && candidates.size() >= 4)) &&
+            candidates.size() * 2 <= measured) {
+            size_t valid_hits = candidates.size();
+            if (validate_sets) {
+                const int tol = (validation_tolerance >= 0)
+                                    ? validation_tolerance
+                                    : std::max(1, th / 50);
+                const int val_th = (th > tol) ? (th - tol) : 0;
+                valid_hits = 0;
+                for (size_t i = 0; i < candidates.size(); ++i) {
+                    if (getTiming(base, candidates[i].first) >= (uint64_t)val_th) {
+                        ++valid_hits;
+                    }
+                }
+            }
+            if ((valid_hits >= min_hits || (at_limit && valid_hits >= 4)) &&
+                valid_hits * 2 <= measured) {
+                sample_out.measured = measured;
+                sample_out.hits = valid_hits;
+                logDebug("Pilot probe: base_phy=0x%lx measured=%zu hits=%zu th=%d (est=%.1f)\n",
+                         base_phys, measured, valid_hits, th,
+                         double(measured + 1) / double(valid_hits + 1));
+                return true;
+            }
+        }
+
+        if (at_limit) return false;
+        cur_target = std::min(max_n_addrs, cur_target * 2);
+    }
+}
+
+// Estimate the effective logical bank count from timing conflict fractions when
+// firmware/OS metadata (SPD, SMBIOS, EDAC) is unavailable.
+// Stage 1 adaptively sizes probe_n on a single pilot base; Stage 2 collects
+// independent fixed-N probes (avoiding stopping-rule bias) and aggregates them.
+static BankCountEstimate estimate_bank_count_by_timing(
+    const std::vector<drama::Region>& physical_ranges,
+    int samebank_threshold, bool validate_sets, int validation_tolerance) {
+    BankCountEstimate empty;
+    const size_t max_addrs = mapping_size / (1ULL << g_start_bit);
+    const size_t max_probe_n = std::min<size_t>(32768, max_addrs / 2);
+    if (max_probe_n < 128) return empty;
+
+    // Stage 1: adaptive sizing probe to find the scale of B.
+    const size_t init_n = std::min<size_t>(4096, max_probe_n);
+    BankProbeSample sizing;
+    bool got_sizing = false;
+    for (int attempt = 0; attempt < 3 && !got_sizing; ++attempt) {
+        got_sizing = probe_single_base_for_bank_count(
+            physical_ranges, samebank_threshold, validate_sets, validation_tolerance,
+            init_n, 24, max_probe_n, sizing);
+    }
+    if (!got_sizing || sizing.hits == 0) return empty;
+
+    const double b0 = double(sizing.measured + 1) / double(sizing.hits + 1);
+    size_t probe_n = static_cast<size_t>(std::ceil(b0 * 64.0));
+    probe_n = std::max<size_t>(std::min<size_t>(2048, max_probe_n),
+                               std::min<size_t>(probe_n, max_probe_n));
+
+    // Stage 2: unbiased fixed-N probes (~64 hits each -> ~384 total hits for 6 probes).
+    std::vector<BankProbeSample> samples;
+    const size_t initial_probes = 6;
+    for (int attempt = 0; attempt < 12 && samples.size() < initial_probes; ++attempt) {
+        BankProbeSample s;
+        if (probe_single_base_for_bank_count(
+                physical_ranges, samebank_threshold, validate_sets, validation_tolerance,
+                probe_n, 4, probe_n, s)) {
+            samples.push_back(s);
+        }
+    }
+
+    if (samples.empty()) {
+        samples.push_back(sizing);
+        return estimate_banks_from_probes(samples);
+    }
+
+    BankCountEstimate est = estimate_banks_from_probes(samples);
+
+    // Stage 3: sharpen if estimate fell in an ambiguous snapping zone or showed
+    // heterogeneous per-base bank densities (asymmetric channels or single glitch).
+    if (!est.snapped || est.asymmetric) {
+        const size_t refined_probes = 10;
+        for (int attempt = 0; attempt < 8 && samples.size() < refined_probes; ++attempt) {
+            BankProbeSample s;
+            if (probe_single_base_for_bank_count(
+                    physical_ranges, samebank_threshold, validate_sets, validation_tolerance,
+                    probe_n, 4, probe_n, s)) {
+                samples.push_back(s);
+            }
+        }
+        est = estimate_banks_from_probes(samples);
+    }
+
+    return est;
+}
+
 void usage()
 {
     printf("Usage: measure [options]\n");
@@ -2702,6 +2906,8 @@ int main(int argc, char *argv[]) {
     }
 
     printf("Detected CPU: %s\n", getCPUModel());
+    bool need_pilot_bank_count = false;
+    bool used_pilot_bank_count = false;
     {
         const drama::SystemMemoryInfo mem_info = drama::detect_system_memory();
         if (!mem_info.devices.empty()) {
@@ -2715,8 +2921,7 @@ int main(int argc, char *argv[]) {
                 if (mem_info.total_banks >= 2 && mem_info.total_banks <= 1048576) {
                     expected_sets = mem_info.total_banks;
                 } else {
-                    logWarning("Could not auto-detect expected bank count; falling back to default %zu sets (override with -s)\n",
-                               expected_sets);
+                    need_pilot_bank_count = true;
                 }
             } else if (mem_info.total_banks > 0 && expected_sets != mem_info.total_banks) {
                 logInfo("Using user-specified -s %zu (auto-detected %zu expected banks)\n",
@@ -2795,12 +3000,30 @@ int main(int argc, char *argv[]) {
         return 0;
     }
 
+    if (need_pilot_bank_count) {
+        logInfo("%s\n", "Hardware metadata unavailable; probing DRAM timing to estimate expected bank count...");
+        const BankCountEstimate pilot = estimate_bank_count_by_timing(
+            physical_ranges, samebank_threshold, validate_sets, validation_tolerance);
+        if (pilot.estimated_banks >= 2 && pilot.estimated_banks <= 1048576) {
+            expected_sets = pilot.estimated_banks;
+            used_pilot_bank_count = true;
+            printf("Estimated memory banks (timing probe): %zu (raw %.1f across %zu probes%s)\n",
+                   expected_sets, pilot.raw_estimate, pilot.used_samples,
+                   pilot.asymmetric ? ", asymmetric" : "");
+        } else {
+            logWarning("Could not auto-detect expected bank count via metadata or timing probe; "
+                       "falling back to default %zu sets (override with -s)\n",
+                       expected_sets);
+        }
+    }
+
     pointer first, second;
     pointer first_phys, second_phys;
     pointer base, base_phys;
 
     int found_sets = 0;
     int found_siblings = 0;
+    bool exhausted_banks = false;
 
     tries = expected_sets * target_n; // #of address samples to try.
 
@@ -2842,7 +3065,10 @@ int main(int argc, char *argv[]) {
         int dup_skips = 0;
     search_set:
         std::fill(hist.begin(), hist.end(), 0);
-        if (addr_pool.empty()) break;
+        if (addr_pool.empty()) {
+            if (failed == 0) exhausted_banks = true;
+            break;
+        }
         if (failed >= 10) {
             logWarning("%s\n", "Couldn't find set after 10 tries, giving up, sorry!");
             break;
@@ -2922,6 +3148,7 @@ int main(int argc, char *argv[]) {
                     addr_pool.erase(ait);
                     if (++dup_skips >= 200) {
                         logWarning("%s\n", "Too many duplicate base addresses skipped, giving up!");
+                        exhausted_banks = true;
                         break;
                     }
                     goto search_set;
@@ -3145,11 +3372,16 @@ int main(int argc, char *argv[]) {
     }
 
     if (quit_sets <= 0 && size_t(found_sets) != expected_sets) {
-        fprintf(stderr, "Did not find all expected banks; increase sampling coverage or check "
-                        "-s and the timing threshold. The map will not be replaced.\n");
-        munmap(mapping, mapping_size);
-        close(g_pagemap_fd);
-        return 1;
+        if (used_pilot_bank_count && exhausted_banks && found_sets >= 4) {
+            logWarning("Exhausted all %d reachable banks in mapping (pilot estimate was %zu); "
+                       "proceeding to mapping recovery.\n", found_sets, expected_sets);
+        } else {
+            fprintf(stderr, "Did not find all expected banks; increase sampling coverage or check "
+                            "-s and the timing threshold. The map will not be replaced.\n");
+            munmap(mapping, mapping_size);
+            close(g_pagemap_fd);
+            return 1;
+        }
     }
 
     drama::BankSets banks;

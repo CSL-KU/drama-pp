@@ -3188,5 +3188,100 @@ int main() {
         }
     }
 
+    // Timing-based pilot bank-count estimation tests (find_gap_threshold,
+    // snap_bank_count, estimate_banks_from_probes).
+    {
+        // 1. Gap threshold on Orin-Nano-like histogram (bulk + same-BG lobe + 17-bin
+        //    valley + same-bank peak), with and without a stray right-tail interrupt spike.
+        {
+            std::vector<size_t> hist(600, 0);
+            for (int b = 250; b <= 263; ++b) hist[b] = 400;
+            hist[267] = 4; hist[268] = 32; hist[269] = 48; hist[270] = 42; hist[271] = 19;
+            hist[289] = 7; hist[290] = 27; hist[291] = 12; hist[292] = 5;
+            assert(find_gap_threshold(hist.data(), 250, 292) == 289);
+
+            // Single stray interrupt spike far to the right must be trimmed, not mask the bank peak.
+            hist[512] = 1;
+            assert(find_gap_threshold(hist.data(), 250, 512) == 289);
+
+            // Too-sparse bank peak ([1,1,1,1]) must NOT drop down to the same-BG lobe (267).
+            std::vector<size_t> sparse(400, 0);
+            for (int b = 250; b <= 260; ++b) sparse[b] = 40;
+            sparse[268] = 5; sparse[269] = 6; sparse[270] = 4;
+            sparse[289] = 1; sparse[290] = 1; sparse[291] = 1; sparse[292] = 1;
+            const int sth = find_gap_threshold(sparse.data(), 250, 292);
+            assert(sth == 0 || sth >= 289);
+        }
+
+        // 2. Canonical snapping tiers (2^k, 3*2^k, 5*2^k) and ambiguous midpoint detection.
+        {
+            bool snapped = false;
+            assert(snap_bank_count(122.0, &snapped) == 128 && snapped);
+            assert(snap_bank_count(135.0, &snapped) == 128 && snapped);
+            assert(snap_bank_count(248.0, &snapped) == 256 && snapped);
+            assert(snap_bank_count(62.5, &snapped) == 64 && snapped);
+            assert(snap_bank_count(93.0, &snapped) == 96 && snapped);
+            assert(snap_bank_count(47.0, &snapped) == 48 && snapped);
+            assert(snap_bank_count(24.8, &snapped) == 24 && snapped);
+            assert(snap_bank_count(161.0, &snapped) == 160 && snapped);
+            // Midpoint between 96 and 128 (~109) stays unsnapped so Stage 3 refines it.
+            assert(snap_bank_count(109.0, &snapped) == 108 && !snapped);
+        }
+
+        // 3. Uniform systems (Orin Nano 128, AGX Orin 256, 3-ch 48, 16-bank).
+        {
+            const std::vector<BankProbeSample> orin = {
+                {8192, 62}, {8192, 66}, {8192, 60}, {8192, 68}, {8192, 63}, {8192, 65}
+            };
+            const auto est = estimate_banks_from_probes(orin);
+            assert(est.estimated_banks == 128 && est.snapped && !est.asymmetric && est.used_samples == 6);
+
+            const std::vector<BankProbeSample> agx = {
+                {16384, 65}, {16384, 61}, {16384, 67}, {16384, 63}, {16384, 64}, {16384, 62}
+            };
+            const auto est_agx = estimate_banks_from_probes(agx);
+            assert(est_agx.estimated_banks == 256 && est_agx.snapped && !est_agx.asymmetric);
+
+            const std::vector<BankProbeSample> three_ch = {
+                {4096, 86}, {4096, 83}, {4096, 88}, {4096, 84}, {4096, 85}, {4096, 87}
+            };
+            const auto est_48 = estimate_banks_from_probes(three_ch);
+            assert(est_48.estimated_banks == 48 && est_48.snapped && !est_48.asymmetric);
+        }
+
+        // 4. Single outlier probe (e.g. merged same-BG on 1 of 6 bases) is dropped via LOO chi2.
+        {
+            const std::vector<BankProbeSample> with_glitch = {
+                {8192, 63}, {8192, 65}, {8192, 62}, {8192, 256}, {8192, 66}, {8192, 64}
+            };
+            const auto est = estimate_banks_from_probes(with_glitch);
+            assert(est.estimated_banks == 128 && est.snapped && !est.asymmetric && est.used_samples == 5);
+        }
+
+        // 5. Asymmetric 24-bank (16 banks @ 1/32 + 8 banks @ 1/16) and 160-bank
+        //    (128 banks @ 1/256 + 32 banks @ 1/64): harmonic-density mean recovers exact B.
+        {
+            const std::vector<BankProbeSample> asym24 = {
+                {2048, 64}, {2048, 128}, {2048, 63}, {2048, 127},
+                {2048, 65}, {2048, 129}, {2048, 64}, {2048, 128}
+            };
+            const auto est24 = estimate_banks_from_probes(asym24);
+            assert(est24.asymmetric && est24.estimated_banks == 24 && est24.snapped);
+
+            const std::vector<BankProbeSample> asym160 = {
+                {8192, 32}, {8192, 128}, {8192, 31}, {8192, 127},
+                {8192, 33}, {8192, 129}, {8192, 32}, {8192, 128}
+            };
+            const auto est160 = estimate_banks_from_probes(asym160);
+            assert(est160.asymmetric && est160.estimated_banks == 160 && est160.snapped);
+        }
+
+        // 6. Empty / invalid probe samples fail cleanly with 0.
+        {
+            assert(estimate_banks_from_probes({}).estimated_banks == 0);
+            assert(estimate_banks_from_probes({{1000, 0}, {1000, 600}}).estimated_banks == 0);
+        }
+    }
+
     std::cout << "Mapping solver and format tests passed\n";
 }
