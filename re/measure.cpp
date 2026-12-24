@@ -41,8 +41,8 @@ int g_scale_factor = 1;
 
 // default values
 #if defined(__aarch64__)
-size_t num_reads_outer = 5;
-size_t num_reads_inner = 10; // need amplication due to low timer resolution in ARM64
+size_t num_reads_outer = 3;
+size_t num_reads_inner = 20; // need amplication due to low timer resolution in ARM64
 #else
 size_t num_reads_outer = 10;
 size_t num_reads_inner = 1;
@@ -56,7 +56,7 @@ double g_max_outlier_pct = 1.0; // max % of timing outliers tolerated on fallbac
 
 // ----------------------------------------------
 
-#define MAX_HIST_SIZE 2000
+#define MAX_HIST_SIZE 20000
 
 std::vector <std::vector<addrpair>> sets;
 
@@ -2496,13 +2496,13 @@ void usage()
     printf("  -m <mapping_size>   Size of memory mapping in MB (default: 1024)\n");
     printf("  -r <scale_factor>   Scale factor for timing results (default: 1)\n");
 #if defined(__aarch64__)
-    printf("  -i <num_reads_outer> Number of outer loop reads for timing (default: 5)\n");
-    printf("  -j <num_reads_inner> Number of inner loop reads for timing (default: 10)\n");
+    printf("  -i <num_reads_outer> Number of outer loop reads for timing (default: 3)\n");
+    printf("  -j <num_reads_inner> Number of inner loop reads for timing (default: 20)\n");
 #else
     printf("  -i <num_reads_outer> Number of outer loop reads for timing (default: 10)\n");
     printf("  -j <num_reads_inner> Number of inner loop reads for timing (default: 1, use higher for ARM64)\n");
 #endif
-    printf("  -k <target_samples> Target number of addresses to sample per set (default: 125)\n");
+    printf("  -k <target_samples> Target number of addresses to sample per set (default: 50)\n");
     printf("  -s <expected_sets>  Expected number of sets to find (default: auto-detect, fallback 16)\n");
     printf("  -q <quit_sets>      Quit early after finding this many sets (default: -1, meaning find all expected sets)\n");
     printf("  -t <samebank_threshold> Threshold in cycles to separate same-bank from different-bank timings (default: auto-detect)\n");
@@ -2526,7 +2526,7 @@ int main(int argc, char *argv[]) {
     size_t tries, t;
     std::set <addrpair> addr_pool;
     std::map<int, std::list<addrpair> > timing;
-    size_t hist[MAX_HIST_SIZE];
+    std::vector<size_t> hist(MAX_HIST_SIZE, 0);
     int c;
 #if defined(__aarch64__)
     int samebank_threshold = 0; // 0: use gap search (default), >0: use this value as threshold, -2: use k-means clustering
@@ -2534,7 +2534,7 @@ int main(int argc, char *argv[]) {
     int samebank_threshold = -2; // k-means clustering works better on x86
 #endif
     int cpu_affinity = -1;
-    int target_n = 125; // target number of addresses per set
+    int target_n = 50; // target number of addresses per set
     int quit_sets = -1; // number of sets to quit early
     int validation_tolerance = -1; // -1: auto (2% of threshold, min 1), >=0: cycles below threshold
     bool validate_sets = true;
@@ -2841,7 +2841,7 @@ int main(int argc, char *argv[]) {
         failed = 0;
         int dup_skips = 0;
     search_set:
-        for (size_t i = 0; i < MAX_HIST_SIZE; ++i) hist[i] = 0;
+        std::fill(hist.begin(), hist.end(), 0);
         if (addr_pool.empty()) break;
         if (failed >= 10) {
             logWarning("%s\n", "Couldn't find set after 10 tries, giving up, sorry!");
@@ -2977,8 +2977,12 @@ int main(int argc, char *argv[]) {
         int min = MAX_HIST_SIZE;
         int max = 0;
         int max_v = 0;
+        size_t overflow_count = 0;
         for (hit = timing.begin(); hit != timing.end(); hit++) {
-	        assert(hit->first < MAX_HIST_SIZE);
+            if (hit->first < 0 || hit->first >= MAX_HIST_SIZE) {
+                overflow_count += hit->second.size();
+                continue;
+            }
             hist[hit->first] = hit->second.size();
             if (hit->first > max)
                 max = hit->first;
@@ -2986,6 +2990,15 @@ int main(int argc, char *argv[]) {
                 min = hit->first;
             if (hit->second.size() > max_v)
                 max_v = hit->second.size();
+        }
+        if (overflow_count > 0) {
+            logWarning("%zu timing sample(s) exceeded MAX_HIST_SIZE (%d) and were ignored; "
+                       "consider increasing -r <scale_factor>\n",
+                       overflow_count, MAX_HIST_SIZE);
+        }
+        if (min > max) {
+            logWarning("%s\n", "All timing samples exceeded MAX_HIST_SIZE; increase -r <scale_factor>");
+            goto search_set;
         }
         logDebug("Timing histogram: min: %d max: %d max_v: %d\n", min, max, max_v);
 
@@ -3011,7 +3024,7 @@ int main(int argc, char *argv[]) {
         if (samebank_threshold > 0) {
             found = samebank_threshold;
         } else if (samebank_threshold == -2) {
-            const KMeansThreshold km = find_kmeans_threshold(hist, min, max);
+            const KMeansThreshold km = find_kmeans_threshold(hist.data(), min, max);
             found = km.threshold;
             logDebug("K-means clustering found threshold at %d (cluster1: %.2f, cluster2: %.2f, iterations: %d)\n",
                         found, km.cluster1, km.cluster2, km.iterations);
