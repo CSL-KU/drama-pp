@@ -328,11 +328,13 @@ inline uint64_t read_arm64_cntfrq() {
 }
 #endif
 
-// Outlier-resistant right-to-left gap search for histograms (used on ARM64
+// Outlier-resistant right-to-left valley search for histograms (used on ARM64
 // where gap search separates the same-bank conflict peak from lower clusters).
 // Trims isolated extreme right-tail interrupt/refresh spikes (< tail_trim
-// cumulative samples when total >= 32) before scanning for min_gap consecutive
-// low-count bins (hist[b] <= 1).
+// cumulative samples when total >= 32), then scans for the rightmost valley of
+// >= min_gap empty bins (strictly 0 first, falling back to <= 1) and places
+// the threshold at the valley midpoint so the left tail of the same-bank peak
+// is never clipped.
 inline int find_gap_threshold(const size_t *hist, int min_bin, int max_bin,
                               int min_gap = 5, size_t tail_trim = 3) {
     if (!hist || min_bin < 0 || max_bin <= min_bin || min_gap <= 0) return 0;
@@ -353,16 +355,24 @@ inline int find_gap_threshold(const size_t *hist, int min_bin, int max_bin,
         }
     }
 
-    int empty = 0;
-    for (int b = hi; b >= min_bin; --b) {
-        if (hist[b] <= 1) {
-            ++empty;
-        } else {
-            empty = 0;
-        }
-        if (empty >= min_gap) {
-            const int found = b + empty;
-            return (found <= max_bin) ? found : 0;
+    const size_t min_above = (total >= 64) ? 4 : 2;
+    for (size_t max_val = 0; max_val <= 1; ++max_val) {
+        int b = hi;
+        while (b >= min_bin) {
+            if (hist[b] <= max_val) {
+                const int gap_end = b;
+                while (b >= min_bin && hist[b] <= max_val) --b;
+                const int gap_start = b + 1;
+                if (gap_end - gap_start + 1 >= min_gap) {
+                    size_t above = 0;
+                    for (int u = gap_end + 1; u <= max_bin; ++u) above += hist[u];
+                    if (above >= min_above) {
+                        return (gap_start + gap_end + 1) / 2;
+                    }
+                }
+            } else {
+                --b;
+            }
         }
     }
     return 0;
@@ -384,9 +394,11 @@ struct BankCountEstimate {
 };
 
 // Snap a raw bank-count estimate (1 / conflict_fraction) to a canonical DRAM
-// bank count (2^k, 3*2^k, 5*2^k) when clearly within tolerance; otherwise round
-// to the nearest multiple of 4 (or 2 for < 8).
-inline size_t snap_bank_count(double est, bool *snapped_out = nullptr) {
+// bank count (2^k, 3*2^k, and 5*2^k only when allow_five is true for confirmed
+// asymmetric/heterogeneous systems) when clearly within tolerance; otherwise
+// round to the nearest multiple of 4 (or 2 for < 8).
+inline size_t snap_bank_count(double est, bool *snapped_out = nullptr,
+                              bool allow_five = false) {
     if (snapped_out) *snapped_out = false;
     if (!(est >= 1.5)) return 0;
     if (est > 1048576.0) est = 1048576.0;
@@ -414,7 +426,7 @@ inline size_t snap_bank_count(double est, bool *snapped_out = nullptr) {
     size_t snapped = 0;
     if (try_family(1, 2, 0.12, snapped) ||
         try_family(3, 12, 0.10, snapped) ||
-        try_family(5, 20, 0.045, snapped)) {
+        (allow_five && try_family(5, 20, 0.045, snapped))) {
         if (snapped_out) *snapped_out = true;
         return snapped;
     }
@@ -499,12 +511,24 @@ inline BankCountEstimate estimate_banks_from_probes(const std::vector<BankProbeS
         }
         const double clean_thresh = 2.2 * double(n - 2) + 3.0;
         if (best_drop >= 0 && best_chi2 <= clean_thresh) {
-            out.raw_estimate = best_pooled;
-            out.estimated_banks = snap_bank_count(out.raw_estimate, &out.snapped);
-            out.asymmetric = false;
-            out.dropped_outlier = true;
-            out.used_samples = n - 1;
-            return out;
+            // Only drop a high-hit-rate glitch (e.g. merged same-BG peak); never
+            // discard a validated low-hit-rate probe from a minority rank/region.
+            size_t rm = 0, rh = 0;
+            for (size_t j = 0; j < n; ++j) {
+                if ((int)j == best_drop) continue;
+                rm += valid[j].measured;
+                rh += valid[j].hits;
+            }
+            const double p_rest = (rm > 0) ? (double(rh) / double(rm)) : 0.0;
+            const double p_drop = double(valid[best_drop].hits) / double(valid[best_drop].measured);
+            if (p_rest > 0.0 && p_drop > 1.5 * p_rest) {
+                out.raw_estimate = best_pooled;
+                out.estimated_banks = snap_bank_count(out.raw_estimate, &out.snapped, false);
+                out.asymmetric = false;
+                out.dropped_outlier = true;
+                out.used_samples = n - 1;
+                return out;
+            }
         }
     }
 
@@ -515,7 +539,7 @@ inline BankCountEstimate estimate_banks_from_probes(const std::vector<BankProbeS
         out.asymmetric = false;
         out.raw_estimate = pooled_est;
     }
-    out.estimated_banks = snap_bank_count(out.raw_estimate, &out.snapped);
+    out.estimated_banks = snap_bank_count(out.raw_estimate, &out.snapped, out.asymmetric);
     out.used_samples = n;
     return out;
 }

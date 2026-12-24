@@ -3211,29 +3211,41 @@ int main() {
     // Timing-based pilot bank-count estimation tests (find_gap_threshold,
     // snap_bank_count, estimate_banks_from_probes).
     {
-        // 1. Gap threshold on Orin-Nano-like histogram (bulk + same-BG lobe + 17-bin
-        //    valley + same-bank peak), with and without a stray right-tail interrupt spike.
+        // 1. Valley-centered gap threshold on Orin-Nano and TX2-like histograms:
+        //    must place th at the midpoint of the empty valley (not flush on the
+        //    peak's left edge), trim stray right-tail interrupt spikes, and keep
+        //    sparse minority-rank peaks unclipped.
         {
             std::vector<size_t> hist(600, 0);
             for (int b = 250; b <= 263; ++b) hist[b] = 400;
             hist[267] = 4; hist[268] = 32; hist[269] = 48; hist[270] = 42; hist[271] = 19;
             hist[289] = 7; hist[290] = 27; hist[291] = 12; hist[292] = 5;
-            assert(find_gap_threshold(hist.data(), 250, 292) == 289);
+            assert(find_gap_threshold(hist.data(), 250, 292) == 280);
 
             // Single stray interrupt spike far to the right must be trimmed, not mask the bank peak.
             hist[512] = 1;
-            assert(find_gap_threshold(hist.data(), 250, 512) == 289);
+            assert(find_gap_threshold(hist.data(), 250, 512) == 280);
 
-            // Too-sparse bank peak ([1,1,1,1]) must NOT drop down to the same-BG lobe (267).
+            // TX2 sparse minority-rank peak (10 hits at 183..187, bulk 153..160):
+            // valley [161..182] -> midpoint 172 (captures all 10 hits without clipping 183..185).
+            std::vector<size_t> tx2_sparse(300, 0);
+            for (int b = 153; b <= 160; ++b) tx2_sparse[b] = 280;
+            tx2_sparse[183] = 1; tx2_sparse[184] = 2; tx2_sparse[185] = 4;
+            tx2_sparse[186] = 2; tx2_sparse[187] = 1;
+            assert(find_gap_threshold(tx2_sparse.data(), 153, 187) == 172);
+
+            // Too-sparse Orin peak ([1,1,1,1] at 289..292) still centers in [272..288],
+            // never dropping down into the same-BG lobe (267..271).
             std::vector<size_t> sparse(400, 0);
             for (int b = 250; b <= 260; ++b) sparse[b] = 40;
             sparse[268] = 5; sparse[269] = 6; sparse[270] = 4;
             sparse[289] = 1; sparse[290] = 1; sparse[291] = 1; sparse[292] = 1;
             const int sth = find_gap_threshold(sparse.data(), 250, 292);
-            assert(sth == 0 || sth >= 289);
+            assert(sth > 271 && sth <= 289);
         }
 
-        // 2. Canonical snapping tiers (2^k, 3*2^k, 5*2^k) and ambiguous midpoint detection.
+        // 2. Canonical snapping tiers (2^k, 3*2^k; 5*2^k only when allow_five is true)
+        //    and ambiguous midpoint detection.
         {
             bool snapped = false;
             assert(snap_bank_count(122.0, &snapped) == 128 && snapped);
@@ -3243,11 +3255,13 @@ int main() {
             assert(snap_bank_count(93.0, &snapped) == 96 && snapped);
             assert(snap_bank_count(47.0, &snapped) == 48 && snapped);
             assert(snap_bank_count(24.8, &snapped) == 24 && snapped);
-            assert(snap_bank_count(161.0, &snapped) == 160 && snapped);
+            assert(snap_bank_count(161.0, &snapped, true) == 160 && snapped);
             // Midpoint between 96 and 128 (~109) stays unsnapped so Stage 3 refines it.
             assert(snap_bank_count(109.0, &snapped) == 108 && !snapped);
-            // Borderline ~600 (e.g. noisy 512 estimate) must NOT prematurely snap to 640 (5*128).
-            assert(snap_bank_count(600.0, &snapped) == 600 && !snapped);
+            // Symmetric mode must NOT snap 79.7->80 or 625->640 (5*2^k).
+            assert(snap_bank_count(79.7, &snapped, false) == 80 && !snapped);
+            assert(snap_bank_count(600.0, &snapped, false) == 600 && !snapped);
+            assert(snap_bank_count(625.0, &snapped, false) == 624 && !snapped);
         }
 
         // 3. Uniform systems (Orin Nano 128, AGX Orin 256, 3-ch 48, 16-bank).
@@ -3318,6 +3332,17 @@ int main() {
             };
             const auto est512_b = estimate_banks_from_probes(agx_25_75);
             assert(est512_b.asymmetric && est512_b.estimated_banks == 512 && est512_b.snapped);
+
+            // Single low-hit-rate minority-rank probe (e.g. 92/8 split on 64-bank TX2
+            // across 12 PA strata: 11 in R0 @ ~66/2300, 1 in R1 @ ~6/2300) must NOT be
+            // dropped by LOO; keeping it yields ~64 instead of collapsing to ~35.
+            const std::vector<BankProbeSample> tx2_92_8 = {
+                {2300, 66}, {2300, 65}, {2300, 67}, {2300, 66}, {2300, 64}, {2300, 68},
+                {2300, 65}, {2300, 67}, {2300, 66}, {2300, 65}, {2300, 67}, {2300, 6}
+            };
+            const auto est_tx2_92_8 = estimate_banks_from_probes(tx2_92_8);
+            assert(est_tx2_92_8.asymmetric && !est_tx2_92_8.dropped_outlier &&
+                   est_tx2_92_8.estimated_banks == 64 && est_tx2_92_8.snapped);
         }
 
         // 6. Empty / invalid probe samples fail cleanly with 0.
