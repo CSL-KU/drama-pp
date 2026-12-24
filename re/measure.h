@@ -301,6 +301,33 @@ inline int median_threshold(const std::vector<int> &thresholds) {
     return sorted[sorted.size() / 2];
 }
 
+struct TimingLoopConfig {
+    size_t outer;
+    size_t inner;
+};
+
+// Choose default (outer, inner) timing loop counts on AArch64 from cntfrq_el0.
+// Targets an effective timer resolution (cntfrq_hz * inner) of ~500-2000 MHz so
+// low-frequency timers (19.2-31.25 MHz) get clean same-bank histogram separation
+// while high-frequency ARMv8.6+ timers (1 GHz) avoid unnecessary inner-loop
+// amplification and use more outer repetitions to reject refresh/OS spikes.
+inline TimingLoopConfig arm64_auto_timing_loops(uint64_t cntfrq_hz) {
+    if (cntfrq_hz == 0) return TimingLoopConfig{3, 20};
+    if (cntfrq_hz <= 40000000ULL) return TimingLoopConfig{3, 20};   // 19.2-31.25 MHz (Tegra/Orin, Apple M, Snapdragon, Graviton2)
+    if (cntfrq_hz <= 80000000ULL) return TimingLoopConfig{4, 12};   // 54 MHz (Raspberry Pi 4/5)
+    if (cntfrq_hz <= 250000000ULL) return TimingLoopConfig{6, 5};   // 100-200 MHz
+    if (cntfrq_hz <= 500000000ULL) return TimingLoopConfig{7, 3};   // 250-500 MHz
+    return TimingLoopConfig{8, 2};                                  // >500 MHz (1 GHz ARMv8.6+: Graviton3/4, Grace, AmpereOne)
+}
+
+#if defined(__aarch64__)
+inline uint64_t read_arm64_cntfrq() {
+    uint64_t freq = 0;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    return freq;
+}
+#endif
+
 // Outlier-resistant right-to-left gap search for histograms (used on ARM64
 // where gap search separates the same-bank conflict peak from lower clusters).
 // Trims isolated extreme right-tail interrupt/refresh spikes (< tail_trim
