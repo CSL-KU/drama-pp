@@ -40,7 +40,10 @@ class CliTests(unittest.TestCase):
                 path.write_text("# synthetic same-bank set\n" + "\n".join(hex(a) for a in bank))
                 args += ["-I", path]
             output = directory / "map.txt"
-            self.run_cli("measure", "-A", *args, "-f", output)
+            res = self.run_cli("measure", "-A", *args, "-f", output)
+            self.assertIn("Timing breakdown:", res.stdout)
+            self.assertIn("gf2_solve=", res.stdout)
+            self.assertIn("end_to_end=", res.stdout)
             self.assertEqual(output.read_text().count("["), 2)
             colors = set()
             for bank in banks:

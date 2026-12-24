@@ -2285,12 +2285,47 @@ static void collect_live_banks_from_mapping(
     }
 }
 
+struct RunTimings {
+    double setup_s = -1.0;
+    double pilot_s = -1.0;
+    double probe_s = -1.0;
+    double solve_s = -1.0;
+    double hier_s = -1.0;
+    double total_s = -1.0;
+};
+
+static double monotonic_seconds() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return double(ts.tv_sec) + 1e-9 * double(ts.tv_nsec);
+}
+
+static void print_timing_breakdown(const RunTimings& tm) {
+    printf("Timing breakdown:");
+    bool first = true;
+    auto emit = [&](const char* label, double secs) {
+        if (secs < 0.0) return;
+        printf("%s %s=%.3fs", first ? "" : ",", label, secs);
+        first = false;
+    };
+    emit("setup", tm.setup_s);
+    emit("pilot", tm.pilot_s);
+    emit("probing", tm.probe_s);
+    emit("gf2_solve", tm.solve_s);
+    emit("hierarchy", tm.hier_s);
+    emit("end_to_end", tm.total_s);
+    printf("\n");
+}
+
 // Solve both live timing sets and explicitly supplied offline sets through the
 // same verified solver. Do not open the output until recovery has succeeded.
 static int solve_mapping(const drama::BankSets& banks,
                          const std::vector<drama::Region>& ranges, bool automatic,
                          const std::vector<std::vector<addrpair>>* live_sets = nullptr,
-                         bool detect_hierarchy = false) {
+                         bool detect_hierarchy = false,
+                         RunTimings* timings = nullptr) {
+    const double t_solve_start = monotonic_seconds();
+    bool solve_recorded = false;
     try {
         drama::SolverOptions options;
         options.low = g_start_bit;
@@ -2309,6 +2344,8 @@ static int solve_mapping(const drama::BankSets& banks,
             recovered = drama::recover(banks, ranges, options);
             used_outlier_tolerance = true;
         }
+        if (timings) timings->solve_s = monotonic_seconds() - t_solve_start;
+        solve_recorded = true;
         bool sectioned = automatic || !ranges.empty();
         for (const auto& region : recovered) {
             if (region.addr_offset.enabled() || region.interleave.enabled() ||
@@ -2324,6 +2361,7 @@ static int solve_mapping(const drama::BankSets& banks,
                             "timing outliers excluded.\n", stats.first, stats.second, pct);
         }
         if (detect_hierarchy && live_sets && live_sets->size() == banks.size() && banks.size() >= 4) {
+            const double t_hier_start = monotonic_seconds();
             uint64_t total_expected = 0;
             for (const auto& reg : recovered) total_expected += reg.bank_count();
             const drama::BankSets* hier_banks = &banks;
@@ -2341,6 +2379,7 @@ static int solve_mapping(const drama::BankSets& banks,
                 }
             }
             const auto hier_results = run_hierarchy_recovery(*hier_banks, *hier_live, recovered);
+            if (timings) timings->hier_s = monotonic_seconds() - t_hier_start;
             if (report_hierarchy_results(hier_results) == 0) {
                 printf("DRAM hierarchy timing separation not detected; writing bank mapping only.\n");
             }
@@ -2356,6 +2395,7 @@ static int solve_mapping(const drama::BankSets& banks,
                filename, recovered.size(), recovered.size() == 1 ? "" : "s");
         return 0;
     } catch (const std::exception& error) {
+        if (timings && !solve_recorded) timings->solve_s = monotonic_seconds() - t_solve_start;
         fprintf(stderr, "Mapping recovery failed: %s\n", error.what());
         return 1;
     }
@@ -2793,6 +2833,8 @@ void usage()
 
 // ----------------------------------------------
 int main(int argc, char *argv[]) {
+    const double t_main_start = monotonic_seconds();
+    RunTimings run_timings;
     size_t tries, t;
     std::set <addrpair> addr_pool;
     std::map<int, std::list<addrpair> > timing;
@@ -2975,7 +3017,13 @@ int main(int argc, char *argv[]) {
     }
 
     if (!input_sets.empty()) {
-        try { return solve_mapping(read_sets(input_sets), physical_ranges, automatic_regions); }
+        try {
+            const int res = solve_mapping(read_sets(input_sets), physical_ranges, automatic_regions,
+                                          nullptr, false, &run_timings);
+            run_timings.total_s = monotonic_seconds() - t_main_start;
+            print_timing_breakdown(run_timings);
+            return res;
+        }
         catch (const std::exception& error) {
             fprintf(stderr, "Cannot load saved sets: %s\n", error.what());
             return 1;
@@ -3009,8 +3057,10 @@ int main(int argc, char *argv[]) {
 
     srand(time(NULL));
     g_page_size = sysconf(_SC_PAGESIZE);
+    const double t_setup_start = monotonic_seconds();
     initPagemap();
     setupMapping();
+    run_timings.setup_s = monotonic_seconds() - t_setup_start;
 
     logInfo("Mapping has %zu MB\n", mapping_size / 1024 / 1024);
 
@@ -3065,12 +3115,14 @@ int main(int argc, char *argv[]) {
             munmap(mapping, mapping_size);
             return 1;
         }
+        const double t_hier_start = monotonic_seconds();
         drama::BankSets pbanks;
         std::vector<std::vector<addrpair>> plive;
         collect_live_banks_from_mapping(loaded, pbanks, plive);
         logInfo("Loaded %zu banks from %s across %zu MB mapping\n",
                 pbanks.size(), probe_map_file.c_str(), mapping_size / 1024 / 1024);
         const auto hier_results = run_hierarchy_recovery(pbanks, plive, loaded);
+        run_timings.hier_s = monotonic_seconds() - t_hier_start;
         report_hierarchy_results(hier_results);
         bool sectioned = loaded.size() > 1;
         for (const auto& reg : loaded)
@@ -3078,14 +3130,18 @@ int main(int argc, char *argv[]) {
                 reg.interleave.enabled() || !reg.selectors.empty())
                 sectioned = true;
         drama::write_map(std::cout, loaded, sectioned);
+        run_timings.total_s = monotonic_seconds() - t_main_start;
+        print_timing_breakdown(run_timings);
         munmap(mapping, mapping_size);
         return 0;
     }
 
     if (need_pilot_bank_count) {
         logInfo("%s\n", "Hardware metadata unavailable; probing DRAM timing to estimate expected bank count...");
+        const double t_pilot_start = monotonic_seconds();
         const BankCountEstimate pilot = estimate_bank_count_by_timing(
             physical_ranges, samebank_threshold, validate_sets, validation_tolerance);
+        run_timings.pilot_s = monotonic_seconds() - t_pilot_start;
         if (pilot.estimated_banks >= 2 && pilot.estimated_banks <= 1048576) {
             expected_sets = pilot.estimated_banks;
             used_pilot_bank_count = true;
@@ -3108,6 +3164,8 @@ int main(int argc, char *argv[]) {
     bool exhausted_banks = false;
 
     tries = expected_sets * target_n; // #of address samples to try.
+
+    const double t_probe_start = monotonic_seconds();
 
     // build address pool
     if (mapping_size / (1ULL << g_start_bit) < tries) {
@@ -3434,6 +3492,7 @@ int main(int argc, char *argv[]) {
             break;
         }
     }
+    run_timings.probe_s = monotonic_seconds() - t_probe_start;
     printf("Done measuring. found_sets: %d found_siblings: %d\n",
              found_sets, found_siblings);
 
@@ -3460,6 +3519,8 @@ int main(int argc, char *argv[]) {
         } else {
             fprintf(stderr, "Did not find all expected banks; increase sampling coverage or check "
                             "-s and the timing threshold. The map will not be replaced.\n");
+            run_timings.total_s = monotonic_seconds() - t_main_start;
+            print_timing_breakdown(run_timings);
             munmap(mapping, mapping_size);
             close(g_pagemap_fd);
             return 1;
@@ -3473,7 +3534,9 @@ int main(int argc, char *argv[]) {
         banks.push_back(std::move(bank));
     }
     const int result = solve_mapping(banks, physical_ranges, automatic_regions,
-                                     &sets, detect_hierarchy);
+                                     &sets, detect_hierarchy, &run_timings);
+    run_timings.total_s = monotonic_seconds() - t_main_start;
+    print_timing_breakdown(run_timings);
     munmap(mapping, mapping_size);
     close(g_pagemap_fd);
     return result;
