@@ -39,10 +39,10 @@ size_t g_page_size;
 
 int g_scale_factor = 1;
 
-// default values
+// default values (on AArch64, auto-tuned from cntfrq_el0 in main() unless -i/-j is passed)
 #if defined(__aarch64__)
 size_t num_reads_outer = 3;
-size_t num_reads_inner = 20; // need amplication due to low timer resolution in ARM64
+size_t num_reads_inner = 20;
 #else
 size_t num_reads_outer = 10;
 size_t num_reads_inner = 1;
@@ -2496,8 +2496,11 @@ void usage()
     printf("  -m <mapping_size>   Size of memory mapping in MB (default: 1024)\n");
     printf("  -r <scale_factor>   Scale factor for timing results (default: 1)\n");
 #if defined(__aarch64__)
-    printf("  -i <num_reads_outer> Number of outer loop reads for timing (default: 3)\n");
-    printf("  -j <num_reads_inner> Number of inner loop reads for timing (default: 20)\n");
+    const TimingLoopConfig def_loops = arm64_auto_timing_loops(read_arm64_cntfrq());
+    printf("  -i <num_reads_outer> Number of outer loop reads for timing (default: auto, %zu on this CPU)\n",
+           def_loops.outer);
+    printf("  -j <num_reads_inner> Number of inner loop reads for timing (default: auto, %zu on this CPU)\n",
+           def_loops.inner);
 #else
     printf("  -i <num_reads_outer> Number of outer loop reads for timing (default: 10)\n");
     printf("  -j <num_reads_inner> Number of inner loop reads for timing (default: 1, use higher for ARM64)\n");
@@ -2542,6 +2545,8 @@ int main(int argc, char *argv[]) {
     bool detect_hierarchy = true;
     bool detect_memory_only = false;
     bool user_specified_sets = false;
+    bool user_specified_outer = false;
+    bool user_specified_inner = false;
     bool automatic_regions = false;
     std::vector<drama::Region> physical_ranges;
     std::vector<std::string> input_sets;
@@ -2576,9 +2581,11 @@ int main(int argc, char *argv[]) {
             break;
         case 'i':
             num_reads_outer = atol(optarg);
+            user_specified_outer = true;
             break;
         case 'j':
             num_reads_inner = atol(optarg);
+            user_specified_inner = true;
             break;
         case 'k':
             target_n = atoi(optarg);
@@ -2667,6 +2674,13 @@ int main(int argc, char *argv[]) {
         }
     }
 
+#if defined(__aarch64__)
+    const uint64_t cntfrq_hz = read_arm64_cntfrq();
+    const TimingLoopConfig auto_loops = arm64_auto_timing_loops(cntfrq_hz);
+    if (!user_specified_outer) num_reads_outer = auto_loops.outer;
+    if (!user_specified_inner) num_reads_inner = auto_loops.inner;
+#endif
+
     if (optind != argc || g_start_bit < 0 || g_end_bit > 63 || g_start_bit > g_end_bit ||
         expected_sets < 2 || expected_sets > 1048576 || target_n < 8 || g_scale_factor <= 0 ||
         num_reads_outer == 0 || num_reads_inner == 0 ||
@@ -2732,6 +2746,11 @@ int main(int argc, char *argv[]) {
 
     logInfo("Mapping has %zu MB\n", mapping_size / 1024 / 1024);
 
+#if defined(__aarch64__)
+    logInfo("Timer frequency (cntfrq_el0): %.2f MHz -> timing loops: %zu x %zu%s\n",
+            cntfrq_hz / 1e6, num_reads_outer, num_reads_inner,
+            (!user_specified_outer && !user_specified_inner) ? " (auto)" : "");
+#endif
     logDebug("Number of reads: %lu x %lu\n", num_reads_outer, num_reads_inner);
     logDebug("Expected sets: %lu\n", expected_sets);
 

@@ -514,6 +514,26 @@ int main() {
         assert(median_threshold({355, 360, 358, 410, 356}) == 358);
         assert(median_threshold({}) == 0);
 
+        // 8b. AArch64 cntfrq_el0-based timing loop auto-tuning across timer tiers.
+        {
+            const TimingLoopConfig c0 = arm64_auto_timing_loops(0);
+            assert(c0.outer == 3 && c0.inner == 20);
+            const TimingLoopConfig c19 = arm64_auto_timing_loops(19200000ULL);
+            assert(c19.outer == 3 && c19.inner == 20);
+            const TimingLoopConfig c24 = arm64_auto_timing_loops(24000000ULL);
+            assert(c24.outer == 3 && c24.inner == 20);
+            const TimingLoopConfig c31 = arm64_auto_timing_loops(31250000ULL);
+            assert(c31.outer == 3 && c31.inner == 20);
+            const TimingLoopConfig c54 = arm64_auto_timing_loops(54000000ULL);
+            assert(c54.outer == 4 && c54.inner == 12);
+            const TimingLoopConfig c100 = arm64_auto_timing_loops(100000000ULL);
+            assert(c100.outer == 6 && c100.inner == 5);
+            const TimingLoopConfig c300 = arm64_auto_timing_loops(300000000ULL);
+            assert(c300.outer == 7 && c300.inner == 3);
+            const TimingLoopConfig c1g = arm64_auto_timing_loops(1000000000ULL);
+            assert(c1g.outer == 8 && c1g.inner == 2);
+        }
+
         // 9. Quantized timer histograms (e.g. AMD Zen 3 36-cycle RDTSC ticks):
         //    adjacent ticks 324 and 360 have 35 empty bins between them (0 missing ticks),
         //    which must NOT be mistaken for a valley before the true 360..468 gap.
