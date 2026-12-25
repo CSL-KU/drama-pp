@@ -61,7 +61,12 @@ Notes:
   eight banks per rank: 8 + 8 + 16 = 32). When omitted, `measure`
   auto-detects the memory type and expected bank count from Linux SPD EEPROMs,
   SMBIOS/DMI tables, or EDAC sysfs (falling back to 16 if unavailable).
-- `-m`/`-g`: memory to map. (e.g., `-m 1024` or `-g 1` for 1024MB or 1GB, respectively).
+- `-m`/`-g`: memory to map in MB or GB (e.g., `-m 1024` or `-g 1`). When
+  omitted, `measure` automatically tunes the allocation to ~75% of available
+  RAM (from `/proc/meminfo` `MemAvailable`, clamped to any cgroup v2 limit and
+  capped at 128 GiB, or using a larger pre-allocated HugeTLB pool if available)
+  so high physical address bits, multi-rank splits, and asymmetric regions are
+  covered by default.
 - `-c`: pin to a CPU core (you can also use `taskset`).
 - `-r`: timing scale factor (advanced tuning).
 - `-i`/`-j`: outer/inner loop counts; ARM64 may benefit from a higher `-j`.
@@ -72,14 +77,18 @@ Notes:
 - `-T`: validation tolerance in cycles below threshold (`0` for strict
   `timing >= threshold`; default: auto `max(1, threshold / 50)` ≈ 2%).
 - `-b`/`-e`: search bit window (defaults: 5..40).
-- `-q`: stop after N sets are found.
+- `-q`: stop after N sets are found (useful for speeding up high-bank-count
+  systems; see [re/EARLY_QUIT.md](re/EARLY_QUIT.md) for the theory and
+  recommended `-q` values).
 - `-v`: verbosity level.
 - `-f`: output file for discovered functions (default `map.txt`).
 - `-n`: maximum percentage of timing outlier addresses to tolerate as a fallback
   when strict zero-error recovery fails (`0` enforces strict exact matching;
   default: `1.0`).
-- `-A`: automatically partition the sampled physical addresses when one XOR
-  mapping cannot distinguish all measured banks.
+- `-A`: prioritize strict asymmetric region discovery before the `-n` outlier
+  fallback (and disable uniform set-size checks during live probing). Even
+  without `-A`, asymmetric region discovery is now triggered automatically if
+  global single-region solving fails.
 - `-R`: restrict sampling and recovery to an inclusive physical address range;
   repeat for multiple non-overlapping ranges. Addresses accept hexadecimal or
   decimal values. Each range gets its own mapping. Combine with `-A` to discover
@@ -119,7 +128,14 @@ filter.
 
 ### Example
 
-1 DIMM, 1 channel, 2 ranks, 8 banks (16 sets), mapping 1 GB:
+Run with automatic bank-count, mapping-size, and asymmetric-region detection:
+
+```
+sudo ./measure
+```
+
+Or specify expected sets and mapping size explicitly (e.g. 1 DIMM, 1 channel, 2
+ranks, 8 banks = 16 sets, mapping 1 GB):
 
 ```
 sudo ./measure -s 16 -g 1
@@ -127,10 +143,15 @@ sudo ./measure -s 16 -g 1
 
 ### Asymmetric memory
 
-For the 2×4GB + 1×8GB configuration (32 banks), enable region discovery:
+When global single-region solving fails (both strict and within the `-n` outlier
+tolerance), `measure` automatically falls back to asymmetric region discovery
+(range splits and single/multi-bit XOR selectors). For the 2×4GB + 1×8GB
+configuration (32 banks), you can run directly or pass `-A` to prioritize strict
+asymmetric discovery ahead of `-n` outlier fallback and disable uniform set-size
+guards during live probing:
 
 ```sh
-sudo ./measure -A -s 32 -g 4 -f asymmetric-map.txt
+sudo ./measure -s 32 -g 4 -f asymmetric-map.txt
 ```
 
 `-g` controls the amount allocated, not the physical address range. The OS may
@@ -314,6 +335,7 @@ accepted.
 - [re/HIERARCHY.md](re/HIERARCHY.md): Automatic bank-group, rank, sub-channel, and memory-controller hierarchy recovery.
 - [re/PAIRED_BL16_VS_BL32.md](re/PAIRED_BL16_VS_BL32.md): Paired 32-bit BL16 vs. independent 16-bit BL32 LPDDR4/4X/5 organizations and `row_size` detection.
 - [re/L1D_SET_CONFLICT.md](re/L1D_SET_CONFLICT.md): L1D cache-set conflict serialization in DRAMA timing loops and mitigation in `measure` and `row_size`.
+- [re/EARLY_QUIT.md](re/EARLY_QUIT.md): Complexity analysis, birthday-bound theory, benchmarks, and practical guidelines for early-quit bank discovery (`-q`).
 
 ## DRAM Bank Map Database
 See: [Found-DRAM-BankMap.md](./Found-DRAM-BankMap.md) for examples of discovered DRAM bank-mapping functions.

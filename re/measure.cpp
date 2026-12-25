@@ -39,10 +39,10 @@ size_t g_page_size;
 
 int g_scale_factor = 1;
 
-// default values
+// default values (on AArch64, auto-tuned from cntfrq_el0 in main() unless -i/-j is passed)
 #if defined(__aarch64__)
-size_t num_reads_outer = 5;
-size_t num_reads_inner = 10; // need amplication due to low timer resolution in ARM64
+size_t num_reads_outer = 3;
+size_t num_reads_inner = 20;
 #else
 size_t num_reads_outer = 10;
 size_t num_reads_inner = 1;
@@ -56,7 +56,7 @@ double g_max_outlier_pct = 1.0; // max % of timing outliers tolerated on fallbac
 
 // ----------------------------------------------
 
-#define MAX_HIST_SIZE 2000
+#define MAX_HIST_SIZE 20000
 
 std::vector <std::vector<addrpair>> sets;
 
@@ -121,30 +121,54 @@ const char *getCPUModel() {
 }
 
 // ----------------------------------------------
-void setupMapping() {
+void setupMapping(bool allow_shrink = false) {
+    const size_t k1G = (1ULL << 30);
+    const size_t k2M = (2ULL << 20);
+    const size_t kMinShrink = (16ULL << 20);
 
-    // try 1GB huge page
-    mapping = mmap(NULL, mapping_size, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE |
-                    (30 << MAP_HUGE_SHIFT), -1, 0);
-    if ((void *)mapping == MAP_FAILED) {
-        // try 2MB huge page
-        mapping = mmap(NULL, mapping_size, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE,
-                        -1, 0);
-        if ((void *)mapping == MAP_FAILED) {
-            // nomal page allocation
+    while (true) {
+        mapping = MAP_FAILED;
+        // try 1GB huge page (requires 1GB alignment)
+        if (mapping_size >= k1G && (mapping_size % k1G) == 0) {
             mapping = mmap(NULL, mapping_size, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
-            if ((void *)mapping == MAP_FAILED) {
-                perror("alloc failed");
-                exit(1);
-            } else
-                logInfo("small page mapping (%zu KB)\n", g_page_size / 1024);
-        } else
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE |
+                            (30 << MAP_HUGE_SHIFT), -1, 0);
+        }
+        if (mapping != MAP_FAILED) {
+            logInfo("%s huge page mapping\n", "1GB");
+            break;
+        }
+        // try 2MB huge page (requires 2MB alignment)
+        if (mapping_size >= k2M && (mapping_size % k2M) == 0) {
+            mapping = mmap(NULL, mapping_size, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE,
+                            -1, 0);
+        }
+        if (mapping != MAP_FAILED) {
             logInfo("%s huge page mapping\n", "2MB");
-    } else
-        logInfo("%s huge page mapping\n", "1GB");
+            break;
+        }
+        // normal page allocation
+        mapping = mmap(NULL, mapping_size, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+        if (mapping != MAP_FAILED) {
+            logInfo("small page mapping (%zu KB)\n", g_page_size / 1024);
+            break;
+        }
+        if (allow_shrink && mapping_size > kMinShrink) {
+            size_t next_size = ((mapping_size / 5) * 4) & ~(k2M - 1);
+            if (next_size < kMinShrink) next_size = kMinShrink;
+            if (next_size < mapping_size) {
+                logWarning("Allocation of %zu MB failed; retrying with %zu MB...\n",
+                           mapping_size / (size_t(1024) * 1024),
+                           next_size / (size_t(1024) * 1024));
+                mapping_size = next_size;
+                continue;
+            }
+        }
+        perror("alloc failed");
+        exit(1);
+    }
 
     assert(mapping != (void *) -1);
 
@@ -2285,12 +2309,47 @@ static void collect_live_banks_from_mapping(
     }
 }
 
+struct RunTimings {
+    double setup_s = -1.0;
+    double pilot_s = -1.0;
+    double probe_s = -1.0;
+    double solve_s = -1.0;
+    double hier_s = -1.0;
+    double total_s = -1.0;
+};
+
+static double monotonic_seconds() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return double(ts.tv_sec) + 1e-9 * double(ts.tv_nsec);
+}
+
+static void print_timing_breakdown(const RunTimings& tm) {
+    printf("Timing breakdown:");
+    bool first = true;
+    auto emit = [&](const char* label, double secs) {
+        if (secs < 0.0) return;
+        printf("%s %s=%.3fs", first ? "" : ",", label, secs);
+        first = false;
+    };
+    emit("setup", tm.setup_s);
+    emit("pilot", tm.pilot_s);
+    emit("probing", tm.probe_s);
+    emit("gf2_solve", tm.solve_s);
+    emit("hierarchy", tm.hier_s);
+    emit("end_to_end", tm.total_s);
+    printf("\n");
+}
+
 // Solve both live timing sets and explicitly supplied offline sets through the
 // same verified solver. Do not open the output until recovery has succeeded.
 static int solve_mapping(const drama::BankSets& banks,
                          const std::vector<drama::Region>& ranges, bool automatic,
                          const std::vector<std::vector<addrpair>>* live_sets = nullptr,
-                         bool detect_hierarchy = false) {
+                         bool detect_hierarchy = false,
+                         RunTimings* timings = nullptr) {
+    const double t_solve_start = monotonic_seconds();
+    bool solve_recorded = false;
     try {
         drama::SolverOptions options;
         options.low = g_start_bit;
@@ -2301,21 +2360,46 @@ static int solve_mapping(const drama::BankSets& banks,
         fflush(stdout);
         std::vector<drama::Region> recovered;
         bool used_outlier_tolerance = false;
-        try {
-            recovered = drama::recover(banks, ranges, options);
-        } catch (const std::exception&) {
-            if (g_max_outlier_pct <= 0.0) throw;
-            options.max_outlier_rate = g_max_outlier_pct / 100.0;
-            recovered = drama::recover(banks, ranges, options);
-            used_outlier_tolerance = true;
+        bool used_asymmetric_fallback = false;
+        auto recover_with_noise_fallback = [&](bool allow_auto) {
+            options.automatic = allow_auto;
+            options.max_outlier_rate = 0.0;
+            used_outlier_tolerance = false;
+            try {
+                return drama::recover(banks, ranges, options);
+            } catch (const std::exception&) {
+                if (g_max_outlier_pct <= 0.0) throw;
+                options.max_outlier_rate = g_max_outlier_pct / 100.0;
+                auto res = drama::recover(banks, ranges, options);
+                used_outlier_tolerance = true;
+                return res;
+            }
+        };
+        if (automatic) {
+            recovered = recover_with_noise_fallback(true);
+        } else {
+            try {
+                recovered = recover_with_noise_fallback(false);
+            } catch (const std::exception&) {
+                logInfo("%s\n", "Global single-region recovery failed; retrying with automatic asymmetric region discovery...");
+                fflush(stdout);
+                recovered = recover_with_noise_fallback(true);
+                used_asymmetric_fallback = true;
+            }
         }
-        bool sectioned = automatic || !ranges.empty();
+        if (timings) timings->solve_s = monotonic_seconds() - t_solve_start;
+        solve_recorded = true;
+        bool sectioned = automatic || !ranges.empty() || recovered.size() > 1;
         for (const auto& region : recovered) {
             if (region.addr_offset.enabled() || region.interleave.enabled() ||
                 !region.selectors.empty() || region.first != 0 || region.last != UINT64_MAX) {
                 sectioned = true;
                 break;
             }
+        }
+        if (used_asymmetric_fallback) {
+            fprintf(stderr, "Note: global single-region recovery failed; recovered asymmetric mapping (%zu region%s).\n",
+                    recovered.size(), recovered.size() == 1 ? "" : "s");
         }
         if (used_outlier_tolerance) {
             const auto stats = drama::count_mismatches(banks, recovered);
@@ -2324,6 +2408,7 @@ static int solve_mapping(const drama::BankSets& banks,
                             "timing outliers excluded.\n", stats.first, stats.second, pct);
         }
         if (detect_hierarchy && live_sets && live_sets->size() == banks.size() && banks.size() >= 4) {
+            const double t_hier_start = monotonic_seconds();
             uint64_t total_expected = 0;
             for (const auto& reg : recovered) total_expected += reg.bank_count();
             const drama::BankSets* hier_banks = &banks;
@@ -2341,6 +2426,7 @@ static int solve_mapping(const drama::BankSets& banks,
                 }
             }
             const auto hier_results = run_hierarchy_recovery(*hier_banks, *hier_live, recovered);
+            if (timings) timings->hier_s = monotonic_seconds() - t_hier_start;
             if (report_hierarchy_results(hier_results) == 0) {
                 printf("DRAM hierarchy timing separation not detected; writing bank mapping only.\n");
             }
@@ -2356,6 +2442,7 @@ static int solve_mapping(const drama::BankSets& banks,
                filename, recovered.size(), recovered.size() == 1 ? "" : "s");
         return 0;
     } catch (const std::exception& error) {
+        if (timings && !solve_recorded) timings->solve_s = monotonic_seconds() - t_solve_start;
         fprintf(stderr, "Mapping recovery failed: %s\n", error.what());
         return 1;
     }
@@ -2485,6 +2572,273 @@ static inline bool same_l1d_set(uint64_t pa1, uint64_t pa2)
     return l1d_filter_enabled && ((pa1 ^ pa2) & l1d_set_mask) == 0;
 }
 
+static bool sample_random_in_ranges(const std::vector<drama::Region>& physical_ranges,
+                                    pointer& virt_out, pointer& phys_out,
+                                    size_t max_attempts = 100000) {
+    for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
+        pointer v = 0, p = 0;
+        getRandomAddress(&v, &p);
+        if (physical_ranges.empty()) {
+            virt_out = v;
+            phys_out = p;
+            return true;
+        }
+        for (size_t i = 0; i < physical_ranges.size(); ++i) {
+            if (physical_ranges[i].contains(p)) {
+                virt_out = v;
+                phys_out = p;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static int find_pilot_threshold(const std::vector<size_t>& hist, int min_b, int max_b,
+                                int samebank_threshold, size_t measured) {
+    if (samebank_threshold > 0) return samebank_threshold;
+    if (samebank_threshold == -2) {
+        return find_kmeans_threshold(hist.data(), min_b, max_b).threshold;
+    }
+    const size_t tail_trim = (measured >= 8192) ? 5 : 3;
+    return find_gap_threshold(hist.data(), min_b, max_b, 5, tail_trim);
+}
+
+// Probe a single base address against unique random candidates, growing the
+// probe set up to max_n_addrs until at least min_hits validated same-bank
+// conflicts are observed (or max_n_addrs is reached). If forced_base is 0, a
+// random base in physical_ranges is sampled.
+static bool probe_single_base_for_bank_count(const std::vector<drama::Region>& physical_ranges,
+                                             int samebank_threshold, bool validate_sets,
+                                             int validation_tolerance,
+                                             size_t target_n_addrs, size_t min_hits,
+                                             size_t max_n_addrs, BankProbeSample& sample_out,
+                                             pointer forced_base = 0,
+                                             pointer forced_base_phys = 0) {
+    pointer base = forced_base, base_phys = forced_base_phys;
+    if (base == 0 && !sample_random_in_ranges(physical_ranges, base, base_phys)) return false;
+
+    std::set<addrpair> seen;
+    seen.insert(std::make_pair(base, base_phys));
+    std::map<int, std::vector<addrpair>> timing;
+    std::vector<size_t> hist(MAX_HIST_SIZE, 0);
+
+    size_t measured = 0;
+    size_t cur_target = std::min(target_n_addrs, max_n_addrs);
+    const size_t row_hit_t = getTiming(base, base ^ 64);
+
+    while (true) {
+        size_t attempts = 0;
+        const size_t attempt_limit = std::max<size_t>(cur_target * 200, 10000);
+        while (measured < cur_target && attempts < attempt_limit) {
+            ++attempts;
+            pointer cand = 0, cand_phys = 0;
+            getRandomAddress(&cand, &cand_phys);
+            if (!physical_ranges.empty()) {
+                bool in_range = false;
+                for (size_t i = 0; i < physical_ranges.size(); ++i) {
+                    if (physical_ranges[i].contains(cand_phys)) { in_range = true; break; }
+                }
+                if (!in_range) continue;
+            }
+            if (same_l1d_set(base_phys, cand_phys)) continue;
+            const addrpair pair = std::make_pair(cand, cand_phys);
+            if (!seen.insert(pair).second) continue;
+
+            const size_t t = getTiming(base, cand);
+            ++measured;
+            if (t < MAX_HIST_SIZE) {
+                timing[(int)t].push_back(pair);
+            }
+        }
+        if (measured < 64) return false;
+
+        std::fill(hist.begin(), hist.end(), 0);
+        int min_b = MAX_HIST_SIZE;
+        int max_b = 0;
+        for (auto it = timing.begin(); it != timing.end(); ++it) {
+            if (it->first < 0 || it->first >= MAX_HIST_SIZE) continue;
+            hist[it->first] = it->second.size();
+            if (it->first < min_b) min_b = it->first;
+            if (it->first > max_b) max_b = it->first;
+        }
+        // Include synthetic row-hit sample in hist only (not in measured/timing)
+        // so k-means/gap search always sees the low-latency anchor.
+        if (row_hit_t < MAX_HIST_SIZE) {
+            hist[row_hit_t] += 1;
+            if ((int)row_hit_t < min_b) min_b = (int)row_hit_t;
+            if ((int)row_hit_t > max_b) max_b = (int)row_hit_t;
+        }
+        if (min_b >= max_b) {
+            if (cur_target >= max_n_addrs) return false;
+            cur_target = std::min(max_n_addrs, cur_target * 2);
+            continue;
+        }
+
+        const int th = find_pilot_threshold(hist, min_b, max_b, samebank_threshold, measured);
+        std::vector<addrpair> candidates;
+        if (th > 0) {
+            for (auto it = timing.lower_bound(th); it != timing.end(); ++it) {
+                candidates.insert(candidates.end(), it->second.begin(), it->second.end());
+            }
+        }
+
+        const bool at_limit = (cur_target >= max_n_addrs || measured < cur_target);
+        if (th > 0 && (candidates.size() >= min_hits || (at_limit && candidates.size() >= 4)) &&
+            candidates.size() * 2 <= measured) {
+            size_t valid_hits = candidates.size();
+            if (validate_sets) {
+                const int tol = (validation_tolerance >= 0)
+                                    ? validation_tolerance
+                                    : std::max(1, th / 50);
+                const int val_th = (th > tol) ? (th - tol) : 0;
+                valid_hits = 0;
+                for (size_t i = 0; i < candidates.size(); ++i) {
+                    if (getTiming(base, candidates[i].first) >= (uint64_t)val_th) {
+                        ++valid_hits;
+                    }
+                }
+            }
+            if ((valid_hits >= min_hits || (at_limit && valid_hits >= 4)) &&
+                valid_hits * 2 <= measured) {
+                sample_out.measured = measured;
+                sample_out.hits = valid_hits;
+                logDebug("Pilot probe: base_phy=0x%lx measured=%zu hits=%zu th=%d (est=%.1f)\n",
+                         base_phys, measured, valid_hits, th,
+                         double(measured + 1) / double(valid_hits + 1));
+                return true;
+            }
+        }
+
+        if (at_limit) return false;
+        cur_target = std::min(max_n_addrs, cur_target * 2);
+    }
+}
+
+// Estimate the effective logical bank count from timing conflict fractions when
+// firmware/OS metadata (SPD, SMBIOS, EDAC) is unavailable.
+// Stage 1 adaptively sizes probe_n on a single pilot base; Stage 2 collects
+// independent fixed-N probes (avoiding stopping-rule bias) and aggregates them.
+static BankCountEstimate estimate_bank_count_by_timing(
+    const std::vector<drama::Region>& physical_ranges,
+    int samebank_threshold, bool validate_sets, int validation_tolerance) {
+    BankCountEstimate empty;
+    const size_t max_addrs = mapping_size / (1ULL << g_start_bit);
+    const size_t max_probe_n = std::min<size_t>(32768, max_addrs / 2);
+    if (max_probe_n < 128) return empty;
+
+    // Stage 1: adaptive sizing probe to find the scale of B.
+    const size_t init_n = std::min<size_t>(4096, max_probe_n);
+    BankProbeSample sizing;
+    bool got_sizing = false;
+    for (int attempt = 0; attempt < 3 && !got_sizing; ++attempt) {
+        got_sizing = probe_single_base_for_bank_count(
+            physical_ranges, samebank_threshold, validate_sets, validation_tolerance,
+            init_n, 24, max_probe_n, sizing);
+    }
+    if (!got_sizing || sizing.hits == 0) return empty;
+
+    const double b0 = double(sizing.measured + 1) / double(sizing.hits + 1);
+    size_t probe_n = static_cast<size_t>(std::ceil(b0 * 64.0));
+    probe_n = std::max<size_t>(std::min<size_t>(2048, max_probe_n),
+                               std::min<size_t>(probe_n, max_probe_n));
+
+    // Build a PA-sorted address pool so Stage 2/3 can stratify pilot bases across
+    // physical-address quantiles. On multi-region allocations with unequal region
+    // shares (e.g. two 256-bank regions split 37/63), PA stratification eliminates
+    // Binomial region-draw variance while remaining equivalent to random sampling
+    // on uniform or bit-interleaved systems.
+    const size_t kNumStrata = 12;
+    const size_t pa_pool_target = std::min<size_t>(1024, max_probe_n);
+    std::vector<addrpair> pa_pool;
+    pa_pool.reserve(pa_pool_target);
+    {
+        std::set<addrpair> pa_seen;
+        const size_t limit = std::max<size_t>(pa_pool_target * 20, 4096);
+        for (size_t att = 0; att < limit && pa_pool.size() < pa_pool_target; ++att) {
+            pointer v = 0, p = 0;
+            if (!sample_random_in_ranges(physical_ranges, v, p)) break;
+            const addrpair ap = std::make_pair(v, p);
+            if (pa_seen.insert(ap).second) pa_pool.push_back(ap);
+        }
+        std::sort(pa_pool.begin(), pa_pool.end(),
+                  [](const addrpair& a, const addrpair& b) { return a.second < b.second; });
+    }
+
+    auto probe_stratum = [&](size_t stratum, size_t p_n, BankProbeSample& out) -> bool {
+        if (pa_pool.size() < kNumStrata) {
+            for (int r = 0; r < 2; ++r) {
+                if (probe_single_base_for_bank_count(
+                        physical_ranges, samebank_threshold, validate_sets, validation_tolerance,
+                        p_n, 4, p_n, out)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        const size_t lo = (stratum * pa_pool.size()) / kNumStrata;
+        const size_t hi = ((stratum + 1) * pa_pool.size()) / kNumStrata;
+        const size_t mid = lo + (hi - lo) / 2;
+        const int offsets[3] = {0, 1, -1};
+        for (int oi = 0; oi < 3; ++oi) {
+            const long idx = (long)mid + offsets[oi];
+            if (idx < (long)lo || idx >= (long)hi) continue;
+            if (probe_single_base_for_bank_count(
+                    physical_ranges, samebank_threshold, validate_sets, validation_tolerance,
+                    p_n, 4, p_n, out,
+                    pa_pool[(size_t)idx].first, pa_pool[(size_t)idx].second)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Stage 2: 6 symmetric PA-stratified fixed-N probes (~64 hits each).
+    static const size_t stage2_strata[6] = {0, 2, 4, 7, 9, 11};
+    static const size_t stage3_strata[6] = {1, 3, 5, 6, 8, 10};
+    std::vector<BankProbeSample> samples;
+    for (size_t i = 0; i < 6; ++i) {
+        BankProbeSample s;
+        if (probe_stratum(stage2_strata[i], probe_n, s)) {
+            samples.push_back(s);
+        }
+    }
+
+    if (samples.empty()) {
+        samples.push_back(sizing);
+        return estimate_banks_from_probes(samples);
+    }
+
+    BankCountEstimate est = estimate_banks_from_probes(samples);
+
+    // Stage 3: complete all 12 PA strata if estimate fell in an ambiguous snapping
+    // zone, showed heterogeneous per-base bank densities, or triggered a single-probe
+    // outlier drop (which on 6 probes could actually be a minority physical region).
+    if (!est.snapped || est.asymmetric || est.dropped_outlier) {
+        // If a sparser region was observed, raise Stage 3 probe_n (up to max_probe_n)
+        // so minority-region probes get enough hits for low variance.
+        size_t s3_probe_n = probe_n;
+        double max_bi = 0.0;
+        for (size_t i = 0; i < samples.size(); ++i) {
+            const double bi = double(samples[i].measured + 1) / double(samples[i].hits + 1);
+            if (bi > max_bi) max_bi = bi;
+        }
+        if (max_bi > 0.0) {
+            const size_t want_n = static_cast<size_t>(std::ceil(max_bi * 48.0));
+            s3_probe_n = std::max(probe_n, std::min(want_n, max_probe_n));
+        }
+        for (size_t i = 0; i < 6; ++i) {
+            BankProbeSample s;
+            if (probe_stratum(stage3_strata[i], s3_probe_n, s)) {
+                samples.push_back(s);
+            }
+        }
+        est = estimate_banks_from_probes(samples);
+    }
+
+    return est;
+}
+
 void usage()
 {
     printf("Usage: measure [options]\n");
@@ -2492,17 +2846,23 @@ void usage()
     printf("  -b <start_bit>      Starting bit for function search (default: 5)\n");
     printf("  -e <end_bit>        Ending bit for function search (default: 40)\n");
     printf("  -c <cpu_affinity>   CPU core to bind to (default: 0)\n");
-    printf("  -g <mapping_size>   Size of memory mapping in GB (default: 1GB)\n");
-    printf("  -m <mapping_size>   Size of memory mapping in MB (default: 1024)\n");
+    const size_t def_map_mb = auto_mapping_size_bytes() / (1024ULL * 1024ULL);
+    printf("  -g <mapping_size>   Size of memory mapping in GB (default: auto, %.2f GB / %zu MB on this host)\n",
+           double(def_map_mb) / 1024.0, def_map_mb);
+    printf("  -m <mapping_size>   Size of memory mapping in MB (default: auto, %zu MB on this host)\n",
+           def_map_mb);
     printf("  -r <scale_factor>   Scale factor for timing results (default: 1)\n");
 #if defined(__aarch64__)
-    printf("  -i <num_reads_outer> Number of outer loop reads for timing (default: 5)\n");
-    printf("  -j <num_reads_inner> Number of inner loop reads for timing (default: 10)\n");
+    const TimingLoopConfig def_loops = arm64_auto_timing_loops(read_arm64_cntfrq());
+    printf("  -i <num_reads_outer> Number of outer loop reads for timing (default: auto, %zu on this CPU)\n",
+           def_loops.outer);
+    printf("  -j <num_reads_inner> Number of inner loop reads for timing (default: auto, %zu on this CPU)\n",
+           def_loops.inner);
 #else
     printf("  -i <num_reads_outer> Number of outer loop reads for timing (default: 10)\n");
     printf("  -j <num_reads_inner> Number of inner loop reads for timing (default: 1, use higher for ARM64)\n");
 #endif
-    printf("  -k <target_samples> Target number of addresses to sample per set (default: 125)\n");
+    printf("  -k <target_samples> Target number of addresses to sample per set (default: 50)\n");
     printf("  -s <expected_sets>  Expected number of sets to find (default: auto-detect, fallback 16)\n");
     printf("  -q <quit_sets>      Quit early after finding this many sets (default: -1, meaning find all expected sets)\n");
     printf("  -t <samebank_threshold> Threshold in cycles to separate same-bank from different-bank timings (default: auto-detect)\n");
@@ -2510,7 +2870,7 @@ void usage()
     printf("  -v <verbosity>      Verbosity level (0=silent, higher=more verbose, default: 1)\n");
     printf("  -f <output_file>    Output file to save discovered bank functions (default `map.txt`)\n");
     printf("  -n <max_noise_pct>  Max %% of timing outlier addresses to tolerate on fallback (0=strict, default: 1.0)\n");
-    printf("  -A                  Automatically discover range/bit-selected mapping regions\n");
+    printf("  -A                  Prioritize strict asymmetric region discovery before outlier fallback (auto-enabled on global solve failure)\n");
     printf("  -R <start:end>      Restrict to an inclusive physical range (repeatable, hex or decimal)\n");
     printf("  -I <file|dir>       Solve saved same-bank set files or a directory of set*.txt without measuring (repeatable; accepts trailing files/globs)\n");
     printf("  -L                  Disable same-L1D-set filtering\n");
@@ -2523,10 +2883,12 @@ void usage()
 
 // ----------------------------------------------
 int main(int argc, char *argv[]) {
+    const double t_main_start = monotonic_seconds();
+    RunTimings run_timings;
     size_t tries, t;
     std::set <addrpair> addr_pool;
     std::map<int, std::list<addrpair> > timing;
-    size_t hist[MAX_HIST_SIZE];
+    std::vector<size_t> hist(MAX_HIST_SIZE, 0);
     int c;
 #if defined(__aarch64__)
     int samebank_threshold = 0; // 0: use gap search (default), >0: use this value as threshold, -2: use k-means clustering
@@ -2534,7 +2896,7 @@ int main(int argc, char *argv[]) {
     int samebank_threshold = -2; // k-means clustering works better on x86
 #endif
     int cpu_affinity = -1;
-    int target_n = 125; // target number of addresses per set
+    int target_n = 50; // target number of addresses per set
     int quit_sets = -1; // number of sets to quit early
     int validation_tolerance = -1; // -1: auto (2% of threshold, min 1), >=0: cycles below threshold
     bool validate_sets = true;
@@ -2542,6 +2904,9 @@ int main(int argc, char *argv[]) {
     bool detect_hierarchy = true;
     bool detect_memory_only = false;
     bool user_specified_sets = false;
+    bool user_specified_outer = false;
+    bool user_specified_inner = false;
+    bool user_specified_mapping_size = false;
     bool automatic_regions = false;
     std::vector<drama::Region> physical_ranges;
     std::vector<std::string> input_sets;
@@ -2565,20 +2930,38 @@ int main(int argc, char *argv[]) {
         case 'c':
             cpu_affinity = atoi(optarg);
             break;
-        case 'g':
-            mapping_size = atol(optarg) * 1024 * 1024 * 1024;
+        case 'g': {
+            char *end = nullptr;
+            long val = strtol(optarg, &end, 10);
+            if (!optarg[0] || (end && *end != '\0') || val <= 0) {
+                fprintf(stderr, "Invalid -g mapping size (GB): %s\n", optarg);
+                return 1;
+            }
+            mapping_size = static_cast<size_t>(val) * 1024ULL * 1024ULL * 1024ULL;
+            user_specified_mapping_size = true;
             break;
-        case 'm':
-            mapping_size = atol(optarg) * 1024 * 1024;
+        }
+        case 'm': {
+            char *end = nullptr;
+            long val = strtol(optarg, &end, 10);
+            if (!optarg[0] || (end && *end != '\0') || val <= 0) {
+                fprintf(stderr, "Invalid -m mapping size (MB): %s\n", optarg);
+                return 1;
+            }
+            mapping_size = static_cast<size_t>(val) * 1024ULL * 1024ULL;
+            user_specified_mapping_size = true;
             break;
+        }
         case 'r':
             g_scale_factor = atoi(optarg);
             break;
         case 'i':
             num_reads_outer = atol(optarg);
+            user_specified_outer = true;
             break;
         case 'j':
             num_reads_inner = atol(optarg);
+            user_specified_inner = true;
             break;
         case 'k':
             target_n = atoi(optarg);
@@ -2667,6 +3050,17 @@ int main(int argc, char *argv[]) {
         }
     }
 
+#if defined(__aarch64__)
+    const uint64_t cntfrq_hz = read_arm64_cntfrq();
+    const TimingLoopConfig auto_loops = arm64_auto_timing_loops(cntfrq_hz);
+    if (!user_specified_outer) num_reads_outer = auto_loops.outer;
+    if (!user_specified_inner) num_reads_inner = auto_loops.inner;
+#endif
+
+    if (!user_specified_mapping_size && input_sets.empty() && !detect_memory_only) {
+        mapping_size = auto_mapping_size_bytes();
+    }
+
     if (optind != argc || g_start_bit < 0 || g_end_bit > 63 || g_start_bit > g_end_bit ||
         expected_sets < 2 || expected_sets > 1048576 || target_n < 8 || g_scale_factor <= 0 ||
         num_reads_outer == 0 || num_reads_inner == 0 ||
@@ -2694,7 +3088,13 @@ int main(int argc, char *argv[]) {
     }
 
     if (!input_sets.empty()) {
-        try { return solve_mapping(read_sets(input_sets), physical_ranges, automatic_regions); }
+        try {
+            const int res = solve_mapping(read_sets(input_sets), physical_ranges, automatic_regions,
+                                          nullptr, false, &run_timings);
+            run_timings.total_s = monotonic_seconds() - t_main_start;
+            print_timing_breakdown(run_timings);
+            return res;
+        }
         catch (const std::exception& error) {
             fprintf(stderr, "Cannot load saved sets: %s\n", error.what());
             return 1;
@@ -2702,10 +3102,24 @@ int main(int argc, char *argv[]) {
     }
 
     printf("Detected CPU: %s\n", getCPUModel());
+    bool need_pilot_bank_count = false;
+    bool used_pilot_bank_count = false;
+    bool allow_unequal_set_sizes = automatic_regions || !physical_ranges.empty();
     {
         const drama::SystemMemoryInfo mem_info = drama::detect_system_memory();
         if (!mem_info.devices.empty()) {
             printf("Detected memory: %s\n", drama::format_memory_summary(mem_info).c_str());
+            if (mem_info.devices.size() > 1) {
+                const auto& ref = mem_info.devices.front();
+                for (size_t di = 1; di < mem_info.devices.size(); ++di) {
+                    const auto& dev = mem_info.devices[di];
+                    if (dev.size_mib != ref.size_mib || dev.ranks != ref.ranks ||
+                        dev.expected_banks != ref.expected_banks) {
+                        allow_unequal_set_sizes = true;
+                        break;
+                    }
+                }
+            }
         }
         for (size_t wi = 0; wi < mem_info.warnings.size(); ++wi) {
             logWarning("%s\n", mem_info.warnings[wi].c_str());
@@ -2715,8 +3129,7 @@ int main(int argc, char *argv[]) {
                 if (mem_info.total_banks >= 2 && mem_info.total_banks <= 1048576) {
                     expected_sets = mem_info.total_banks;
                 } else {
-                    logWarning("Could not auto-detect expected bank count; falling back to default %zu sets (override with -s)\n",
-                               expected_sets);
+                    need_pilot_bank_count = true;
                 }
             } else if (mem_info.total_banks > 0 && expected_sets != mem_info.total_banks) {
                 logInfo("Using user-specified -s %zu (auto-detected %zu expected banks)\n",
@@ -2727,11 +3140,21 @@ int main(int argc, char *argv[]) {
 
     srand(time(NULL));
     g_page_size = sysconf(_SC_PAGESIZE);
+    const double t_setup_start = monotonic_seconds();
     initPagemap();
-    setupMapping();
+    setupMapping(!user_specified_mapping_size);
+    run_timings.setup_s = monotonic_seconds() - t_setup_start;
 
-    logInfo("Mapping has %zu MB\n", mapping_size / 1024 / 1024);
+    printf("Mapping size: %zu MB (%.2f GB%s)\n",
+           mapping_size / (size_t(1024) * 1024),
+           double(mapping_size) / (1024.0 * 1024.0 * 1024.0),
+           user_specified_mapping_size ? "" : ", auto");
 
+#if defined(__aarch64__)
+    logInfo("Timer frequency (cntfrq_el0): %.2f MHz -> timing loops: %zu x %zu%s\n",
+            cntfrq_hz / 1e6, num_reads_outer, num_reads_inner,
+            (!user_specified_outer && !user_specified_inner) ? " (auto)" : "");
+#endif
     logDebug("Number of reads: %lu x %lu\n", num_reads_outer, num_reads_inner);
     logDebug("Expected sets: %lu\n", expected_sets);
 
@@ -2778,12 +3201,14 @@ int main(int argc, char *argv[]) {
             munmap(mapping, mapping_size);
             return 1;
         }
+        const double t_hier_start = monotonic_seconds();
         drama::BankSets pbanks;
         std::vector<std::vector<addrpair>> plive;
         collect_live_banks_from_mapping(loaded, pbanks, plive);
         logInfo("Loaded %zu banks from %s across %zu MB mapping\n",
                 pbanks.size(), probe_map_file.c_str(), mapping_size / 1024 / 1024);
         const auto hier_results = run_hierarchy_recovery(pbanks, plive, loaded);
+        run_timings.hier_s = monotonic_seconds() - t_hier_start;
         report_hierarchy_results(hier_results);
         bool sectioned = loaded.size() > 1;
         for (const auto& reg : loaded)
@@ -2791,8 +3216,30 @@ int main(int argc, char *argv[]) {
                 reg.interleave.enabled() || !reg.selectors.empty())
                 sectioned = true;
         drama::write_map(std::cout, loaded, sectioned);
+        run_timings.total_s = monotonic_seconds() - t_main_start;
+        print_timing_breakdown(run_timings);
         munmap(mapping, mapping_size);
         return 0;
+    }
+
+    if (need_pilot_bank_count) {
+        logInfo("%s\n", "Hardware metadata unavailable; probing DRAM timing to estimate expected bank count...");
+        const double t_pilot_start = monotonic_seconds();
+        const BankCountEstimate pilot = estimate_bank_count_by_timing(
+            physical_ranges, samebank_threshold, validate_sets, validation_tolerance);
+        run_timings.pilot_s = monotonic_seconds() - t_pilot_start;
+        if (pilot.estimated_banks >= 2 && pilot.estimated_banks <= 1048576) {
+            expected_sets = pilot.estimated_banks;
+            used_pilot_bank_count = true;
+            if (pilot.asymmetric) allow_unequal_set_sizes = true;
+            printf("Estimated memory banks (timing probe): %zu (raw %.1f across %zu probes%s)\n",
+                   expected_sets, pilot.raw_estimate, pilot.used_samples,
+                   pilot.asymmetric ? ", asymmetric" : "");
+        } else {
+            logWarning("Could not auto-detect expected bank count via metadata or timing probe; "
+                       "falling back to default %zu sets (override with -s)\n",
+                       expected_sets);
+        }
     }
 
     pointer first, second;
@@ -2801,8 +3248,11 @@ int main(int argc, char *argv[]) {
 
     int found_sets = 0;
     int found_siblings = 0;
+    bool exhausted_banks = false;
 
     tries = expected_sets * target_n; // #of address samples to try.
+
+    const double t_probe_start = monotonic_seconds();
 
     // build address pool
     if (mapping_size / (1ULL << g_start_bit) < tries) {
@@ -2841,8 +3291,11 @@ int main(int argc, char *argv[]) {
         failed = 0;
         int dup_skips = 0;
     search_set:
-        for (size_t i = 0; i < MAX_HIST_SIZE; ++i) hist[i] = 0;
-        if (addr_pool.empty()) break;
+        std::fill(hist.begin(), hist.end(), 0);
+        if (addr_pool.empty()) {
+            if (failed == 0) exhausted_banks = true;
+            break;
+        }
         if (failed >= 10) {
             logWarning("%s\n", "Couldn't find set after 10 tries, giving up, sorry!");
             break;
@@ -2922,6 +3375,7 @@ int main(int argc, char *argv[]) {
                     addr_pool.erase(ait);
                     if (++dup_skips >= 200) {
                         logWarning("%s\n", "Too many duplicate base addresses skipped, giving up!");
+                        exhausted_banks = true;
                         break;
                     }
                     goto search_set;
@@ -2977,15 +3431,31 @@ int main(int argc, char *argv[]) {
         int min = MAX_HIST_SIZE;
         int max = 0;
         int max_v = 0;
+        int mode_bin = 0;
+        size_t overflow_count = 0;
         for (hit = timing.begin(); hit != timing.end(); hit++) {
-	        assert(hit->first < MAX_HIST_SIZE);
+            if (hit->first < 0 || hit->first >= MAX_HIST_SIZE) {
+                overflow_count += hit->second.size();
+                continue;
+            }
             hist[hit->first] = hit->second.size();
             if (hit->first > max)
                 max = hit->first;
             if (hit->first < min)
                 min = hit->first;
-            if (hit->second.size() > max_v)
+            if (hit->second.size() > max_v) {
                 max_v = hit->second.size();
+                mode_bin = hit->first;
+            }
+        }
+        if (overflow_count > 0) {
+            logWarning("%zu timing sample(s) exceeded MAX_HIST_SIZE (%d) and were ignored; "
+                       "consider increasing -r <scale_factor>\n",
+                       overflow_count, MAX_HIST_SIZE);
+        }
+        if (min > max) {
+            logWarning("%s\n", "All timing samples exceeded MAX_HIST_SIZE; increase -r <scale_factor>");
+            goto search_set;
         }
         logDebug("Timing histogram: min: %d max: %d max_v: %d\n", min, max, max_v);
 
@@ -3011,13 +3481,16 @@ int main(int argc, char *argv[]) {
         if (samebank_threshold > 0) {
             found = samebank_threshold;
         } else if (samebank_threshold == -2) {
-            const KMeansThreshold km = find_kmeans_threshold(hist, min, max);
+            const KMeansThreshold km = find_kmeans_threshold(hist.data(), min, max);
             found = km.threshold;
             logDebug("K-means clustering found threshold at %d (cluster1: %.2f, cluster2: %.2f, iterations: %d)\n",
                         found, km.cluster1, km.cluster2, km.iterations);
         } else {
-            // find a gap of at least 5 empty bins, starting from the right (high cycle counts)
-            for (int i = max; i >= min; i--) {
+            // find a gap of at least 5 empty bins, starting from the right (high cycle counts).
+            // Stop above the histogram mode when multiple banks remain so a sparse left-tail
+            // outlier below the main different-bank peak cannot produce a bogus threshold.
+            const int gap_min = (expected_sets > (size_t)found_sets + 2) ? (mode_bin + 1) : min;
+            for (int i = max; i >= gap_min; i--) {
                 if (hist[i] <= 1)
                     empty++;
                 else
@@ -3050,12 +3523,14 @@ int main(int argc, char *argv[]) {
             found, new_set.size(), tries/expected_sets, addr_pool.size());
 
         if (new_set.size() < 8 ||
-            (!automatic_regions && physical_ranges.empty() &&
+            (!allow_unequal_set_sizes &&
              new_set.size() <= tries / expected_sets * 0.1)) {
             logWarning("Set must be wrong, contains too few addresses (%lu). Try again...\n", new_set.size());
             goto search_set;
         }
-        if (!automatic_regions && physical_ranges.empty() && new_set.size() > tries / expected_sets * 2) {
+        if ((!allow_unequal_set_sizes && new_set.size() > tries / expected_sets * 2) ||
+            (expected_sets > (size_t)found_sets + 2 && addr_pool.size() > 32 &&
+             new_set.size() * 3 > addr_pool.size() * 2)) {
 	        logWarning("Set must be wrong, contains too many addresses (expected: %lu/found: %ld). Try again...\n", tries / expected_sets, new_set.size());
             goto search_set;
         }
@@ -3112,6 +3587,7 @@ int main(int argc, char *argv[]) {
             break;
         }
     }
+    run_timings.probe_s = monotonic_seconds() - t_probe_start;
     printf("Done measuring. found_sets: %d found_siblings: %d\n",
              found_sets, found_siblings);
 
@@ -3132,11 +3608,18 @@ int main(int argc, char *argv[]) {
     }
 
     if (quit_sets <= 0 && size_t(found_sets) != expected_sets) {
-        fprintf(stderr, "Did not find all expected banks; increase sampling coverage or check "
-                        "-s and the timing threshold. The map will not be replaced.\n");
-        munmap(mapping, mapping_size);
-        close(g_pagemap_fd);
-        return 1;
+        if (used_pilot_bank_count && exhausted_banks && found_sets >= 4) {
+            logWarning("Exhausted all %d reachable banks in mapping (pilot estimate was %zu); "
+                       "proceeding to mapping recovery.\n", found_sets, expected_sets);
+        } else {
+            fprintf(stderr, "Did not find all expected banks; increase sampling coverage or check "
+                            "-s and the timing threshold. The map will not be replaced.\n");
+            run_timings.total_s = monotonic_seconds() - t_main_start;
+            print_timing_breakdown(run_timings);
+            munmap(mapping, mapping_size);
+            close(g_pagemap_fd);
+            return 1;
+        }
     }
 
     drama::BankSets banks;
@@ -3146,7 +3629,9 @@ int main(int argc, char *argv[]) {
         banks.push_back(std::move(bank));
     }
     const int result = solve_mapping(banks, physical_ranges, automatic_regions,
-                                     &sets, detect_hierarchy);
+                                     &sets, detect_hierarchy, &run_timings);
+    run_timings.total_s = monotonic_seconds() - t_main_start;
+    print_timing_breakdown(run_timings);
     munmap(mapping, mapping_size);
     close(g_pagemap_fd);
     return result;

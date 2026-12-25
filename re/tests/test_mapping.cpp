@@ -514,6 +514,61 @@ int main() {
         assert(median_threshold({355, 360, 358, 410, 356}) == 358);
         assert(median_threshold({}) == 0);
 
+        // 8b. AArch64 cntfrq_el0-based timing loop auto-tuning across timer tiers.
+        {
+            const TimingLoopConfig c0 = arm64_auto_timing_loops(0);
+            assert(c0.outer == 3 && c0.inner == 20);
+            const TimingLoopConfig c19 = arm64_auto_timing_loops(19200000ULL);
+            assert(c19.outer == 3 && c19.inner == 20);
+            const TimingLoopConfig c24 = arm64_auto_timing_loops(24000000ULL);
+            assert(c24.outer == 3 && c24.inner == 20);
+            const TimingLoopConfig c31 = arm64_auto_timing_loops(31250000ULL);
+            assert(c31.outer == 3 && c31.inner == 20);
+            const TimingLoopConfig c54 = arm64_auto_timing_loops(54000000ULL);
+            assert(c54.outer == 4 && c54.inner == 12);
+            const TimingLoopConfig c100 = arm64_auto_timing_loops(100000000ULL);
+            assert(c100.outer == 6 && c100.inner == 5);
+            const TimingLoopConfig c300 = arm64_auto_timing_loops(300000000ULL);
+            assert(c300.outer == 7 && c300.inner == 3);
+            const TimingLoopConfig c1g = arm64_auto_timing_loops(1000000000ULL);
+            assert(c1g.outer == 8 && c1g.inner == 2);
+        }
+
+        // 8c. Auto mapping size calculation and /proc/meminfo parser.
+        {
+            const uint64_t kMiB = 1024ULL * 1024ULL;
+            const uint64_t kGiB = 1024ULL * kMiB;
+
+            // Parser prefers MemAvailable, falls back to MemFree + Buffers + Cached.
+            assert(parse_meminfo_available_bytes(
+                       "MemTotal:       16000000 kB\n"
+                       "MemFree:         2000000 kB\n"
+                       "MemAvailable:   14000000 kB\n"
+                       "Buffers:          100000 kB\n"
+                       "Cached:          5000000 kB\n") == 14000000ULL * 1024ULL);
+            assert(parse_meminfo_available_bytes(
+                       "MemTotal:        8000000 kB\n"
+                       "MemFree:         1000000 kB\n"
+                       "Buffers:          500000 kB\n"
+                       "Cached:          2500000 kB\n") == 4000000ULL * 1024ULL);
+            assert(parse_meminfo_available_bytes("") == 0);
+
+            // Auto-sizing across small boards, 8-64 GiB systems, huge servers, and HugeTLB pools.
+            assert(compute_auto_mapping_size(0) == 1ULL * kGiB);
+            assert(compute_auto_mapping_size(350ULL * kMiB) == 256ULL * kMiB);       // RPi Zero 2 (~512M)
+            assert(compute_auto_mapping_size(6553ULL * kMiB) == 4864ULL * kMiB);     // 6.4 GiB avail (Orin Nano)
+            assert(compute_auto_mapping_size(7577ULL * kMiB) == 5632ULL * kMiB);     // 7.4 GiB avail (RPi 5)
+            assert(compute_auto_mapping_size(14ULL * kGiB) == 10ULL * kGiB);         // 14 GiB avail (16 GiB Ryzen 5 5500)
+            assert(compute_auto_mapping_size(27ULL * kGiB) == 20ULL * kGiB);         // 27 GiB avail (32 GiB Orin AGX)
+            assert(compute_auto_mapping_size(45ULL * kGiB) == 33ULL * kGiB);         // 45 GiB avail (48 GiB Core i5-6500)
+            assert(compute_auto_mapping_size(57ULL * kGiB) == 42ULL * kGiB);         // 57 GiB avail (64 GiB Orin AGX)
+            assert(compute_auto_mapping_size(60ULL * kGiB) == 45ULL * kGiB);         // 60 GiB avail (64 GiB Core i7-11700KF)
+            assert(compute_auto_mapping_size(512ULL * kGiB) == 128ULL * kGiB);       // cap at 128 GiB
+            // Pre-allocated HugeTLB pool overrides smaller RAM target when larger.
+            assert(compute_auto_mapping_size(4ULL * kGiB, 10ULL * kGiB) == 10ULL * kGiB);
+            assert(compute_auto_mapping_size(40ULL * kGiB, 2ULL * kGiB) == 30ULL * kGiB);
+        }
+
         // 9. Quantized timer histograms (e.g. AMD Zen 3 36-cycle RDTSC ticks):
         //    adjacent ticks 324 and 360 have 35 empty bins between them (0 missing ticks),
         //    which must NOT be mistaken for a valley before the true 360..468 gap.
@@ -3185,6 +3240,150 @@ int main() {
             assert(info_hex.memory_type == MemoryType::DDR3 && info_hex.devices.size() == 1);
             assert(info_hex.devices[0].ranks == 2 && info_hex.devices[0].device_width == 8);
             assert(info_hex.total_banks == 16 && info_hex.exact);
+        }
+    }
+
+    // Timing-based pilot bank-count estimation tests (find_gap_threshold,
+    // snap_bank_count, estimate_banks_from_probes).
+    {
+        // 1. Valley-centered gap threshold on Orin-Nano and TX2-like histograms:
+        //    must place th at the midpoint of the empty valley (not flush on the
+        //    peak's left edge), trim stray right-tail interrupt spikes, and keep
+        //    sparse minority-rank peaks unclipped.
+        {
+            std::vector<size_t> hist(600, 0);
+            for (int b = 250; b <= 263; ++b) hist[b] = 400;
+            hist[267] = 4; hist[268] = 32; hist[269] = 48; hist[270] = 42; hist[271] = 19;
+            hist[289] = 7; hist[290] = 27; hist[291] = 12; hist[292] = 5;
+            assert(find_gap_threshold(hist.data(), 250, 292) == 280);
+
+            // Single stray interrupt spike far to the right must be trimmed, not mask the bank peak.
+            hist[512] = 1;
+            assert(find_gap_threshold(hist.data(), 250, 512) == 280);
+
+            // TX2 sparse minority-rank peak (10 hits at 183..187, bulk 153..160):
+            // valley [161..182] -> midpoint 172 (captures all 10 hits without clipping 183..185).
+            std::vector<size_t> tx2_sparse(300, 0);
+            for (int b = 153; b <= 160; ++b) tx2_sparse[b] = 280;
+            tx2_sparse[183] = 1; tx2_sparse[184] = 2; tx2_sparse[185] = 4;
+            tx2_sparse[186] = 2; tx2_sparse[187] = 1;
+            assert(find_gap_threshold(tx2_sparse.data(), 153, 187) == 172);
+
+            // Too-sparse Orin peak ([1,1,1,1] at 289..292) still centers in [272..288],
+            // never dropping down into the same-BG lobe (267..271).
+            std::vector<size_t> sparse(400, 0);
+            for (int b = 250; b <= 260; ++b) sparse[b] = 40;
+            sparse[268] = 5; sparse[269] = 6; sparse[270] = 4;
+            sparse[289] = 1; sparse[290] = 1; sparse[291] = 1; sparse[292] = 1;
+            const int sth = find_gap_threshold(sparse.data(), 250, 292);
+            assert(sth > 271 && sth <= 289);
+        }
+
+        // 2. Canonical snapping tiers (2^k, 3*2^k; 5*2^k only when allow_five is true)
+        //    and ambiguous midpoint detection.
+        {
+            bool snapped = false;
+            assert(snap_bank_count(122.0, &snapped) == 128 && snapped);
+            assert(snap_bank_count(135.0, &snapped) == 128 && snapped);
+            assert(snap_bank_count(248.0, &snapped) == 256 && snapped);
+            assert(snap_bank_count(62.5, &snapped) == 64 && snapped);
+            assert(snap_bank_count(93.0, &snapped) == 96 && snapped);
+            assert(snap_bank_count(47.0, &snapped) == 48 && snapped);
+            assert(snap_bank_count(24.8, &snapped) == 24 && snapped);
+            assert(snap_bank_count(161.0, &snapped, true) == 160 && snapped);
+            // Midpoint between 96 and 128 (~109) stays unsnapped so Stage 3 refines it.
+            assert(snap_bank_count(109.0, &snapped) == 108 && !snapped);
+            // Symmetric mode must NOT snap 79.7->80 or 625->640 (5*2^k).
+            assert(snap_bank_count(79.7, &snapped, false) == 80 && !snapped);
+            assert(snap_bank_count(600.0, &snapped, false) == 600 && !snapped);
+            assert(snap_bank_count(625.0, &snapped, false) == 624 && !snapped);
+        }
+
+        // 3. Uniform systems (Orin Nano 128, AGX Orin 256, 3-ch 48, 16-bank).
+        {
+            const std::vector<BankProbeSample> orin = {
+                {8192, 62}, {8192, 66}, {8192, 60}, {8192, 68}, {8192, 63}, {8192, 65}
+            };
+            const auto est = estimate_banks_from_probes(orin);
+            assert(est.estimated_banks == 128 && est.snapped && !est.asymmetric &&
+                   !est.dropped_outlier && est.used_samples == 6);
+
+            const std::vector<BankProbeSample> agx = {
+                {16384, 65}, {16384, 61}, {16384, 67}, {16384, 63}, {16384, 64}, {16384, 62}
+            };
+            const auto est_agx = estimate_banks_from_probes(agx);
+            assert(est_agx.estimated_banks == 256 && est_agx.snapped && !est_agx.asymmetric);
+
+            const std::vector<BankProbeSample> three_ch = {
+                {4096, 86}, {4096, 83}, {4096, 88}, {4096, 84}, {4096, 85}, {4096, 87}
+            };
+            const auto est_48 = estimate_banks_from_probes(three_ch);
+            assert(est_48.estimated_banks == 48 && est_48.snapped && !est_48.asymmetric);
+        }
+
+        // 4. Single outlier probe (e.g. merged same-BG on 1 of 6 bases) is dropped via LOO chi2
+        //    and flags dropped_outlier so live Stage 3 can confirm glitch vs minority region.
+        {
+            const std::vector<BankProbeSample> with_glitch = {
+                {8192, 63}, {8192, 65}, {8192, 62}, {8192, 256}, {8192, 66}, {8192, 64}
+            };
+            const auto est = estimate_banks_from_probes(with_glitch);
+            assert(est.estimated_banks == 128 && est.snapped && !est.asymmetric &&
+                   est.dropped_outlier && est.used_samples == 5);
+        }
+
+        // 5. Asymmetric 24-bank (16 banks @ 1/32 + 8 banks @ 1/16), 160-bank
+        //    (128 banks @ 1/256 + 32 banks @ 1/64), and unequal 2-region 512-bank
+        //    (37/63 split across 12 PA strata -> 4 @ ~696 + 8 @ ~405, and 25/75 -> 3 @ ~1024 + 9 @ ~341).
+        {
+            const std::vector<BankProbeSample> asym24 = {
+                {2048, 64}, {2048, 128}, {2048, 63}, {2048, 127},
+                {2048, 65}, {2048, 129}, {2048, 64}, {2048, 128}
+            };
+            const auto est24 = estimate_banks_from_probes(asym24);
+            assert(est24.asymmetric && est24.estimated_banks == 24 && est24.snapped);
+
+            const std::vector<BankProbeSample> asym160 = {
+                {8192, 32}, {8192, 128}, {8192, 31}, {8192, 127},
+                {8192, 33}, {8192, 129}, {8192, 32}, {8192, 128}
+            };
+            const auto est160 = estimate_banks_from_probes(asym160);
+            assert(est160.asymmetric && est160.estimated_banks == 160 && est160.snapped);
+
+            // Unequal 2-region 512-bank (37/63 split across 12 PA strata: 4 in R0, 8 in R1).
+            const std::vector<BankProbeSample> agx_37_63 = {
+                {32768, 47}, {32768, 46}, {32768, 48}, {32768, 47},
+                {32768, 81}, {32768, 80}, {32768, 82}, {32768, 79},
+                {32768, 81}, {32768, 80}, {32768, 82}, {32768, 81}
+            };
+            const auto est512_a = estimate_banks_from_probes(agx_37_63);
+            assert(est512_a.asymmetric && est512_a.estimated_banks == 512 && est512_a.snapped);
+
+            // Unequal 2-region 512-bank (25/75 split across 12 PA strata: 3 in R0, 9 in R1).
+            const std::vector<BankProbeSample> agx_25_75 = {
+                {32768, 32}, {32768, 31}, {32768, 33},
+                {32768, 96}, {32768, 95}, {32768, 97}, {32768, 94}, {32768, 96},
+                {32768, 95}, {32768, 97}, {32768, 96}, {32768, 95}
+            };
+            const auto est512_b = estimate_banks_from_probes(agx_25_75);
+            assert(est512_b.asymmetric && est512_b.estimated_banks == 512 && est512_b.snapped);
+
+            // Single low-hit-rate minority-rank probe (e.g. 92/8 split on 64-bank TX2
+            // across 12 PA strata: 11 in R0 @ ~66/2300, 1 in R1 @ ~6/2300) must NOT be
+            // dropped by LOO; keeping it yields ~64 instead of collapsing to ~35.
+            const std::vector<BankProbeSample> tx2_92_8 = {
+                {2300, 66}, {2300, 65}, {2300, 67}, {2300, 66}, {2300, 64}, {2300, 68},
+                {2300, 65}, {2300, 67}, {2300, 66}, {2300, 65}, {2300, 67}, {2300, 6}
+            };
+            const auto est_tx2_92_8 = estimate_banks_from_probes(tx2_92_8);
+            assert(est_tx2_92_8.asymmetric && !est_tx2_92_8.dropped_outlier &&
+                   est_tx2_92_8.estimated_banks == 64 && est_tx2_92_8.snapped);
+        }
+
+        // 6. Empty / invalid probe samples fail cleanly with 0.
+        {
+            assert(estimate_banks_from_probes({}).estimated_banks == 0);
+            assert(estimate_banks_from_probes({{1000, 0}, {1000, 600}}).estimated_banks == 0);
         }
     }
 

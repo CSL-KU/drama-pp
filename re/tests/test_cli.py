@@ -40,7 +40,10 @@ class CliTests(unittest.TestCase):
                 path.write_text("# synthetic same-bank set\n" + "\n".join(hex(a) for a in bank))
                 args += ["-I", path]
             output = directory / "map.txt"
-            self.run_cli("measure", "-A", *args, "-f", output)
+            res = self.run_cli("measure", "-A", *args, "-f", output)
+            self.assertIn("Timing breakdown:", res.stdout)
+            self.assertIn("gf2_solve=", res.stdout)
+            self.assertIn("end_to_end=", res.stdout)
             self.assertEqual(output.read_text().count("["), 2)
             colors = set()
             for bank in banks:
@@ -50,11 +53,23 @@ class CliTests(unittest.TestCase):
                 for address in bank[1:3]:
                     self.assertEqual(self.run_cli("bank_id", output, hex(address)).stdout.split()[1], color)
             original = output.read_text()
-            failure = self.run_cli("measure", *args, "-f", output, ok=False)
+            # Without -A, global single-region solving fails and automatically falls back to asymmetric discovery.
+            output_auto = directory / "map_auto.txt"
+            auto_res = self.run_cli("measure", *args, "-f", output_auto)
+            self.assertIn("recovered asymmetric mapping", auto_res.stderr)
+            self.assertEqual(output_auto.read_text().count("["), 2)
+            auto_colors = set()
+            for bank in banks:
+                color = self.run_cli("bank_id", output_auto, hex(bank[0])).stdout.split()[1]
+                self.assertNotIn(color, auto_colors)
+                auto_colors.add(color)
+                for address in bank[1:3]:
+                    self.assertEqual(self.run_cli("bank_id", output_auto, hex(address)).stdout.split()[1], color)
+            # Supplying the same timing set twice is a label collision and preserves the existing map.
+            failure = self.run_cli("measure", *args, "-I", directory / "set0.txt", "-f", output, ok=False)
             self.assertIn("bank fragments", failure.stderr)
             self.assertIn("same-bank equations", failure.stderr)
             self.assertEqual(output.read_text(), original)  # Failed recovery preserves the map.
-            # Supplying the same timing set twice is a label collision.
             self.run_cli("measure", "-A", *args, "-I", directory / "set0.txt", "-f", output, ok=False)
             self.assertEqual(output.read_text(), original)
 
@@ -92,6 +107,12 @@ class CliTests(unittest.TestCase):
             self.run_cli("measure", "-G", ok=False)
             self.run_cli("measure", "-s", "0", ok=False)
             self.run_cli("measure", "-s", "1", ok=False)
+            self.run_cli("measure", "-g", "0", ok=False)
+            self.run_cli("measure", "-g", "-2", ok=False)
+            self.run_cli("measure", "-g", "abc", ok=False)
+            self.run_cli("measure", "-m", "0", ok=False)
+            self.run_cli("measure", "-m", "-16", ok=False)
+            self.assertIn("default: auto", help_out)
 
     def test_three_channel_interleave(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -173,7 +194,9 @@ class CliTests(unittest.TestCase):
                 path.write_text("\n".join(hex(a) for a in bank) + "\n")
                 args += ["-I", path]
             output = directory / "map_xor.txt"
-            self.run_cli("measure", "-A", "-n", "0", *args, "-f", output)
+            # Without -A, asymmetric hashed channels are recovered automatically on fallback.
+            res = self.run_cli("measure", "-n", "0", *args, "-f", output)
+            self.assertIn("recovered asymmetric mapping", res.stderr)
             text = output.read_text()
             self.assertIn("selector 0 7 17", text)
             self.assertIn("selector 1 7 17", text)
@@ -188,6 +211,52 @@ class CliTests(unittest.TestCase):
                         self.run_cli("bank_id", output, hex(address)).stdout.split()[1],
                         color,
                     )
+
+            # Inject 2 timing outliers (<1%): automatic asymmetric + outlier fallback succeeds without -A.
+            (directory / "set0.txt").write_text(
+                (directory / "set0.txt").read_text() + hex(banks[17][0]) + "\n"
+            )
+            (directory / "set5.txt").write_text(
+                (directory / "set5.txt").read_text() + hex(banks[2][0]) + "\n"
+            )
+            noisy_out = directory / "map_xor_noisy.txt"
+            noisy_res = self.run_cli("measure", *args, "-f", noisy_out)
+            self.assertIn("recovered asymmetric mapping", noisy_res.stderr)
+            self.assertIn("timing outliers excluded", noisy_res.stderr)
+            self.assertIn("selector 0 7 17", noisy_out.read_text())
+            self.assertIn("selector 1 7 17", noisy_out.read_text())
+
+    def test_noisy_symmetric_stays_single_region(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = pathlib.Path(directory)
+            rng = random.Random(4242)
+            masks = [
+                (1 << 14) | (1 << 18),
+                (1 << 15) | (1 << 19),
+                (1 << 16) | (1 << 20),
+                (1 << 17) | (1 << 21),
+            ]
+            banks = [[] for _ in range(16)]
+            while any(len(bank) < 40 for bank in banks):
+                address = rng.randrange(1 << 30) & ~63
+                color = 0
+                for i, mask in enumerate(masks):
+                    if bin(address & mask).count("1") & 1:
+                        color |= 1 << i
+                if len(banks[color]) < 40:
+                    banks[color].append(address)
+
+            # Inject 2 timing outliers (<1%): single-region tolerant pass must handle them without splitting.
+            banks[0].append(banks[1][0])
+            banks[3].append(banks[4][0])
+            for i, bank in enumerate(banks):
+                (directory / f"set{i}.txt").write_text("\n".join(hex(a) for a in bank) + "\n")
+
+            output = directory / "map_sym.txt"
+            res = self.run_cli("measure", "-I", directory, "-f", output)
+            self.assertIn("timing outliers excluded", res.stderr)
+            self.assertNotIn("recovered asymmetric mapping", res.stderr)
+            self.assertNotIn("[", output.read_text())
 
     def test_bank_group_id(self):
         with tempfile.TemporaryDirectory() as directory:
