@@ -53,6 +53,7 @@ struct Options {
     size_t alloc_mb = 64;
     size_t inner_prec = 0; // 0 = auto
     size_t outer = 3;
+    bool outer_explicit = false;
     size_t line_size = 0;  // 0 = auto
     int cpu = -1;          // -1 = pin to current CPU
     bool enable_l1d_filter = true; // -L disables same-L1D-set filtering
@@ -546,11 +547,32 @@ static bool split_hits_and_conflicts(const std::vector<uint64_t> &raw_vals,
     std::vector<uint64_t> v = raw_vals;
     std::sort(v.begin(), v.end());
 
-    // Trim top 1 extreme outlier if >= 16 samples so an interrupt spike can't hide the real gap.
+    // Trim extreme upper-tail OS-interrupt / refresh spikes before 1D 2-means so
+    // multiple outlier spikes cannot hijack the variance-minimizing split.
     size_t n = v.size();
     size_t n_eff = n;
-    if (n >= 16 && v[n - 1] > v[n - 2] + std::max<uint64_t>(20, (v[n - 2] - v[0]) / 2)) {
-        n_eff = n - 1;
+    const size_t min_eff = (n >= 16) ? (n - std::max<size_t>(2, n / 10)) : n;
+
+    if (n >= 16 && ref_conflict > ref_diff && ref_diff > 0) {
+        const uint64_t ref_gap = ref_conflict - ref_diff;
+        const uint64_t ref_fence = ref_conflict + std::max<uint64_t>(ref_conflict / 2, 2 * ref_gap);
+        while (n_eff > min_eff && v[n_eff - 1] > ref_fence) {
+            --n_eff;
+        }
+    }
+    if (n_eff >= 16) {
+        const uint64_t p25 = v[n_eff / 4];
+        const uint64_t p75 = v[(n_eff * 3) / 4];
+        const uint64_t spread = std::max<uint64_t>(
+            20, std::max<uint64_t>(p75 - p25, (p75 - v[0]) / 2));
+        const uint64_t fence = p75 + 2 * spread;
+        while (n_eff > min_eff && v[n_eff - 1] > fence) {
+            --n_eff;
+        }
+        while (n_eff > min_eff &&
+               v[n_eff - 1] > v[n_eff - 2] + std::max<uint64_t>(20, (v[n_eff - 2] - v[0]) / 2)) {
+            --n_eff;
+        }
     }
 
     // Check if ALL samples are low (0 conflicts inside window) using ref_conflict if known.
@@ -562,7 +584,10 @@ static bool split_hits_and_conflicts(const std::vector<uint64_t> &raw_vals,
         }
     }
 
-    // 1D 2-means (exact optimal variance-minimizing cut over all n_eff - 1 split points).
+    // 1D 2-means (exact optimal variance-minimizing cut over all valid split points).
+    // In any aligned window with >= 2 rows per bank, conflicts account for >= 50% of
+    // same-bank lines, so require the upper cluster to hold at least 1/3 of samples
+    // when n_eff >= 12 (prevents splitting off a noisy upper tail inside the conflict band).
     std::vector<double> prefix(n_eff + 1, 0.0), prefix2(n_eff + 1, 0.0);
     for (size_t i = 0; i < n_eff; ++i) {
         double x = static_cast<double>(v[i]);
@@ -570,9 +595,12 @@ static bool split_hits_and_conflicts(const std::vector<uint64_t> &raw_vals,
         prefix2[i + 1] = prefix2[i] + x * x;
     }
 
+    const size_t min_upper = (n_eff >= 12) ? (n_eff / 3) : 1;
+    const size_t max_k = (n_eff > min_upper) ? (n_eff - min_upper) : (n_eff - 1);
+
     size_t best_k = 0;
     double best_sse = 1e300;
-    for (size_t k = 1; k < n_eff; ++k) {
+    for (size_t k = 1; k <= max_k; ++k) {
         if (v[k] == v[k - 1]) continue;
         double sum1 = prefix[k], sum2 = prefix[n_eff] - prefix[k];
         double sse1 = prefix2[k] - (sum1 * sum1) / static_cast<double>(k);
@@ -590,16 +618,23 @@ static bool split_hits_and_conflicts(const std::vector<uint64_t> &raw_vals,
     double m2 = (prefix[n_eff] - prefix[best_k]) / static_cast<double>(n_eff - best_k);
     double gap = static_cast<double>(v[best_k] - v[best_k - 1]);
     double total_span = static_cast<double>(v[n_eff - 1] - v[0]);
+    double total_sum = prefix[n_eff];
+    double total_sse = prefix2[n_eff] - (total_sum * total_sum) / static_cast<double>(n_eff);
+    double eta2 = (total_sse > 0.0) ? (1.0 - best_sse / total_sse) : 0.0;
 
-    // Require clear separation between the two clusters (relative to total span and cluster means).
+    // Require clear bimodal separation: either an explicit empty gap OR strong 2-means
+    // variance reduction (eta2 >= 0.72, above a unimodal Gaussian's ~0.637, tolerating
+    // a few refresh-delayed bridge samples between the hit and conflict clusters).
     if (m2 <= m1) return false;
-    if (gap < 0.15 * (m2 - m1)) return false;
-    if ((m2 - m1) < 0.04 * m1 && total_span < 10.0) return false;
+    if (gap < 0.15 * (m2 - m1) && eta2 < 0.72) return false;
+    if ((m2 - m1) < 0.03 * m1 && total_span < 10.0) return false;
 
-    // Also verify against ref_conflict when available: m2 should be reasonably close to ref_conflict.
+    // Also verify against ref_conflict when available. Same-bank tCCD_L / single-channel
+    // serialization can push same-row hits (m1) partway between cross-channel ref_diff
+    // and ref_conflict (e.g. on DDR5), so allow (m2 - m1) >= 0.15 * ref_gap.
     if (ref_conflict > ref_diff && ref_diff > 0) {
         double ref_gap = static_cast<double>(ref_conflict - ref_diff);
-        if ((m2 - m1) < 0.30 * ref_gap) return false;
+        if ((m2 - m1) < 0.15 * ref_gap) return false;
     }
 
     out_threshold = (v[best_k - 1] + v[best_k] + 1) / 2;
@@ -757,10 +792,12 @@ static TrialResult run_map_trial(const MemoryPool &pool,
     res.same_bank_lines = bank_offs.size();
     uint64_t thresh = 0;
     if (!split_hits_and_conflicts(lats, res.ref_conflict, res.ref_diff, thresh)) {
-        // Check if every same-bank line in the window is a row hit (window too small).
-        uint64_t med_lat = median_u64(lats);
+        // Check if nearly every same-bank line in the window is a row hit (window too small).
+        std::vector<uint64_t> sorted_lats = lats;
+        std::sort(sorted_lats.begin(), sorted_lats.end());
+        uint64_t p90_lat = sorted_lats[(sorted_lats.size() * 9) / 10];
         if (res.ref_conflict > res.ref_diff &&
-            med_lat < res.ref_diff + (res.ref_conflict - res.ref_diff) / 2) {
+            p90_lat < res.ref_conflict - ((res.ref_conflict - res.ref_diff) * 35) / 100) {
             res.hit_window_cap = true;
             res.row_hit_lines = bank_offs.size();
             res.row_conflict_lines = 0;
@@ -1268,7 +1305,7 @@ int main(int argc, char *argv[]) {
             case 'w': opt.window_mb = std::strtoull(optarg, nullptr, 10); opt.window_explicit = true; break;
             case 'g': opt.alloc_mb = std::strtoull(optarg, nullptr, 10); break;
             case 'i': opt.inner_prec = std::strtoull(optarg, nullptr, 10); break;
-            case 'o': opt.outer = std::strtoull(optarg, nullptr, 10); break;
+            case 'o': opt.outer = std::strtoull(optarg, nullptr, 10); opt.outer_explicit = true; break;
             case 'l': opt.line_size = std::strtoull(optarg, nullptr, 10); break;
             case 'c': opt.cpu = std::atoi(optarg); break;
             case 'L': opt.enable_l1d_filter = false; break;
@@ -1304,8 +1341,11 @@ int main(int argc, char *argv[]) {
 #if defined(__aarch64__)
         opt.inner_prec = 80;
 #else
-        opt.inner_prec = 40;
+        opt.inner_prec = opt.map_file.empty() ? 60 : 100;
 #endif
+    }
+    if (!opt.outer_explicit && !opt.map_file.empty()) {
+        opt.outer = 5;
     }
 
     std::vector<drama::Region> regions;
@@ -1351,9 +1391,23 @@ int main(int argc, char *argv[]) {
     }
 
     std::vector<Window> windows = pool.find_windows(window_bytes);
+    if (windows.empty() && !opt.window_explicit && pool.has_pagemap) {
+        // On systems without THP/HugeTLB (e.g., 16 KiB-page kernels), automatically fall back
+        // to the largest physically contiguous aligned power-of-2 window down to page_size.
+        const size_t min_win = std::max<size_t>(pool.page_size, 16384);
+        size_t try_bytes = window_bytes >> 1;
+        while (try_bytes >= min_win) {
+            windows = pool.find_windows(try_bytes);
+            if (!windows.empty()) {
+                window_bytes = try_bytes;
+                break;
+            }
+            try_bytes >>= 1;
+        }
+    }
     if (windows.empty()) {
-        std::cerr << "Error: could not obtain a physically contiguous " << opt.window_mb
-                  << " MiB window.\n"
+        std::cerr << "Error: could not obtain a physically contiguous " << format_bytes(window_bytes)
+                  << " window.\n"
                   << "  Backing allocated: " << pool.backing_desc << "\n"
                   << "  Pagemap available: " << (pool.has_pagemap ? "yes" : "no") << "\n"
                   << "  Fix: enable Transparent Huge Pages, reserve 2 MiB hugepages\n"
@@ -1378,7 +1432,7 @@ int main(int argc, char *argv[]) {
     std::cout << "  Timer:      " << std::fixed << std::setprecision(2) << (timer_hz / 1e6) << " MHz\n"
               << "  Memory:     " << (pool.size >> 20) << " MiB (" << pool.backing_desc
               << ", pagemap=" << (pool.has_pagemap ? "yes" : "no") << ")\n"
-              << "  Window:     " << opt.window_mb << " MiB (" << windows.size()
+              << "  Window:     " << format_bytes(window_bytes) << " (" << windows.size()
               << " contiguous window(s) available)\n"
               << "  Warming up CPU/DRAM clocks (250 ms)...\n" << std::flush;
 
@@ -1391,12 +1445,58 @@ int main(int argc, char *argv[]) {
         results.reserve(static_cast<size_t>(opt.trials));
         any_window_cap = false;
 
+        // In multi-region map-guided mode, discover which regions are reachable in `windows`
+        // so trials cover every reachable region instead of randomly missing a selector region.
+        std::vector<size_t> reachable_regions;
+        if (!opt.map_file.empty() && regions.size() > 1) {
+            std::vector<bool> seen(regions.size(), false);
+            for (const auto &w : windows) {
+                for (size_t probe = 0; probe < w.size; probe += std::max<size_t>(opt.line_size, w.size / 64)) {
+                    uint64_t pa = w.pa + probe;
+                    for (size_t ri = 0; ri < regions.size(); ++ri) {
+                        if (!seen[ri] && regions[ri].contains(pa)) {
+                            seen[ri] = true;
+                            reachable_regions.push_back(ri);
+                            break;
+                        }
+                    }
+                }
+                if (reachable_regions.size() == regions.size()) break;
+            }
+            std::sort(reachable_regions.begin(), reachable_regions.end());
+        }
+
         for (int t = 0; t < opt.trials; ++t) {
             // Pick distinct windows when available, and place the anchor near the middle of
             // the window (with a small per-trial offset so we sample distinct banks).
-            const Window &win = windows[(static_cast<size_t>(t) * 3) % windows.size()];
-            size_t anchor_off = (win.size / 2) + ((static_cast<size_t>(t) * 7 * opt.line_size) % (win.size / 8));
+            size_t win_idx = (static_cast<size_t>(t) * 3) % windows.size();
+            size_t anchor_off = (windows[win_idx].size / 2) +
+                                ((static_cast<size_t>(t) * 7 * opt.line_size) %
+                                 std::max<size_t>(opt.line_size, windows[win_idx].size / 8));
             anchor_off = (anchor_off / opt.line_size) * opt.line_size;
+
+            if (!reachable_regions.empty()) {
+                const size_t want_reg = reachable_regions[static_cast<size_t>(t) % reachable_regions.size()];
+                bool matched = false;
+                for (size_t wi_step = 0; wi_step < windows.size() && !matched; ++wi_step) {
+                    const size_t cand_wi = (win_idx + wi_step) % windows.size();
+                    const Window &cw = windows[cand_wi];
+                    const size_t base_off = (cw.size / 2) +
+                                            ((static_cast<size_t>(t) * 7 * opt.line_size) %
+                                             std::max<size_t>(opt.line_size, cw.size / 8));
+                    const size_t aligned_base = (base_off / opt.line_size) * opt.line_size;
+                    for (size_t delta = 0; delta < cw.size; delta += opt.line_size) {
+                        const size_t cand_off = (aligned_base + delta) % cw.size;
+                        if (regions[want_reg].contains(cw.pa + cand_off)) {
+                            win_idx = cand_wi;
+                            anchor_off = cand_off;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            const Window &win = windows[win_idx];
 
             TrialResult tr;
             if (!opt.map_file.empty()) {
@@ -1451,15 +1551,14 @@ int main(int argc, char *argv[]) {
         // window is available, automatically double the window and retry.
         bool any_valid = false;
         for (const auto &tr : results) if (tr.valid) any_valid = true;
-        if (!any_valid && any_window_cap && !opt.window_explicit && opt.window_mb < 16) {
-            size_t next_mb = opt.window_mb * 2;
-            std::vector<Window> bigger = pool.find_windows(next_mb << 20);
+        if (!any_valid && any_window_cap && !opt.window_explicit && window_bytes < (16ULL << 20)) {
+            size_t next_bytes = window_bytes * 2;
+            std::vector<Window> bigger = pool.find_windows(next_bytes);
             if (!bigger.empty()) {
-                opt.window_mb = next_mb;
-                window_bytes = next_mb << 20;
+                window_bytes = next_bytes;
                 windows = bigger;
-                std::cout << "  Expanding probe window to " << opt.window_mb
-                          << " MiB (" << windows.size() << " contiguous window(s)) and retrying...\n";
+                std::cout << "  Expanding probe window to " << format_bytes(window_bytes)
+                          << " (" << windows.size() << " contiguous window(s)) and retrying...\n";
                 continue;
             }
         }
@@ -1484,9 +1583,10 @@ int main(int argc, char *argv[]) {
     if (valid_row_bytes.empty()) {
         if (any_window_cap) {
             std::cout << "  Result: INCONCLUSIVE (row size >= " << format_bytes(results[0].row_size_bytes)
-                      << " — 0 row conflicts inside " << opt.window_mb << " MiB window).\n"
+                      << " — 0 row conflicts inside " << format_bytes(window_bytes) << " window).\n"
                       << "  Hint:   Re-run with a larger contiguous window, e.g. `-w "
-                      << (opt.window_mb * 2) << "` (requires pagemap or 1 GiB hugepages).\n";
+                      << std::max<size_t>(1, (window_bytes * 2) >> 20)
+                      << "` (requires pagemap or 1 GiB hugepages).\n";
         } else {
             std::cout << "  Result: FAILED to detect a clean row-hit / row-conflict separation.\n"
                       << "  Hint:   Try increasing `-i` (e.g. `-i 150`), pinning to an idle core (`-c`),\n"
@@ -1635,8 +1735,16 @@ int main(int argc, char *argv[]) {
             if (!masks.valid) continue;
             if (regions.size() > 1 || sampled_regions > 1) {
                 std::cout << "  Region " << ri << " [0x" << std::hex << regions[ri].first
-                          << "-0x" << regions[ri].last << std::dec << "] address masks"
-                          << " (bits 0-" << masks.top_bit << "):\n";
+                          << "-0x" << regions[ri].last << std::dec;
+                if (!regions[ri].selectors.empty()) {
+                    std::cout << ", sel ";
+                    for (size_t si = 0; si < regions[ri].selectors.size(); ++si) {
+                        if (si) std::cout << ", ";
+                        std::cout << drama::format_xor_mask(regions[ri].selectors[si].mask)
+                                  << "=" << regions[ri].selectors[si].value;
+                    }
+                }
+                std::cout << "] address masks (bits 0-" << masks.top_bit << "):\n";
                 print_masks(masks, "    ");
             } else {
                 std::cout << "  Address bit masks (bits 0-" << masks.top_bit << "):\n";
