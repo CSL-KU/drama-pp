@@ -2336,23 +2336,46 @@ static int solve_mapping(const drama::BankSets& banks,
         fflush(stdout);
         std::vector<drama::Region> recovered;
         bool used_outlier_tolerance = false;
-        try {
-            recovered = drama::recover(banks, ranges, options);
-        } catch (const std::exception&) {
-            if (g_max_outlier_pct <= 0.0) throw;
-            options.max_outlier_rate = g_max_outlier_pct / 100.0;
-            recovered = drama::recover(banks, ranges, options);
-            used_outlier_tolerance = true;
+        bool used_asymmetric_fallback = false;
+        auto recover_with_noise_fallback = [&](bool allow_auto) {
+            options.automatic = allow_auto;
+            options.max_outlier_rate = 0.0;
+            used_outlier_tolerance = false;
+            try {
+                return drama::recover(banks, ranges, options);
+            } catch (const std::exception&) {
+                if (g_max_outlier_pct <= 0.0) throw;
+                options.max_outlier_rate = g_max_outlier_pct / 100.0;
+                auto res = drama::recover(banks, ranges, options);
+                used_outlier_tolerance = true;
+                return res;
+            }
+        };
+        if (automatic) {
+            recovered = recover_with_noise_fallback(true);
+        } else {
+            try {
+                recovered = recover_with_noise_fallback(false);
+            } catch (const std::exception&) {
+                logInfo("%s\n", "Global single-region recovery failed; retrying with automatic asymmetric region discovery...");
+                fflush(stdout);
+                recovered = recover_with_noise_fallback(true);
+                used_asymmetric_fallback = true;
+            }
         }
         if (timings) timings->solve_s = monotonic_seconds() - t_solve_start;
         solve_recorded = true;
-        bool sectioned = automatic || !ranges.empty();
+        bool sectioned = automatic || !ranges.empty() || recovered.size() > 1;
         for (const auto& region : recovered) {
             if (region.addr_offset.enabled() || region.interleave.enabled() ||
                 !region.selectors.empty() || region.first != 0 || region.last != UINT64_MAX) {
                 sectioned = true;
                 break;
             }
+        }
+        if (used_asymmetric_fallback) {
+            fprintf(stderr, "Note: global single-region recovery failed; recovered asymmetric mapping (%zu region%s).\n",
+                    recovered.size(), recovered.size() == 1 ? "" : "s");
         }
         if (used_outlier_tolerance) {
             const auto stats = drama::count_mismatches(banks, recovered);
@@ -2820,7 +2843,7 @@ void usage()
     printf("  -v <verbosity>      Verbosity level (0=silent, higher=more verbose, default: 1)\n");
     printf("  -f <output_file>    Output file to save discovered bank functions (default `map.txt`)\n");
     printf("  -n <max_noise_pct>  Max %% of timing outlier addresses to tolerate on fallback (0=strict, default: 1.0)\n");
-    printf("  -A                  Automatically discover range/bit-selected mapping regions\n");
+    printf("  -A                  Prioritize strict asymmetric region discovery before outlier fallback (auto-enabled on global solve failure)\n");
     printf("  -R <start:end>      Restrict to an inclusive physical range (repeatable, hex or decimal)\n");
     printf("  -I <file|dir>       Solve saved same-bank set files or a directory of set*.txt without measuring (repeatable; accepts trailing files/globs)\n");
     printf("  -L                  Disable same-L1D-set filtering\n");
@@ -3033,10 +3056,22 @@ int main(int argc, char *argv[]) {
     printf("Detected CPU: %s\n", getCPUModel());
     bool need_pilot_bank_count = false;
     bool used_pilot_bank_count = false;
+    bool allow_unequal_set_sizes = automatic_regions || !physical_ranges.empty();
     {
         const drama::SystemMemoryInfo mem_info = drama::detect_system_memory();
         if (!mem_info.devices.empty()) {
             printf("Detected memory: %s\n", drama::format_memory_summary(mem_info).c_str());
+            if (mem_info.devices.size() > 1) {
+                const auto& ref = mem_info.devices.front();
+                for (size_t di = 1; di < mem_info.devices.size(); ++di) {
+                    const auto& dev = mem_info.devices[di];
+                    if (dev.size_mib != ref.size_mib || dev.ranks != ref.ranks ||
+                        dev.expected_banks != ref.expected_banks) {
+                        allow_unequal_set_sizes = true;
+                        break;
+                    }
+                }
+            }
         }
         for (size_t wi = 0; wi < mem_info.warnings.size(); ++wi) {
             logWarning("%s\n", mem_info.warnings[wi].c_str());
@@ -3145,6 +3180,7 @@ int main(int argc, char *argv[]) {
         if (pilot.estimated_banks >= 2 && pilot.estimated_banks <= 1048576) {
             expected_sets = pilot.estimated_banks;
             used_pilot_bank_count = true;
+            if (pilot.asymmetric) allow_unequal_set_sizes = true;
             printf("Estimated memory banks (timing probe): %zu (raw %.1f across %zu probes%s)\n",
                    expected_sets, pilot.raw_estimate, pilot.used_samples,
                    pilot.asymmetric ? ", asymmetric" : "");
@@ -3344,6 +3380,7 @@ int main(int argc, char *argv[]) {
         int min = MAX_HIST_SIZE;
         int max = 0;
         int max_v = 0;
+        int mode_bin = 0;
         size_t overflow_count = 0;
         for (hit = timing.begin(); hit != timing.end(); hit++) {
             if (hit->first < 0 || hit->first >= MAX_HIST_SIZE) {
@@ -3355,8 +3392,10 @@ int main(int argc, char *argv[]) {
                 max = hit->first;
             if (hit->first < min)
                 min = hit->first;
-            if (hit->second.size() > max_v)
+            if (hit->second.size() > max_v) {
                 max_v = hit->second.size();
+                mode_bin = hit->first;
+            }
         }
         if (overflow_count > 0) {
             logWarning("%zu timing sample(s) exceeded MAX_HIST_SIZE (%d) and were ignored; "
@@ -3396,8 +3435,11 @@ int main(int argc, char *argv[]) {
             logDebug("K-means clustering found threshold at %d (cluster1: %.2f, cluster2: %.2f, iterations: %d)\n",
                         found, km.cluster1, km.cluster2, km.iterations);
         } else {
-            // find a gap of at least 5 empty bins, starting from the right (high cycle counts)
-            for (int i = max; i >= min; i--) {
+            // find a gap of at least 5 empty bins, starting from the right (high cycle counts).
+            // Stop above the histogram mode when multiple banks remain so a sparse left-tail
+            // outlier below the main different-bank peak cannot produce a bogus threshold.
+            const int gap_min = (expected_sets > (size_t)found_sets + 2) ? (mode_bin + 1) : min;
+            for (int i = max; i >= gap_min; i--) {
                 if (hist[i] <= 1)
                     empty++;
                 else
@@ -3430,12 +3472,14 @@ int main(int argc, char *argv[]) {
             found, new_set.size(), tries/expected_sets, addr_pool.size());
 
         if (new_set.size() < 8 ||
-            (!automatic_regions && physical_ranges.empty() &&
+            (!allow_unequal_set_sizes &&
              new_set.size() <= tries / expected_sets * 0.1)) {
             logWarning("Set must be wrong, contains too few addresses (%lu). Try again...\n", new_set.size());
             goto search_set;
         }
-        if (!automatic_regions && physical_ranges.empty() && new_set.size() > tries / expected_sets * 2) {
+        if ((!allow_unequal_set_sizes && new_set.size() > tries / expected_sets * 2) ||
+            (expected_sets > (size_t)found_sets + 2 && addr_pool.size() > 32 &&
+             new_set.size() * 3 > addr_pool.size() * 2)) {
 	        logWarning("Set must be wrong, contains too many addresses (expected: %lu/found: %ld). Try again...\n", tries / expected_sets, new_set.size());
             goto search_set;
         }

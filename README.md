@@ -78,8 +78,10 @@ Notes:
 - `-n`: maximum percentage of timing outlier addresses to tolerate as a fallback
   when strict zero-error recovery fails (`0` enforces strict exact matching;
   default: `1.0`).
-- `-A`: automatically partition the sampled physical addresses when one XOR
-  mapping cannot distinguish all measured banks.
+- `-A`: prioritize strict asymmetric region discovery before the `-n` outlier
+  fallback (and disable uniform set-size checks during live probing). Even
+  without `-A`, asymmetric region discovery is now triggered automatically if
+  global single-region solving fails.
 - `-R`: restrict sampling and recovery to an inclusive physical address range;
   repeat for multiple non-overlapping ranges. Addresses accept hexadecimal or
   decimal values. Each range gets its own mapping. Combine with `-A` to discover
@@ -127,10 +129,15 @@ sudo ./measure -s 16 -g 1
 
 ### Asymmetric memory
 
-For the 2×4GB + 1×8GB configuration (32 banks), enable region discovery:
+When global single-region solving fails (both strict and within the `-n` outlier
+tolerance), `measure` automatically falls back to asymmetric region discovery
+(range splits and single/multi-bit XOR selectors). For the 2×4GB + 1×8GB
+configuration (32 banks), you can run directly or pass `-A` to prioritize strict
+asymmetric discovery ahead of `-n` outlier fallback and disable uniform set-size
+guards during live probing:
 
 ```sh
-sudo ./measure -A -s 32 -g 4 -f asymmetric-map.txt
+sudo ./measure -s 32 -g 4 -f asymmetric-map.txt
 ```
 
 `-g` controls the amount allocated, not the physical address range. The OS may
