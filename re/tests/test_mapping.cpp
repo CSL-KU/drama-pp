@@ -1,6 +1,7 @@
 #include "../mapping_solver.h"
 #include "../measure.h"
 #include "../memory_info.h"
+#include "../row_col_masks.h"
 #include <cassert>
 #include <cstdio>
 #include <fstream>
@@ -3620,6 +3621,97 @@ int main() {
                 std::istringstream in(out.str());
                 verify(sets, read_map(in));
             }
+        }
+    }
+
+    // Row and column bitmask inference (re/row_col_masks.h) via GF(2) duality.
+    {
+        auto gen_row_hits = [](const std::vector<uint64_t>& basis_vecs) {
+            std::vector<uint64_t> diffs;
+            const size_t k = basis_vecs.size();
+            for (size_t mask = 1; mask < (1ULL << k); ++mask) {
+                uint64_t v = 0;
+                for (size_t i = 0; i < k; ++i)
+                    if ((mask >> i) & 1ULL) v ^= basis_vecs[i];
+                diffs.push_back(v);
+            }
+            return diffs;
+        };
+
+        // 1. Raspberry Pi 5 (8 GiB, 16 banks = {12, 30, 31, 32}, 4 KiB row -> col 0..11, row 13..29).
+        {
+            Region r;
+            r.functions = {bits({12}), bits({30}), bits({31}), bits({32})};
+            const auto diffs = gen_row_hits({bits({6}), bits({7}), bits({8}), bits({9}), bits({10}), bits({11})});
+            const int top = region_top_bit(r, 8ULL << 30);
+            assert(top == 32);
+            const auto m = infer_row_col_masks(diffs, r, 64, top);
+            assert(m.valid && m.bank_consistent);
+            assert(m.col_bits_count == 12 && m.col_bit_mask == 0xfffULL);
+            assert(m.bank_bits_count == 4 && m.bank_bit_mask == (bits({12, 30, 31, 32})));
+            assert(m.row_bits_count == 17 && m.row_bit_mask == (((1ULL << 17) - 1) << 13));
+            assert((m.col_bit_mask & m.bank_bit_mask) == 0 &&
+                   (m.col_bit_mask & m.row_bit_mask) == 0 &&
+                   (m.bank_bit_mask & m.row_bit_mask) == 0);
+            assert((m.col_bit_mask | m.bank_bit_mask | m.row_bit_mask) == ((1ULL << 33) - 1));
+            assert(format_bit_ranges(m.col_bit_mask) == "0-11");
+            assert(format_bit_ranges(m.row_bit_mask) == "13-29");
+        }
+
+        // 2. AMD Ryzen 9 9900X (64 GiB DDR5, 4 KiB row, non-contiguous col bits 0-5, 7, 14-18, row 20-35).
+        {
+            Region r;
+            r.addr_offset = AddressOffset(0x80000000ULL, 0);
+            r.functions = {
+                bits({12, 21, 26, 31}),
+                bits({11, 20, 25, 30, 35}),
+                bits({9, 22, 27, 32}),
+                bits({10, 23, 28, 33}),
+                bits({13, 24, 29, 34}),
+                bits({19}),
+                bits({6, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35}),
+                bits({8}),
+            };
+            auto diffs = gen_row_hits({bits({7}), bits({14}), bits({15}), bits({16}), bits({17}), bits({18})});
+            // Inject 1 stray timing outlier flipping row bit 25: outlier filter must reject it.
+            diffs.push_back(bits({7, 25}));
+            const int top = region_top_bit(r, 64ULL << 30);
+            assert(top == 35);
+            const auto m = infer_row_col_masks(diffs, r, 64, top);
+            assert(m.valid && m.bank_consistent);
+            assert(m.col_bits_count == 12 && format_bit_ranges(m.col_bit_mask) == "0-5, 7, 14-18");
+            assert(m.bank_bits_count == 8 && format_bit_ranges(m.bank_bit_mask) == "6, 8-13, 19");
+            assert(m.row_bits_count == 16 && format_bit_ranges(m.row_bit_mask) == "20-35");
+        }
+
+        // 3. Intel Skylake/Coffee Lake DDR4 (48 GiB Flex Region 0, 8 KiB row, bank-XOR coupling
+        //    column bit 7 with BG0 bit 14 and channel selector 8^9^12^13^18^19 + region selector 35).
+        {
+            Region r;
+            r.selectors = {Selector{bits({35}), 0}, Selector{bits({8, 9, 12, 13, 18, 19}), 0}};
+            r.functions = {
+                bits({7, 14}), bits({15, 20}), bits({16, 21}),
+                bits({17, 22}), bits({18, 23}), bits({19, 24}),
+            };
+            const auto diffs = gen_row_hits({
+                bits({6}), bits({7, 14}), bits({8, 9}), bits({8, 12}), bits({8, 13}),
+                bits({10}), bits({11}),
+            });
+            const int top = region_top_bit(r, 48ULL << 30);
+            assert(top == 35);
+            const auto m = infer_row_col_masks(diffs, r, 64, top);
+            assert(m.valid && m.bank_consistent);
+            assert(m.col_bits_count == 13 && format_bit_ranges(m.col_bit_mask) == "0-12");
+            assert(m.bank_bits_count == 8 && format_bit_ranges(m.bank_bit_mask) == "13-19, 35");
+            assert(m.row_bits_count == 15 && format_bit_ranges(m.row_bit_mask) == "20-34");
+        }
+
+        // 4. Standalone mode (empty Region): recovers column bits only without crashing.
+        {
+            const auto diffs = gen_row_hits({bits({6}), bits({7}), bits({8}), bits({9}), bits({10})});
+            const auto m = infer_row_col_masks(diffs, Region(), 64, 0);
+            assert(m.valid && m.col_bits_count == 11 && format_bit_ranges(m.col_bit_mask) == "0-10");
+            assert(m.bank_bits_count == 0 && m.row_bits_count == 0);
         }
     }
 
