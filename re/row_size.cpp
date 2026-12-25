@@ -378,7 +378,9 @@ struct MemoryPool {
                     << (size / (1024 * 1024)) << " MiB backed)";
                 backing_desc = oss.str();
             } else {
-                backing_desc = "4 KiB standard pages";
+                std::ostringstream oss;
+                oss << (page_size / 1024) << " KiB standard pages";
+                backing_desc = oss.str();
             }
         }
 
@@ -771,7 +773,7 @@ static TrialResult run_map_trial(const MemoryPool &pool,
             order.push_back(off);
         }
     }
-    if (order.size() < 2 && !l1d_same_offs.empty()) {
+    if ((order.size() < 2 || l1d_same_offs.size() * 8 > bank_offs.size()) && !l1d_same_offs.empty()) {
         order.insert(order.end(), l1d_same_offs.begin(), l1d_same_offs.end());
         l1d_same_offs.clear();
     }
@@ -1341,7 +1343,9 @@ int main(int argc, char *argv[]) {
 #if defined(__aarch64__)
         opt.inner_prec = 80;
 #else
-        opt.inner_prec = opt.map_file.empty() ? 60 : 100;
+        // Keep a single x86 measure_pair burst below DDR4's 7.8 us tREFI so
+        // adaptive-page-close controllers (e.g. Skylake) don't close the row mid-loop.
+        opt.inner_prec = 60;
 #endif
     }
     if (!opt.outer_explicit && !opt.map_file.empty()) {
@@ -1450,16 +1454,24 @@ int main(int argc, char *argv[]) {
         std::vector<size_t> reachable_regions;
         if (!opt.map_file.empty() && regions.size() > 1) {
             std::vector<bool> seen(regions.size(), false);
-            for (const auto &w : windows) {
-                for (size_t probe = 0; probe < w.size; probe += std::max<size_t>(opt.line_size, w.size / 64)) {
-                    uint64_t pa = w.pa + probe;
-                    for (size_t ri = 0; ri < regions.size(); ++ri) {
-                        if (!seen[ri] && regions[ri].contains(pa)) {
-                            seen[ri] = true;
-                            reachable_regions.push_back(ri);
-                            break;
-                        }
+            auto check_pa = [&](uint64_t pa) {
+                for (size_t ri = 0; ri < regions.size(); ++ri) {
+                    if (!seen[ri] && regions[ri].contains(pa)) {
+                        seen[ri] = true;
+                        reachable_regions.push_back(ri);
+                        break;
                     }
+                }
+            };
+            for (const auto &w : windows) {
+                // Fine-grained probe catches low-bit selectors (e.g. bit 8 channel selector);
+                // coarse-grained probe catches high-bit selectors inside the window.
+                const size_t fine_limit = std::min(w.size, opt.line_size * 64);
+                for (size_t probe = 0; probe < fine_limit; probe += opt.line_size) {
+                    check_pa(w.pa + probe);
+                }
+                for (size_t probe = 0; probe < w.size; probe += std::max<size_t>(opt.line_size, w.size / 64)) {
+                    check_pa(w.pa + probe);
                 }
                 if (reachable_regions.size() == regions.size()) break;
             }
