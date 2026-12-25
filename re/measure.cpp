@@ -121,30 +121,54 @@ const char *getCPUModel() {
 }
 
 // ----------------------------------------------
-void setupMapping() {
+void setupMapping(bool allow_shrink = false) {
+    const size_t k1G = (1ULL << 30);
+    const size_t k2M = (2ULL << 20);
+    const size_t kMinShrink = (16ULL << 20);
 
-    // try 1GB huge page
-    mapping = mmap(NULL, mapping_size, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE |
-                    (30 << MAP_HUGE_SHIFT), -1, 0);
-    if ((void *)mapping == MAP_FAILED) {
-        // try 2MB huge page
-        mapping = mmap(NULL, mapping_size, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE,
-                        -1, 0);
-        if ((void *)mapping == MAP_FAILED) {
-            // nomal page allocation
+    while (true) {
+        mapping = MAP_FAILED;
+        // try 1GB huge page (requires 1GB alignment)
+        if (mapping_size >= k1G && (mapping_size % k1G) == 0) {
             mapping = mmap(NULL, mapping_size, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
-            if ((void *)mapping == MAP_FAILED) {
-                perror("alloc failed");
-                exit(1);
-            } else
-                logInfo("small page mapping (%zu KB)\n", g_page_size / 1024);
-        } else
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE |
+                            (30 << MAP_HUGE_SHIFT), -1, 0);
+        }
+        if (mapping != MAP_FAILED) {
+            logInfo("%s huge page mapping\n", "1GB");
+            break;
+        }
+        // try 2MB huge page (requires 2MB alignment)
+        if (mapping_size >= k2M && (mapping_size % k2M) == 0) {
+            mapping = mmap(NULL, mapping_size, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE,
+                            -1, 0);
+        }
+        if (mapping != MAP_FAILED) {
             logInfo("%s huge page mapping\n", "2MB");
-    } else
-        logInfo("%s huge page mapping\n", "1GB");
+            break;
+        }
+        // normal page allocation
+        mapping = mmap(NULL, mapping_size, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+        if (mapping != MAP_FAILED) {
+            logInfo("small page mapping (%zu KB)\n", g_page_size / 1024);
+            break;
+        }
+        if (allow_shrink && mapping_size > kMinShrink) {
+            size_t next_size = ((mapping_size / 5) * 4) & ~(k2M - 1);
+            if (next_size < kMinShrink) next_size = kMinShrink;
+            if (next_size < mapping_size) {
+                logWarning("Allocation of %zu MB failed; retrying with %zu MB...\n",
+                           mapping_size / (size_t(1024) * 1024),
+                           next_size / (size_t(1024) * 1024));
+                mapping_size = next_size;
+                continue;
+            }
+        }
+        perror("alloc failed");
+        exit(1);
+    }
 
     assert(mapping != (void *) -1);
 
@@ -2822,8 +2846,11 @@ void usage()
     printf("  -b <start_bit>      Starting bit for function search (default: 5)\n");
     printf("  -e <end_bit>        Ending bit for function search (default: 40)\n");
     printf("  -c <cpu_affinity>   CPU core to bind to (default: 0)\n");
-    printf("  -g <mapping_size>   Size of memory mapping in GB (default: 1GB)\n");
-    printf("  -m <mapping_size>   Size of memory mapping in MB (default: 1024)\n");
+    const size_t def_map_mb = auto_mapping_size_bytes() / (1024ULL * 1024ULL);
+    printf("  -g <mapping_size>   Size of memory mapping in GB (default: auto, %.2f GB / %zu MB on this host)\n",
+           double(def_map_mb) / 1024.0, def_map_mb);
+    printf("  -m <mapping_size>   Size of memory mapping in MB (default: auto, %zu MB on this host)\n",
+           def_map_mb);
     printf("  -r <scale_factor>   Scale factor for timing results (default: 1)\n");
 #if defined(__aarch64__)
     const TimingLoopConfig def_loops = arm64_auto_timing_loops(read_arm64_cntfrq());
@@ -2879,6 +2906,7 @@ int main(int argc, char *argv[]) {
     bool user_specified_sets = false;
     bool user_specified_outer = false;
     bool user_specified_inner = false;
+    bool user_specified_mapping_size = false;
     bool automatic_regions = false;
     std::vector<drama::Region> physical_ranges;
     std::vector<std::string> input_sets;
@@ -2902,12 +2930,28 @@ int main(int argc, char *argv[]) {
         case 'c':
             cpu_affinity = atoi(optarg);
             break;
-        case 'g':
-            mapping_size = atol(optarg) * 1024 * 1024 * 1024;
+        case 'g': {
+            char *end = nullptr;
+            long val = strtol(optarg, &end, 10);
+            if (!optarg[0] || (end && *end != '\0') || val <= 0) {
+                fprintf(stderr, "Invalid -g mapping size (GB): %s\n", optarg);
+                return 1;
+            }
+            mapping_size = static_cast<size_t>(val) * 1024ULL * 1024ULL * 1024ULL;
+            user_specified_mapping_size = true;
             break;
-        case 'm':
-            mapping_size = atol(optarg) * 1024 * 1024;
+        }
+        case 'm': {
+            char *end = nullptr;
+            long val = strtol(optarg, &end, 10);
+            if (!optarg[0] || (end && *end != '\0') || val <= 0) {
+                fprintf(stderr, "Invalid -m mapping size (MB): %s\n", optarg);
+                return 1;
+            }
+            mapping_size = static_cast<size_t>(val) * 1024ULL * 1024ULL;
+            user_specified_mapping_size = true;
             break;
+        }
         case 'r':
             g_scale_factor = atoi(optarg);
             break;
@@ -3013,6 +3057,10 @@ int main(int argc, char *argv[]) {
     if (!user_specified_inner) num_reads_inner = auto_loops.inner;
 #endif
 
+    if (!user_specified_mapping_size && input_sets.empty() && !detect_memory_only) {
+        mapping_size = auto_mapping_size_bytes();
+    }
+
     if (optind != argc || g_start_bit < 0 || g_end_bit > 63 || g_start_bit > g_end_bit ||
         expected_sets < 2 || expected_sets > 1048576 || target_n < 8 || g_scale_factor <= 0 ||
         num_reads_outer == 0 || num_reads_inner == 0 ||
@@ -3094,10 +3142,13 @@ int main(int argc, char *argv[]) {
     g_page_size = sysconf(_SC_PAGESIZE);
     const double t_setup_start = monotonic_seconds();
     initPagemap();
-    setupMapping();
+    setupMapping(!user_specified_mapping_size);
     run_timings.setup_s = monotonic_seconds() - t_setup_start;
 
-    logInfo("Mapping has %zu MB\n", mapping_size / 1024 / 1024);
+    printf("Mapping size: %zu MB (%.2f GB%s)\n",
+           mapping_size / (size_t(1024) * 1024),
+           double(mapping_size) / (1024.0 * 1024.0 * 1024.0),
+           user_specified_mapping_size ? "" : ", auto");
 
 #if defined(__aarch64__)
     logInfo("Timer frequency (cntfrq_el0): %.2f MHz -> timing loops: %zu x %zu%s\n",

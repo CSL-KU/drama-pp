@@ -61,7 +61,12 @@ Notes:
   eight banks per rank: 8 + 8 + 16 = 32). When omitted, `measure`
   auto-detects the memory type and expected bank count from Linux SPD EEPROMs,
   SMBIOS/DMI tables, or EDAC sysfs (falling back to 16 if unavailable).
-- `-m`/`-g`: memory to map. (e.g., `-m 1024` or `-g 1` for 1024MB or 1GB, respectively).
+- `-m`/`-g`: memory to map in MB or GB (e.g., `-m 1024` or `-g 1`). When
+  omitted, `measure` automatically tunes the allocation to ~75% of available
+  RAM (from `/proc/meminfo` `MemAvailable`, clamped to any cgroup v2 limit and
+  capped at 128 GiB, or using a larger pre-allocated HugeTLB pool if available)
+  so high physical address bits, multi-rank splits, and asymmetric regions are
+  covered by default.
 - `-c`: pin to a CPU core (you can also use `taskset`).
 - `-r`: timing scale factor (advanced tuning).
 - `-i`/`-j`: outer/inner loop counts; ARM64 may benefit from a higher `-j`.
@@ -121,7 +126,14 @@ filter.
 
 ### Example
 
-1 DIMM, 1 channel, 2 ranks, 8 banks (16 sets), mapping 1 GB:
+Run with automatic bank-count, mapping-size, and asymmetric-region detection:
+
+```
+sudo ./measure
+```
+
+Or specify expected sets and mapping size explicitly (e.g. 1 DIMM, 1 channel, 2
+ranks, 8 banks = 16 sets, mapping 1 GB):
 
 ```
 sudo ./measure -s 16 -g 1

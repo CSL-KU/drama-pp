@@ -4,9 +4,13 @@
 #include <stdint.h>
 #include <unistd.h>
 #include <assert.h>
+#include <sys/sysinfo.h>
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <map>
+#include <sstream>
+#include <string>
 #include <vector>
 #include <list>
 
@@ -327,6 +331,129 @@ inline uint64_t read_arm64_cntfrq() {
     return freq;
 }
 #endif
+
+// Parse available RAM in bytes from Linux /proc/meminfo text.
+// Prefers MemAvailable (kernel estimate of allocatable RAM without swapping),
+// falling back to MemFree + Buffers + Cached on older kernels.
+inline uint64_t parse_meminfo_available_bytes(const std::string &meminfo_text) {
+    uint64_t mem_avail_kb = 0;
+    uint64_t mem_free_kb = 0;
+    uint64_t buffers_kb = 0;
+    uint64_t cached_kb = 0;
+    bool have_avail = false;
+
+    std::istringstream iss(meminfo_text);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::istringstream ls(line);
+        std::string key;
+        uint64_t val = 0;
+        if (!(ls >> key >> val)) continue;
+        if (key == "MemAvailable:") {
+            mem_avail_kb = val;
+            have_avail = true;
+        } else if (key == "MemFree:") {
+            mem_free_kb = val;
+        } else if (key == "Buffers:") {
+            buffers_kb = val;
+        } else if (key == "Cached:") {
+            cached_kb = val;
+        }
+    }
+    if (have_avail && mem_avail_kb > 0) return mem_avail_kb * 1024ULL;
+    return (mem_free_kb + buffers_kb + cached_kb) * 1024ULL;
+}
+
+// Compute an automatic mapping size in bytes from available RAM (and optional
+// free pre-allocated HugeTLB pool). Targets 75% of available memory so high PA
+// bits, multi-rank splits, and asymmetric regions are covered without triggering
+// swapping or OOM, rounded down to clean hugepage-friendly boundaries.
+inline size_t compute_auto_mapping_size(uint64_t avail_bytes,
+                                        uint64_t free_hugetlb_bytes = 0) {
+    const uint64_t kMiB = 1024ULL * 1024ULL;
+    const uint64_t kGiB = 1024ULL * kMiB;
+    const uint64_t kMaxAuto = (sizeof(size_t) >= 8) ? (128ULL * kGiB) : (1ULL * kGiB);
+    const uint64_t kFallback = 1ULL * kGiB;
+
+    uint64_t ram_target = kFallback;
+    if (avail_bytes > 0) {
+        uint64_t raw = (avail_bytes / 4ULL) * 3ULL;
+        if (raw > kMaxAuto) raw = kMaxAuto;
+
+        uint64_t align = 2ULL * kMiB;
+        if (raw >= 8ULL * kGiB) {
+            align = 1ULL * kGiB;
+        } else if (raw >= 1ULL * kGiB) {
+            align = 256ULL * kMiB;
+        } else if (raw >= 64ULL * kMiB) {
+            align = 16ULL * kMiB;
+        }
+        ram_target = (raw / align) * align;
+
+        if (ram_target < 16ULL * kMiB) {
+            if (avail_bytes >= 32ULL * kMiB) {
+                ram_target = 16ULL * kMiB;
+            } else {
+                ram_target = std::max<uint64_t>(4096ULL, (avail_bytes / 2ULL) & ~4095ULL);
+            }
+        }
+    }
+
+    uint64_t huge_target = std::min<uint64_t>(free_hugetlb_bytes, kMaxAuto);
+    if (avail_bytes == 0 && huge_target > 0) return static_cast<size_t>(huge_target);
+    return static_cast<size_t>(std::max<uint64_t>(ram_target, huge_target));
+}
+
+inline uint64_t read_system_available_bytes() {
+    uint64_t avail = 0;
+    {
+        std::ifstream f("/proc/meminfo");
+        if (f) {
+            std::ostringstream oss;
+            oss << f.rdbuf();
+            avail = parse_meminfo_available_bytes(oss.str());
+        }
+    }
+    if (avail == 0) {
+        struct sysinfo si;
+        if (sysinfo(&si) == 0) {
+            avail = static_cast<uint64_t>(si.freeram) * static_cast<uint64_t>(si.mem_unit);
+        }
+    }
+    // Clamp to cgroup v2 memory headroom if running inside a memory-limited cgroup.
+    {
+        std::ifstream fmax("/sys/fs/cgroup/memory.max");
+        std::ifstream fcur("/sys/fs/cgroup/memory.current");
+        std::string max_s;
+        uint64_t cur_v = 0;
+        if (fmax && fcur && (fmax >> max_s) && max_s != "max" && (fcur >> cur_v)) {
+            char *end = nullptr;
+            unsigned long long max_v = strtoull(max_s.c_str(), &end, 10);
+            if (end && *end == '\0' && max_v > cur_v) {
+                const uint64_t cg_avail = static_cast<uint64_t>(max_v) - cur_v;
+                avail = (avail == 0) ? cg_avail : std::min<uint64_t>(avail, cg_avail);
+            }
+        }
+    }
+    return avail;
+}
+
+inline uint64_t read_free_hugetlb_bytes() {
+    auto read_count = [](const char *path) -> uint64_t {
+        std::ifstream f(path);
+        uint64_t n = 0;
+        return (f && (f >> n)) ? n : 0;
+    };
+    const uint64_t free_1g =
+        read_count("/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages") * (1ULL << 30);
+    const uint64_t free_2m =
+        read_count("/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages") * (2ULL << 20);
+    return std::max<uint64_t>(free_1g, free_2m);
+}
+
+inline size_t auto_mapping_size_bytes() {
+    return compute_auto_mapping_size(read_system_available_bytes(), read_free_hugetlb_bytes());
+}
 
 // Outlier-resistant right-to-left valley search for histograms (used on ARM64
 // where gap search separates the same-bank conflict peak from lower clusters).

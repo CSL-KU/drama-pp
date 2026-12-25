@@ -534,6 +534,41 @@ int main() {
             assert(c1g.outer == 8 && c1g.inner == 2);
         }
 
+        // 8c. Auto mapping size calculation and /proc/meminfo parser.
+        {
+            const uint64_t kMiB = 1024ULL * 1024ULL;
+            const uint64_t kGiB = 1024ULL * kMiB;
+
+            // Parser prefers MemAvailable, falls back to MemFree + Buffers + Cached.
+            assert(parse_meminfo_available_bytes(
+                       "MemTotal:       16000000 kB\n"
+                       "MemFree:         2000000 kB\n"
+                       "MemAvailable:   14000000 kB\n"
+                       "Buffers:          100000 kB\n"
+                       "Cached:          5000000 kB\n") == 14000000ULL * 1024ULL);
+            assert(parse_meminfo_available_bytes(
+                       "MemTotal:        8000000 kB\n"
+                       "MemFree:         1000000 kB\n"
+                       "Buffers:          500000 kB\n"
+                       "Cached:          2500000 kB\n") == 4000000ULL * 1024ULL);
+            assert(parse_meminfo_available_bytes("") == 0);
+
+            // Auto-sizing across small boards, 8-64 GiB systems, huge servers, and HugeTLB pools.
+            assert(compute_auto_mapping_size(0) == 1ULL * kGiB);
+            assert(compute_auto_mapping_size(350ULL * kMiB) == 256ULL * kMiB);       // RPi Zero 2 (~512M)
+            assert(compute_auto_mapping_size(6553ULL * kMiB) == 4864ULL * kMiB);     // 6.4 GiB avail (Orin Nano)
+            assert(compute_auto_mapping_size(7577ULL * kMiB) == 5632ULL * kMiB);     // 7.4 GiB avail (RPi 5)
+            assert(compute_auto_mapping_size(14ULL * kGiB) == 10ULL * kGiB);         // 14 GiB avail (ryzenapu-1)
+            assert(compute_auto_mapping_size(27ULL * kGiB) == 20ULL * kGiB);         // 27 GiB avail (AGX 32G)
+            assert(compute_auto_mapping_size(45ULL * kGiB) == 33ULL * kGiB);         // 45 GiB avail (skylake)
+            assert(compute_auto_mapping_size(57ULL * kGiB) == 42ULL * kGiB);         // 57 GiB avail (AGX 64G)
+            assert(compute_auto_mapping_size(60ULL * kGiB) == 45ULL * kGiB);         // 60 GiB avail (martian)
+            assert(compute_auto_mapping_size(512ULL * kGiB) == 128ULL * kGiB);       // cap at 128 GiB
+            // Pre-allocated HugeTLB pool overrides smaller RAM target when larger.
+            assert(compute_auto_mapping_size(4ULL * kGiB, 10ULL * kGiB) == 10ULL * kGiB);
+            assert(compute_auto_mapping_size(40ULL * kGiB, 2ULL * kGiB) == 30ULL * kGiB);
+        }
+
         // 9. Quantized timer histograms (e.g. AMD Zen 3 36-cycle RDTSC ticks):
         //    adjacent ticks 324 and 360 have 35 empty bins between them (0 missing ticks),
         //    which must NOT be mistaken for a valley before the true 360..468 gap.

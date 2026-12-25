@@ -107,6 +107,12 @@ class CliTests(unittest.TestCase):
             self.run_cli("measure", "-G", ok=False)
             self.run_cli("measure", "-s", "0", ok=False)
             self.run_cli("measure", "-s", "1", ok=False)
+            self.run_cli("measure", "-g", "0", ok=False)
+            self.run_cli("measure", "-g", "-2", ok=False)
+            self.run_cli("measure", "-g", "abc", ok=False)
+            self.run_cli("measure", "-m", "0", ok=False)
+            self.run_cli("measure", "-m", "-16", ok=False)
+            self.assertIn("default: auto", help_out)
 
     def test_three_channel_interleave(self):
         with tempfile.TemporaryDirectory() as directory:
