@@ -77,7 +77,9 @@ Notes:
 - `-T`: validation tolerance in cycles below threshold (`0` for strict
   `timing >= threshold`; default: auto `max(1, threshold / 50)` ≈ 2%).
 - `-b`/`-e`: search bit window (defaults: 5..40).
-- `-q`: stop after N sets are found.
+- `-q`: stop after N sets are found (useful for speeding up high-bank-count
+  systems; see [re/EARLY_QUIT.md](re/EARLY_QUIT.md) for the theory and
+  recommended `-q` values).
 - `-v`: verbosity level.
 - `-f`: output file for discovered functions (default `map.txt`).
 - `-n`: maximum percentage of timing outlier addresses to tolerate as a fallback
@@ -333,6 +335,7 @@ accepted.
 - [re/HIERARCHY.md](re/HIERARCHY.md): Automatic bank-group, rank, sub-channel, and memory-controller hierarchy recovery.
 - [re/PAIRED_BL16_VS_BL32.md](re/PAIRED_BL16_VS_BL32.md): Paired 32-bit BL16 vs. independent 16-bit BL32 LPDDR4/4X/5 organizations and `row_size` detection.
 - [re/L1D_SET_CONFLICT.md](re/L1D_SET_CONFLICT.md): L1D cache-set conflict serialization in DRAMA timing loops and mitigation in `measure` and `row_size`.
+- [re/EARLY_QUIT.md](re/EARLY_QUIT.md): Complexity analysis, birthday-bound theory, benchmarks, and practical guidelines for early-quit bank discovery (`-q`).
 
 ## DRAM Bank Map Database
 See: [Found-DRAM-BankMap.md](./Found-DRAM-BankMap.md) for examples of discovered DRAM bank-mapping functions.

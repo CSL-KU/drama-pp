@@ -558,11 +558,11 @@ int main() {
             assert(compute_auto_mapping_size(350ULL * kMiB) == 256ULL * kMiB);       // RPi Zero 2 (~512M)
             assert(compute_auto_mapping_size(6553ULL * kMiB) == 4864ULL * kMiB);     // 6.4 GiB avail (Orin Nano)
             assert(compute_auto_mapping_size(7577ULL * kMiB) == 5632ULL * kMiB);     // 7.4 GiB avail (RPi 5)
-            assert(compute_auto_mapping_size(14ULL * kGiB) == 10ULL * kGiB);         // 14 GiB avail (ryzenapu-1)
-            assert(compute_auto_mapping_size(27ULL * kGiB) == 20ULL * kGiB);         // 27 GiB avail (AGX 32G)
-            assert(compute_auto_mapping_size(45ULL * kGiB) == 33ULL * kGiB);         // 45 GiB avail (skylake)
-            assert(compute_auto_mapping_size(57ULL * kGiB) == 42ULL * kGiB);         // 57 GiB avail (AGX 64G)
-            assert(compute_auto_mapping_size(60ULL * kGiB) == 45ULL * kGiB);         // 60 GiB avail (martian)
+            assert(compute_auto_mapping_size(14ULL * kGiB) == 10ULL * kGiB);         // 14 GiB avail (16 GiB Ryzen 5 5500)
+            assert(compute_auto_mapping_size(27ULL * kGiB) == 20ULL * kGiB);         // 27 GiB avail (32 GiB Orin AGX)
+            assert(compute_auto_mapping_size(45ULL * kGiB) == 33ULL * kGiB);         // 45 GiB avail (48 GiB Core i5-6500)
+            assert(compute_auto_mapping_size(57ULL * kGiB) == 42ULL * kGiB);         // 57 GiB avail (64 GiB Orin AGX)
+            assert(compute_auto_mapping_size(60ULL * kGiB) == 45ULL * kGiB);         // 60 GiB avail (64 GiB Core i7-11700KF)
             assert(compute_auto_mapping_size(512ULL * kGiB) == 128ULL * kGiB);       // cap at 128 GiB
             // Pre-allocated HugeTLB pool overrides smaller RAM target when larger.
             assert(compute_auto_mapping_size(4ULL * kGiB, 10ULL * kGiB) == 10ULL * kGiB);
