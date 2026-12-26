@@ -1,0 +1,13 @@
+Command: ./measure -I .
+[0x3a9425000-0x2e5852dfff]
+interleave 3 14 0x80000000 df4_hash 0x7
+34
+35
+11 19 24 29
+8 20 25 30
+9 21 26 31
+12 22 27 32
+10 18 23 28 33
+6 8 9 10 11 12
+Verified bank mapping saved to map.txt (1 region)
+Timing breakdown: gf2_solve=0.032s, end_to_end=0.050s
