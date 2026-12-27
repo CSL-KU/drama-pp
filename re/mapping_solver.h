@@ -791,12 +791,10 @@ inline bool try_interleave(const BankSets& local, const Region& region, const So
     const auto detected = detect_interleave(local, options);
     if (detected.empty()) return false;
 
-    uint64_t min_addr = UINT64_MAX, max_addr = 0;
+    uint64_t min_addr = UINT64_MAX;
     for (const auto& s : local)
-        for (auto a : s) {
-            min_addr = std::min(min_addr, a);
-            max_addr = std::max(max_addr, a);
-        }
+        for (auto a : s) min_addr = std::min(min_addr, a);
+    const uint64_t four_gib = uint64_t(1) << 32;
 
     const size_t max_cands = std::min(size_t(8), detected.size());
     for (size_t ci = 0; ci < max_cands; ++ci) {
@@ -869,9 +867,10 @@ inline bool try_interleave(const BankSets& local, const Region& region, const So
                 if (ao.enabled()) recovered.addr_offset = ao;
                 recovered.interleave = ilv;
                 recovered.functions = std::move(functions);
-                if (!ao.is_hole() && recovered.first < offset) {
-                    recovered.first = min_addr & ~uint64_t(4095);
-                    if (recovered.last == UINT64_MAX) recovered.last = max_addr | uint64_t(4095);
+                if (!ao.is_hole() && offset > 0) {
+                    if (recovered.first < offset) recovered.first = offset;
+                    if (min_addr >= four_gib && recovered.first < four_gib)
+                        recovered.first = four_gib;
                 }
                 if (!verify_recovered_region(local, recovered, options.max_outlier_rate))
                     continue;
@@ -958,9 +957,10 @@ inline bool try_interleave(const BankSets& local, const Region& region, const So
                 child.interleave = base_ilv;
                 child.interleave.has_channel = true;
                 child.interleave.channel = c;
-                if (!ao.is_hole() && child.first < base_ilv.offset) {
-                    child.first = min_addr & ~uint64_t(4095);
-                    if (child.last == UINT64_MAX) child.last = max_addr | uint64_t(4095);
+                if (!ao.is_hole() && base_ilv.offset > 0) {
+                    if (child.first < base_ilv.offset) child.first = base_ilv.offset;
+                    if (min_addr >= four_gib && child.first < four_gib)
+                        child.first = four_gib;
                 }
                 if (!discover(pa_by_ch[size_t(c)], child, options, depth + 1, children, nodes)) {
                     all_ok = false;
@@ -3625,6 +3625,9 @@ inline HierarchyResult recover_region_hierarchy(
     if (valid_meds.size() < 4 && !have_channel_timings) return out;
     const double bank_gmed = valid_meds.empty() ? 0.0 : median_double(valid_meds);
 
+    const bool has_ilv_channels = work.interleave.enabled() && !work.interleave.has_channel;
+    const uint64_t ilv_ch_mult = has_ilv_channels ? work.interleave.ways : 1ULL;
+
     // Helper: run Level-3 channel / memory-controller detection on a given unit basis
     // using serialized single-address latency vectors (or pairwise bank medians).
     auto try_detect_channels = [&](const std::vector<uint64_t>& unit_basis,
@@ -3726,14 +3729,14 @@ inline HierarchyResult recover_region_hierarchy(
         const auto orth = detail::orthogonal_masks(unit_basis, ch.kernel);
         if (orth.size() != ch.channel_dim) return false;
         out.channel_found = true;
-        out.channels = uint64_t(1) << ch.channel_dim;
+        out.channels = ilv_ch_mult * (uint64_t(1) << ch.channel_dim);
         out.channel_min_gap = ch.min_gap;
         out.channel_within_spread = ch.max_within_spread;
         out_ch_basis = orth;
         return true;
     };
 
-    const bool can_detect_channels = !work.interleave.enabled() || work.interleave.has_channel;
+    const bool can_detect_bw_channels = !has_ilv_channels;
     const bool has_serialized_lats =
         (bank_latency_vecs && bank_latency_vecs->size() == banks.size() &&
          !bank_latency_vecs->empty() && !(*bank_latency_vecs)[0].empty()) ||
@@ -3815,7 +3818,7 @@ inline HierarchyResult recover_region_hierarchy(
                 }
                 out.channel_found = true;
                 out.channel_from_pairwise = true;
-                out.channels = uint64_t(1) << orth.size();
+                out.channels = ilv_ch_mult * (uint64_t(1) << orth.size());
                 out.channel_min_gap = sub.in_min - sub.out_max;
                 out.channel_within_spread = sub.in_max - sub.in_min;
                 out_ch_basis = orth;
@@ -3881,7 +3884,7 @@ inline HierarchyResult recover_region_hierarchy(
                     if (orth.size() == bg_basis.size() - bg_sub.kernel_dim) {
                         out.channel_found = true;
                         out.channel_from_pairwise = true;
-                        out.channels = uint64_t(1) << orth.size();
+                        out.channels = ilv_ch_mult * (uint64_t(1) << orth.size());
                         out.channel_min_gap = bg_sub.in_min - bg_sub.out_max;
                         out.channel_within_spread = bg_sub.in_max - bg_sub.in_min;
                         out_ch_basis = orth;
@@ -3937,10 +3940,10 @@ inline HierarchyResult recover_region_hierarchy(
     // single-address latencies on bg_basis so Level-2 sub-channel probing can scope
     // to same-controller BG pairs.
     std::vector<uint64_t> ch_basis;
-    if (can_detect_channels && channel_timings) {
+    if (can_detect_bw_channels && channel_timings) {
         try_detect_pairwise_channels(ch_basis);
     }
-    if (can_detect_channels && !out.channel_found && has_serialized_lats &&
+    if (!out.channel_found && has_serialized_lats &&
         out.bank_group.found && bg_basis.size() >= 2) {
         try_detect_channels(bg_basis, true, ch_basis, false);
     }
@@ -4026,7 +4029,7 @@ inline HierarchyResult recover_region_hierarchy(
         if (scoped && bg_basis.size() > scope_ch_basis->size() + 1) {
             // Restrict to same-MC cross-BG pairs so L1 == L2 (zero max(L1, L2) overlap skew),
             // subtracting each MC's 25th-percentile cross-BG pairwise latency.
-            std::map<uint64_t, std::vector<double>> mc_pair_vals;
+            std::map<std::pair<uint64_t, uint64_t>, std::vector<double>> mc_pair_vals;
             for (size_t p : active_p) {
                 for (size_t q : active_p) {
                     if (p >= q) continue;
@@ -4034,10 +4037,10 @@ inline HierarchyResult recover_region_hierarchy(
                     if (bank_mc[p] != bank_mc[q]) continue;
                     if (bg_code_of(r_banks[p]) == bg_code_of(r_banks[q])) continue;
                     const double t = timing_of(r_banks[p].index, r_banks[q].index);
-                    if (t > 0.0) mc_pair_vals[bank_mc[p]].push_back(t);
+                    if (t > 0.0) mc_pair_vals[std::make_pair(r_banks[p].channel, bank_mc[p])].push_back(t);
                 }
             }
-            std::map<uint64_t, double> mc_base;
+            std::map<std::pair<uint64_t, uint64_t>, double> mc_base;
             for (auto& kv : mc_pair_vals) {
                 auto& vals = kv.second;
                 std::sort(vals.begin(), vals.end());
@@ -4055,7 +4058,7 @@ inline HierarchyResult recover_region_hierarchy(
                     if (g1 > g2) std::swap(g1, g2);
                     const double t = timing_of(r_banks[p].index, r_banks[q].index);
                     if (t <= 0.0) continue;
-                    const double delta = t - mc_base[bank_mc[p]];
+                    const double delta = t - mc_base[std::make_pair(r_banks[p].channel, bank_mc[p])];
                     pair_deltas[std::make_pair(r_banks[p].channel, std::make_pair(g1, g2))].push_back(delta);
                 }
             }
@@ -4466,7 +4469,7 @@ inline HierarchyResult recover_region_hierarchy(
 
     // Level 3 (fallback / refinement): if channels weren't already found on bg_basis,
     // try on the coarsest available unit space (sub-channels, ranks, bank groups, or banks).
-    if (can_detect_channels && !out.channel_found) {
+    if (!out.channel_found) {
         const std::vector<uint64_t>* unit_basis = nullptr;
         if (out.subchannel_found) unit_basis = &sc_basis;
         else if (out.rank_found) unit_basis = &rk_basis;
@@ -4502,13 +4505,13 @@ inline HierarchyResult recover_region_hierarchy(
             out.bank_group = BankGroupResult();
             bg_basis.clear();
         }
-    } else if (!work.interleave.enabled() && out.subchannel_found &&
-               (out.bank_group.found || out.rank_found)) {
+    } else if (out.subchannel_found && (out.bank_group.found || out.rank_found)) {
         // Pure pairwise L2 (or L1 dual-rank coset) promotion when no latency skew exists:
         //   - If a strictly finer sub-tier exists inside each L2 coset (e.g.
-        //     single-CCD symmetric DDR5), promote the coarse L2 tier to Channel
-        //     and keep the finer tier as Sub-channel (and any inner Rank).
-        //   - Otherwise (e.g. symmetric multi-channel DDR4 or dual-rank LPDDR4),
+        //     single-CCD symmetric DDR5, or multi-node NPS4 interleaved DDR5 where
+        //     NUMA/channel bits sit above sub-channels), promote the coarse L2 tier
+        //     to Channel and keep the finer tier as Sub-channel (and any inner Rank).
+        //   - Otherwise, when channels are not already separated by interleave,
         //     promote the lone parent tier directly to Channel / memory controller
         //     rather than reporting a sub-channel without a parent channel.
         std::vector<uint64_t> inner_sc;
@@ -4525,29 +4528,31 @@ inline HierarchyResult recover_region_hierarchy(
                               inner_gps, inner_cnt, inner_delta, inner_out_max, &inner_rk) &&
             inner_sc.size() > sc_basis.size();
 
-        out.channel_found = true;
-        out.channel_from_pairwise = true;
-        out.channels = out.subchannels;
-        out.channel_min_gap = out.subchannel_delta - out.subchannel_out_max;
-        out.channel_within_spread = 0.0;
-        ch_basis = std::move(sc_basis);
-        if (has_inner) {
-            sc_basis = std::move(inner_sc);
-            out.groups_per_subchannel = inner_gps;
-            out.subchannels = inner_cnt;
-            out.subchannel_delta = inner_delta;
-            out.subchannel_out_max = inner_out_max;
-            if (inner_rk.found) apply_l2_rank(inner_rk);
-        } else {
-            out.subchannel_found = false;
-            out.subchannels = 0;
-            out.groups_per_subchannel = 0;
-            out.subchannel_delta = 0.0;
-            out.subchannel_out_max = 0.0;
-            sc_basis.clear();
-            if (inner_rk.found) apply_l2_rank(inner_rk);
+        if (!has_ilv_channels || has_inner) {
+            out.channel_found = true;
+            out.channel_from_pairwise = true;
+            out.channels = out.subchannels;
+            out.channel_min_gap = out.subchannel_delta - out.subchannel_out_max;
+            out.channel_within_spread = 0.0;
+            ch_basis = std::move(sc_basis);
+            if (has_inner) {
+                sc_basis = std::move(inner_sc);
+                out.groups_per_subchannel = inner_gps;
+                out.subchannels = inner_cnt;
+                out.subchannel_delta = inner_delta;
+                out.subchannel_out_max = inner_out_max;
+                if (inner_rk.found) apply_l2_rank(inner_rk);
+            } else {
+                out.subchannel_found = false;
+                out.subchannels = 0;
+                out.groups_per_subchannel = 0;
+                out.subchannel_delta = 0.0;
+                out.subchannel_out_max = 0.0;
+                sc_basis.clear();
+                if (inner_rk.found) apply_l2_rank(inner_rk);
+            }
         }
-    } else if (can_detect_channels && !out.subchannel_found && !out.rank_found &&
+    } else if (can_detect_bw_channels && !out.subchannel_found && !out.rank_found &&
                out.bank_group.found && out.bank_group.banks_per_group >= 8) {
         // No JEDEC DRAM architecture has >= 8 banks inside a single bank group
         // (DDR4/DDR5/LPDDR5/HBM/GDDR6 all use 4 banks/BG). A >= 8-bank pairwise

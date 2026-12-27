@@ -3560,14 +3560,17 @@ int main() {
 
             // Single node at 98 GiB >4 GiB NUMA base (even when first 3 GiB of Node 1 aren't sampled).
             // Note: 98 GiB - 2 GiB = 96 GiB = 3 * 2^35, so offset 2 GiB and 98 GiB are bit-identical
-            // on norm bits [34:0] across the entire 96 GiB node; verify both training and unseen PAs.
+            // on norm bits [34:0] across the entire 96 GiB node; verify both training and unseen PAs
+            // including addresses below min_addr and above max_addr (no over-tight sample clamping).
             const auto rec1 = recover(n1, {}, uniform);
             assert(rec1.size() == 1 && rec1[0].interleave.is_df4_np2() &&
                    rec1[0].interleave.ways == 3 && rec1[0].interleave.hash_ctl == 7);
+            assert(rec1[0].first == std::max<uint64_t>(rec1[0].interleave.offset, uint64_t(1) << 32) &&
+                   rec1[0].last == UINT64_MAX);
             verify(n1, rec1);
             for (int u = 0; u < 200; ++u) {
                 const uint64_t ch = rng() % 3;
-                const uint64_t norm = ((1ULL << 30) + (rng() % (8ULL << 30))) & ~63ULL;
+                const uint64_t norm = ((u < 50 ? 0ULL : (10ULL << 30)) + (rng() % (1ULL << 30))) & ~63ULL;
                 const uint64_t pa = df4_denorm(norm, ch, 3, 7) + n1_off;
                 const uint64_t bid = ch * 16 + eval4(norm);
                 assert(bank_id(rec1, pa) == bank_id(rec1, n1[bid].front()));
@@ -3620,6 +3623,179 @@ int main() {
                 write_map(out, rec, true);
                 std::istringstream in(out.str());
                 verify(sets, read_map(in));
+            }
+        }
+
+        // 5. EPYC 9354P-style 4-node NPS4 single-region recovery (interleave 3 df4_hash 0x7 +
+        //    NUMA node bits 34,35 + subchannel + BG + bank) and hierarchy detection:
+        //    (a) range covers [0x100000000, UINT64_MAX] (not clamped to observed samples),
+        //    (b) multi-CPU NUMA latency vectors recover 12 channels (3 * 4) + 24 subchannels,
+        //    (c) pairwise-only timings promote {34,35} to 12 channels when inner subchannels exist,
+        //    (d) single-node 3-channel DDR5 keeps subchannels as Subchannel (3 channels, 6 subchannels).
+        {
+            std::mt19937_64 rng(0x935404ULL);
+            const uint64_t hole_off = 0x80000000ULL;
+            // Compact EPYC-like DDR5 geometry: 2 bank-in-BG + 1 BG + 1 subch + 2 NUMA = 6 local bits
+            // -> 64 banks/ch * 3 interleave ch = 192 banks across 4 NUMA nodes (12 physical channels).
+            const std::vector<uint64_t> epyc_fns = {
+                bits({10, 18, 23, 28, 33}), // bank-within-BG 0
+                bits({11, 19, 24, 29}),     // bank-within-BG 1
+                bits({8, 20, 25, 30}),      // BG-within-subchannel 0
+                bits({6, 8, 10, 11}),       // subchannel-within-channel
+                bits({34}),                 // NUMA node bit 0 (channel)
+                bits({35}),                 // NUMA node bit 1 (channel)
+            };
+            auto eval_epyc = [&](uint64_t norm) -> uint64_t {
+                uint64_t c = 0;
+                for (size_t i = 0; i < epyc_fns.size(); ++i)
+                    c |= uint64_t(parity(norm & epyc_fns[i])) << i;
+                return c;
+            };
+            const size_t n_banks = 3 * 64;
+            BankSets epyc_sets(n_banks);
+            while (std::any_of(epyc_sets.begin(), epyc_sets.end(),
+                               [](const std::vector<uint64_t>& s) { return s.size() < 32; })) {
+                const uint64_t ch = rng() % 3;
+                const uint64_t node = rng() % 4;
+                // Sample strictly inside [4 GiB, 14 GiB) of each 16 GiB channel (matching real EPYC partial hugepages,
+                // covering (bit33,bit32) in {01,10,11} while leaving [0,4 GiB) and [14,16 GiB) unsampled).
+                const uint64_t local_norm = ((4ULL << 30) + (rng() % (10ULL << 30))) & ~63ULL;
+                const uint64_t norm = (node << 34) | local_norm;
+                const uint64_t pa = df4_denorm(norm, ch, 3, 7) + hole_off;
+                const uint64_t bid = ch * 64 + eval_epyc(norm);
+                if (epyc_sets[bid].size() < 32) epyc_sets[bid].push_back(pa);
+            }
+
+            // (a) Recover single region covering all high memory >= 4 GiB.
+            const auto rec = recover(epyc_sets, {}, uniform);
+            assert(rec.size() == 1);
+            assert(rec[0].first == (1ULL << 32) && rec[0].last == UINT64_MAX);
+            assert(rec[0].interleave.is_df4_np2() && rec[0].interleave.ways == 3 &&
+                   rec[0].interleave.offset == hole_off && rec[0].interleave.hash_ctl == 7);
+            assert(rec[0].bank_count() == n_banks);
+            verify(epyc_sets, rec);
+            // Verify valid high-memory PAs outside the sampled hugepage window (e.g. 4 GiB and 190 GiB).
+            for (uint64_t test_pa : {0x100000000ULL, 0x2f80000000ULL}) {
+                const uint64_t expected_ch = rec[0].interleave.channel_of(test_pa);
+                const uint64_t expected_norm = rec[0].interleave.transform(test_pa);
+                const uint64_t expected_bid = expected_ch * 64 + eval_epyc(expected_norm);
+                assert(bank_id(rec, test_pa) == bank_id(rec, epyc_sets[expected_bid].front()));
+            }
+
+            // Build synthetic timing matrices:
+            //   same-BG: +30, same-subch diff-BG: +8, same-channel diff-subch: +0, cross-NUMA: +0
+            //   plus 4D NUMA latency vectors (local node=29, remote nodes=41).
+            std::mt19937 hrng(0x935405u);
+            std::normal_distribution<double> hnoise(0.0, 0.5);
+            std::vector<std::vector<double>> timings(n_banks, std::vector<double>(n_banks, 0.0));
+            std::vector<std::vector<double>> pw_timings(n_banks, std::vector<double>(n_banks, 0.0));
+            std::vector<std::vector<double>> lat_vecs(n_banks, std::vector<double>(4, 0.0));
+            for (size_t i = 0; i < n_banks; ++i) {
+                const uint64_t ch_i = i / 64;
+                const uint64_t code_i = i % 64;
+                const uint64_t node_i = (code_i >> 4) & 3;
+                const uint64_t sc_i = (code_i >> 3) & 7;
+                const uint64_t bg_i = (code_i >> 2) & 15;
+                for (size_t c = 0; c < 4; ++c)
+                    lat_vecs[i][c] = (c == node_i ? 29.0 : 41.0) + hnoise(hrng);
+                for (size_t j = i + 1; j < n_banks; ++j) {
+                    const uint64_t ch_j = j / 64;
+                    const uint64_t code_j = j % 64;
+                    const uint64_t node_j = (code_j >> 4) & 3;
+                    const uint64_t sc_j = (code_j >> 3) & 7;
+                    const uint64_t bg_j = (code_j >> 2) & 15;
+                    const double n = hnoise(hrng);
+                    double t = 400.0 + n;
+                    if (ch_i == ch_j && node_i == node_j) {
+                        if (bg_i == bg_j) t += 30.0;
+                        else if (sc_i == sc_j) t += 8.0;
+                    }
+                    timings[i][j] = timings[j][i] = t;
+
+                    // Pairwise-only version matching real DDR5 contention: larger channel
+                    // cliff (+16) with a finer inner subchannel delta (+5 -> +21).
+                    double tp = 400.0 + n;
+                    if (ch_i == ch_j && node_i == node_j) {
+                        if (bg_i == bg_j) tp += 45.0;
+                        else if (sc_i == sc_j) tp += 21.0;
+                        else tp += 16.0;
+                    }
+                    pw_timings[i][j] = pw_timings[j][i] = tp;
+                }
+            }
+
+            // (b) Multi-CPU latency vectors + BG/subch pairwise timings -> 12 channels, 24 subchannels, 48 BGs.
+            {
+                auto h_rec = rec;
+                const auto h_res = recover_hierarchy(epyc_sets, h_rec, timings,
+                                                     BankGroupOptions(), nullptr, &lat_vecs);
+                assert(h_res.size() == 1);
+                assert(h_res[0].channel_found && h_res[0].channels == 12 && h_rec[0].channel_bits == 2);
+                assert(h_res[0].subchannel_found && h_res[0].subchannels == 24 && h_rec[0].subchannel_bits == 3);
+                assert(h_res[0].bank_group.found && h_res[0].bank_group.bank_groups == 48 &&
+                       h_rec[0].bank_group_bits == 4);
+                assert(h_rec[0].channel_count() == 12);
+                assert(h_rec[0].subchannel_count() == 24);
+                assert(h_rec[0].bank_group_count() == 48);
+                // Verify all 12 physical channels get distinct channel_id values and round-trip cleanly.
+                std::set<uint64_t> ch_ids, sc_ids;
+                for (const auto& s : epyc_sets) {
+                    const uint64_t a = s.front();
+                    ch_ids.insert(channel_id(h_rec, a));
+                    sc_ids.insert(subchannel_id(h_rec, a));
+                    assert(bank_id(h_rec, a) / 16 == channel_id(h_rec, a));
+                    assert(bank_id(h_rec, a) / 8 == subchannel_id(h_rec, a));
+                    assert(bank_id(h_rec, a) / 4 == bank_group_id(h_rec, a));
+                }
+                assert(ch_ids.size() == 12 && sc_ids.size() == 24);
+                std::ostringstream out;
+                write_map(out, h_rec, true);
+                std::istringstream in(out.str());
+                const auto rt = read_map(in);
+                assert(rt[0].channel_count() == 12 && rt[0].subchannel_count() == 24 &&
+                       rt[0].bank_group_count() == 48);
+                verify(epyc_sets, rt);
+            }
+
+            // (c) Pairwise-only timings (no latency vectors) -> tier promotion lifts {34,35} to 12 channels.
+            {
+                auto h_rec = rec;
+                const auto h_res = recover_hierarchy(epyc_sets, h_rec, pw_timings);
+                assert(h_res.size() == 1);
+                assert(h_res[0].channel_found && h_res[0].channels == 12 && h_rec[0].channel_bits == 2);
+                assert(h_res[0].subchannel_found && h_res[0].subchannels == 24 && h_rec[0].subchannel_bits == 3);
+                assert(h_res[0].bank_group.found && h_res[0].bank_group.bank_groups == 48);
+                assert(h_rec[0].channel_count() == 12);
+            }
+
+            // (d) Single-node 3-channel DDR5 (node 0 only, 48 banks): must NOT falsely promote
+            //     the lone subchannel bit to channel (stays 3 channels, 6 subchannels, 12 BGs).
+            {
+                BankSets node0_sets;
+                std::vector<size_t> node0_idx;
+                for (size_t i = 0; i < n_banks; ++i) {
+                    if (((i % 64) >> 4) == 0) {
+                        node0_sets.push_back(epyc_sets[i]);
+                        node0_idx.push_back(i);
+                    }
+                }
+                const size_t n0 = node0_sets.size();
+                assert(n0 == 48);
+                std::vector<std::vector<double>> t0(n0, std::vector<double>(n0, 0.0));
+                std::vector<std::vector<double>> l0(n0, std::vector<double>(4, 0.0));
+                for (size_t a = 0; a < n0; ++a) {
+                    l0[a] = lat_vecs[node0_idx[a]];
+                    for (size_t b = a + 1; b < n0; ++b)
+                        t0[a][b] = t0[b][a] = timings[node0_idx[a]][node0_idx[b]];
+                }
+                auto rec0 = recover(node0_sets, {}, uniform);
+                assert(rec0.size() == 1 && rec0[0].first == (1ULL << 32) && rec0[0].last == UINT64_MAX);
+                const auto h0 = recover_hierarchy(node0_sets, rec0, t0, BankGroupOptions(), nullptr, &l0);
+                assert(h0.size() == 1);
+                assert(!h0[0].channel_found && rec0[0].channel_bits == 0);
+                assert(h0[0].subchannel_found && h0[0].subchannels == 6 && rec0[0].subchannel_bits == 1);
+                assert(h0[0].bank_group.found && h0[0].bank_group.bank_groups == 12);
+                assert(rec0[0].channel_count() == 3 && rec0[0].subchannel_count() == 6);
             }
         }
     }
