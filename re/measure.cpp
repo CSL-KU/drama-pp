@@ -1398,10 +1398,12 @@ static std::vector<std::vector<double>> probe_x86_bank_groups_read(
             uint64_t pa = 0;
             for (uint64_t a : banks[idx]) if (reg.contains(a)) { pa = a; break; }
             uint64_t ch_key = 0;
-            if (reg.interleave.enabled() && !reg.interleave.has_channel) {
-                ch_key = reg.interleave.channel_of(reg.addr_offset.apply(pa));
-            } else if (!ch_masks.empty()) {
+            if (!ch_masks.empty()) {
                 ch_key = drama::eval_masks(reg.transform(pa), ch_masks);
+            }
+            if (reg.interleave.enabled() && !reg.interleave.has_channel) {
+                ch_key += reg.interleave.channel_of(reg.addr_offset.apply(pa)) *
+                          (uint64_t(1) << ch_masks.size());
             }
             by_ch[ch_key].push_back(idx);
         }

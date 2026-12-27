@@ -12,9 +12,10 @@ This code is based on [DRAMA](https://github.com/isec-tugraz/drama) and includes
   controllers with mixed single-rank and dual-rank DIMMs), with
   zero-fragmentation splitting and cross-region basis alignment.
 - Added recovery of non-power-of-two N-way channel interleaving (e.g., 3-channel
-  X99/Haswell-E and 6-channel Xeon) and automatic PCI/MMIO hole / base-offset
-  normalization (`hole` / `offset`) for power-of-two linear regions, with
-  optional timing-outlier tolerance.
+  X99/Haswell-E, 6-channel Xeon, and AMD DF4 NP2 hashed 3/5/6/10/12-channel
+  interleaving such as EPYC Genoa NPS4/NPS2/NPS1) and automatic PCI/MMIO hole /
+  base-offset normalization (`hole` / `offset`) for power-of-two and interleaved
+  regions, with optional timing-outlier tolerance.
 - Added multi-level DRAM hierarchy recovery (bank groups, ranks, sub-channels, and
   memory controllers), automatic memory-type / expected-bank-count detection
   (SPD, SMBIOS/DMI, EDAC), and a `row_size` detector.
@@ -237,6 +238,23 @@ interleave 3 6 0x40000000
 `bank_id` automatically evaluates `interleave` and `channel` directives and
 assigns `WAYS × 2^(number of functions)` disjoint bank IDs to a symmetric
 interleaved region (or `2^(number of functions)` per channel-specialized region).
+
+For AMD Data Fabric 4 (DF4) non-power-of-two hashed interleaving (such as EPYC
+Genoa `DF4_NPS4_3CHAN_HASH`, `DF4_NPS2_6CHAN_HASH`, `DF4_NPS1_12CHAN_HASH`,
+`DF4_NPS2_5CHAN_HASH`, and `DF4_NPS1_10CHAN_HASH`), `measure` automatically
+recovers the DF4 hash control mask `CTL` (`bit0 = 64K`, `bit1 = 2M`,
+`bit2 = 1G`), optional PCI `hole` or NUMA base `OFFSET`, and normalized UMC
+XOR functions, emitting `interleave WAYS 14 OFFSET df4_hash CTL`:
+
+```text
+[0x0-0xffffffffffffffff]
+hole 0x80000000-0xffffffff
+interleave 3 14 0x0 df4_hash 0x7
+11 20 25 30
+12 21 26 31
+9 22 27 32
+13 24 29 34
+```
 
 ### PCI/MMIO holes and base offsets
 

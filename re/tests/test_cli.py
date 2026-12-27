@@ -414,6 +414,75 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(self.run_cli("bank_id", output, hex(low_sample)).stdout.split()[1], color)
                 self.assertEqual(self.run_cli("bank_id", output, hex(high_sample)).stdout.split()[1], color)
 
+    def test_amd_df4_np2_hashed_interleave(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = pathlib.Path(directory)
+            rng = random.Random(9354)
+            hole_base = 0x80000000
+            hole_size = 0x80000000
+            masks = [
+                (1 << 11) | (1 << 20) | (1 << 25) | (1 << 30),
+                (1 << 12) | (1 << 21) | (1 << 26) | (1 << 31),
+                (1 << 9)  | (1 << 22) | (1 << 27) | (1 << 32),
+                (1 << 13) | (1 << 24) | (1 << 29) | (1 << 34),
+            ]
+
+            def df4_3ch_denorm(norm, ch):
+                h8 = (norm >> 13) & 1
+                a = ((norm >> 14) << 13) | (norm & ((1 << 13) - 1))
+                a = (((a >> 8) << 9) | (a & 0xff)) & ((1 << 14) - 1)
+                goff = (ch - h8) % 3
+                b = (((norm >> 14) * 3) + goff) << 14
+                da = a | b
+                hb = h8 ^ ((da >> 14) & 1) ^ ((da >> 16) & 1) ^ ((da >> 21) & 1) ^ ((da >> 30) & 1)
+                return da | (hb << 8)
+
+            banks = [[] for _ in range(48)]
+            while any(len(bank) < 40 for bank in banks):
+                ch = rng.randrange(3)
+                if rng.randrange(8) == 0:
+                    norm = rng.randrange(hole_base // 3) & ~63
+                else:
+                    norm = ((hole_base // 3) + rng.randrange(8 << 30)) & ~63
+                da = df4_3ch_denorm(norm, ch)
+                pa = da + hole_size if da >= hole_base else da
+                local = 0
+                for i, m in enumerate(masks):
+                    if bin(norm & m).count("1") & 1:
+                        local |= 1 << i
+                bid = ch * 16 + local
+                if len(banks[bid]) < 40:
+                    banks[bid].append(pa)
+
+            for i, bank in enumerate(banks):
+                (directory / f"set{i}.txt").write_text("\n".join(hex(a) for a in bank) + "\n")
+
+            output = directory / "map_df4.txt"
+            self.run_cli("measure", "-n", "0", "-I", directory, "-f", output)
+            text = output.read_text()
+            self.assertIn("hole 0x80000000-0xffffffff", text)
+            self.assertIn("interleave 3 14 0x0 df4_hash 0x7", text)
+
+            colors = set()
+            for bank in banks:
+                color = self.run_cli("bank_id", output, hex(bank[0])).stdout.split()[1]
+                self.assertNotIn(color, colors)
+                colors.add(color)
+                for address in bank[1:4]:
+                    self.assertEqual(
+                        self.run_cli("bank_id", output, hex(address)).stdout.split()[1],
+                        color,
+                    )
+
+            # Invalid df4_hash syntax is rejected by bank_id.
+            bad_map = directory / "bad_df4.txt"
+            bad_map.write_text("[0x0-0xffffffffffffffff]\ninterleave 4 14 0x0 df4_hash 0x7\n14\n")
+            self.run_cli("bank_id", bad_map, "0x1000", ok=False)
+            bad_map.write_text("[0x0-0xffffffffffffffff]\ninterleave 3 6 0x0 df4_hash 0x7\n14\n")
+            self.run_cli("bank_id", bad_map, "0x1000", ok=False)
+            bad_map.write_text("[0x0-0xffffffffffffffff]\ninterleave 3 14 0x0 df4_hash 0x8\n14\n")
+            self.run_cli("bank_id", bad_map, "0x1000", ok=False)
+
 
 if __name__ == "__main__":
     unittest.main()

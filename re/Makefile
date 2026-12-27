@@ -9,10 +9,10 @@ measure: measure.cpp measure.h bank_mapping.h mapping_solver.h memory_info.h
 bank_id: bank_id.cpp bank_mapping.h
 	$(CXX) $(CXXFLAGS) bank_id.cpp -o bank_id
 
-row_size: row_size.cpp bank_mapping.h
+row_size: row_size.cpp bank_mapping.h row_col_masks.h
 	$(CXX) $(CXXFLAGS) row_size.cpp -o row_size
 
-test_mapping: tests/test_mapping.cpp bank_mapping.h mapping_solver.h measure.h memory_info.h
+test_mapping: tests/test_mapping.cpp bank_mapping.h mapping_solver.h measure.h memory_info.h row_col_masks.h
 	$(CXX) $(CXXFLAGS) tests/test_mapping.cpp -o test_mapping
 
 test: all test_mapping

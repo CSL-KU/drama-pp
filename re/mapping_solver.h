@@ -323,18 +323,96 @@ inline bool fit_and_compact_grouped(const BankSets& sets, const std::vector<size
 struct InterleaveCandidate {
     uint64_t ways = 0;
     unsigned shift = 0;
+    InterleaveHash hash_mode = InterleaveHash::None;
+    unsigned hash_ctl = 0;
+    AddressOffset hole; // optional PCI hole applied before interleave
     size_t channel_mismatches = 0;
     size_t distinct_channels = 0;
-    std::vector<uint64_t> bank_residues; // dominant (PA >> shift) % ways for each bank
+    std::vector<uint64_t> bank_residues; // dominant channel residue for each bank
 };
 
-inline std::vector<InterleaveCandidate> detect_interleave(const BankSets& sets, const SolverOptions& options) {
-    std::vector<InterleaveCandidate> result;
-    if (sets.size() < 2) return result;
+// Detect PCI/MMIO hole candidates when observed addresses span an empty gap
+// (e.g. below and above 4 GiB). Used by both try_address_offset() and
+// detect_interleave() so N-way / DF4-hashed interleaving works across holes.
+inline std::vector<AddressOffset> detect_hole_candidates(const BankSets& local) {
+    std::vector<uint64_t> addresses;
+    for (const auto& s : local)
+        addresses.insert(addresses.end(), s.begin(), s.end());
+    std::vector<AddressOffset> out;
+    if (addresses.size() < 2) return out;
+    std::sort(addresses.begin(), addresses.end());
+    addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+    if (addresses.size() < 2) return out;
+
+    const uint64_t four_gib = uint64_t(1) << 32;
+    struct Gap { uint64_t prev, next, span; };
+    std::vector<Gap> gaps;
+    const uint64_t min_gap = uint64_t(16) << 20;
+    for (size_t i = 1; i < addresses.size(); ++i) {
+        const uint64_t span = addresses[i] - addresses[i - 1];
+        if (span >= min_gap) gaps.push_back(Gap{addresses[i - 1], addresses[i], span});
+    }
+    std::sort(gaps.begin(), gaps.end(), [&](const Gap& a, const Gap& b) {
+        const bool a4 = (a.prev < four_gib && four_gib <= a.next);
+        const bool b4 = (b.prev < four_gib && four_gib <= b.next);
+        if (a4 != b4) return a4;
+        return a.span > b.span;
+    });
+
+    std::set<std::pair<uint64_t, uint64_t>> seen;
+    const size_t max_gaps = std::min(size_t(4), gaps.size());
+    for (size_t gi = 0; gi < max_gaps; ++gi) {
+        const uint64_t prev = gaps[gi].prev;
+        const uint64_t next = gaps[gi].next;
+        std::vector<uint64_t> thresholds;
+        auto push_thresh = [&](uint64_t t) {
+            if (t <= prev || t > next) return;
+            if (std::find(thresholds.begin(), thresholds.end(), t) == thresholds.end())
+                thresholds.push_back(t);
+        };
+        if (prev < four_gib && four_gib <= next) push_thresh(four_gib);
+        const uint64_t diff = prev ^ next;
+        if (diff) {
+            const int bit = 63 - __builtin_clzll(diff);
+            push_thresh(next & (UINT64_MAX << bit));
+        }
+        push_thresh(next & ~((uint64_t(1) << 28) - 1));
+
+        for (uint64_t thresh : thresholds) {
+            const uint64_t max_sub = thresh - prev - 1;
+            const uint64_t step = (max_sub >= (uint64_t(64) << 20))
+                                      ? (uint64_t(64) << 20)
+                                      : (uint64_t(16) << 20);
+            const uint64_t cap = std::min(max_sub, four_gib);
+            std::vector<uint64_t> subs;
+            for (uint64_t sub = step; sub <= cap; sub += step) subs.push_back(sub);
+            for (unsigned b = 33; b <= 40; ++b) {
+                const uint64_t sub = uint64_t(1) << b;
+                if (sub > cap && sub <= max_sub) subs.push_back(sub);
+            }
+            std::stable_sort(subs.begin(), subs.end(), [](uint64_t a, uint64_t b) {
+                const int ca = std::min(__builtin_ctzll(a), 31);
+                const int cb = std::min(__builtin_ctzll(b), 31);
+                return ca == cb ? a < b : ca > cb;
+            });
+            for (uint64_t sub : subs) {
+                if (sub == 0 || sub > thresh) continue;
+                if (seen.insert(std::make_pair(thresh, sub)).second)
+                    out.push_back(AddressOffset(sub, thresh));
+            }
+        }
+    }
+    return out;
+}
+
+inline void detect_interleave_on_sets(const BankSets& sets, const AddressOffset& hole,
+                                      const SolverOptions& options,
+                                      std::vector<InterleaveCandidate>& result) {
     size_t total_samples = 0;
     for (const auto& s : sets) total_samples += s.size();
     const size_t max_allowed = size_t(double(total_samples) * options.max_outlier_rate);
 
+    // 1. Plain unhashed N-way modulo interleaving: ((PA >> shift) % ways).
     static const uint64_t kWays[] = {3, 6, 5, 7, 12};
     const int max_shift = std::min(options.high, 20);
     for (size_t wi = 0; wi < sizeof(kWays) / sizeof(kWays[0]); ++wi) {
@@ -372,19 +450,121 @@ inline std::vector<InterleaveCandidate> detect_interleave(const BankSets& sets, 
             InterleaveCandidate cand;
             cand.ways = ways;
             cand.shift = unsigned(shift);
+            cand.hole = hole;
             cand.channel_mismatches = mismatches;
             cand.distinct_channels = seen_channels.size();
             cand.bank_residues = std::move(bank_residues);
             result.push_back(std::move(cand));
         }
     }
+
+    // 2. AMD DF4 NP2 hashed interleaving (3/5/6/10/12 channels, 1-socket):
+    //    channel_offset = ((DA >> 14) + parity(DA & M8)) % mod, mod in {3, 5}.
+    //    Testing inv in {0, 1} keeps detection invariant to unknown odd-GiB base
+    //    offsets flipping bit 30 when ctl_1G is enabled.
+    static const uint64_t kDf4Mods[] = {3, 5};
+    for (size_t mi = 0; mi < 2; ++mi) {
+        const uint64_t mod = kDf4Mods[mi];
+        for (unsigned ctl = 0; ctl < 8; ++ctl) {
+            const uint64_t m8 = Interleave::df4_pa8_mask(ctl);
+            const unsigned max_inv = (ctl & 4u) ? 2u : 1u;
+            bool matched_ctl = false;
+            size_t best_mism = SIZE_MAX;
+            size_t best_dist = 0;
+            std::vector<uint64_t> best_res;
+            for (unsigned inv = 0; inv < max_inv; ++inv) {
+                size_t mismatches = 0;
+                bool ok = true;
+                std::set<uint64_t> seen_channels;
+                std::vector<uint64_t> bank_residues(sets.size(), 0);
+                for (size_t i = 0; i < sets.size(); ++i) {
+                    std::array<size_t, 8> counts{};
+                    for (auto a : sets[i]) {
+                        const unsigned h8 = parity(a & m8) ^ inv;
+                        ++counts[((a >> 14) + h8) % mod];
+                    }
+                    uint64_t best_r = 0;
+                    size_t best_c = 0;
+                    for (uint64_t r = 0; r < mod; ++r) {
+                        if (counts[r] > best_c) {
+                            best_c = counts[r];
+                            best_r = r;
+                        }
+                    }
+                    const size_t bank_mism = sets[i].size() - best_c;
+                    if (options.max_outlier_rate == 0.0 ? (bank_mism > 0) : (best_c * 2 <= sets[i].size())) {
+                        ok = false;
+                        break;
+                    }
+                    mismatches += bank_mism;
+                    if (mismatches > max_allowed) {
+                        ok = false;
+                        break;
+                    }
+                    bank_residues[i] = best_r;
+                    seen_channels.insert(best_r);
+                }
+                if (ok && seen_channels.size() >= 2 &&
+                    (!matched_ctl || mismatches < best_mism ||
+                     (mismatches == best_mism && seen_channels.size() > best_dist))) {
+                    matched_ctl = true;
+                    best_mism = mismatches;
+                    best_dist = seen_channels.size();
+                    best_res = std::move(bank_residues);
+                }
+            }
+            if (!matched_ctl) continue;
+            InterleaveCandidate cand;
+            cand.ways = mod; // 3 or 5; try_interleave() expands to 6/10/12 via group hashes per offset
+            cand.shift = 14;
+            cand.hash_mode = InterleaveHash::AmdDf4Np2;
+            cand.hash_ctl = ctl;
+            cand.hole = hole;
+            cand.channel_mismatches = best_mism;
+            cand.distinct_channels = best_dist;
+            cand.bank_residues = std::move(best_res);
+            result.push_back(std::move(cand));
+        }
+    }
+}
+
+inline std::vector<InterleaveCandidate> detect_interleave(const BankSets& sets, const SolverOptions& options) {
+    std::vector<InterleaveCandidate> result;
+    if (sets.size() < 2) return result;
+
+    detect_interleave_on_sets(sets, AddressOffset(), options, result);
+
+    // If no unholed candidate matched and samples span a PCI/MMIO hole (e.g.
+    // below and above 4 GiB), also test after removing candidate holes.
+    if (result.empty()) {
+        const auto holes = detect_hole_candidates(sets);
+        const size_t max_holes = std::min(size_t(16), holes.size());
+        for (size_t hi = 0; hi < max_holes; ++hi) {
+            const auto& hole = holes[hi];
+            bool all_valid = true;
+            for (const auto& s : sets) {
+                for (auto a : s) {
+                    if (!hole.valid_address(a)) { all_valid = false; break; }
+                }
+                if (!all_valid) break;
+            }
+            if (!all_valid) continue;
+            const BankSets shifted = transform_sets(sets, hole);
+            detect_interleave_on_sets(shifted, hole, options, result);
+            if (!result.empty()) break;
+        }
+    }
+
     std::stable_sort(result.begin(), result.end(), [](const InterleaveCandidate& a, const InterleaveCandidate& b) {
         if (a.channel_mismatches != b.channel_mismatches)
             return a.channel_mismatches < b.channel_mismatches;
         if (a.distinct_channels != b.distinct_channels)
             return a.distinct_channels > b.distinct_channels;
+        if (a.hash_mode != b.hash_mode)
+            return unsigned(a.hash_mode) < unsigned(b.hash_mode);
         if (a.ways != b.ways) return a.ways < b.ways;
-        return a.shift < b.shift;
+        if (a.shift != b.shift) return a.shift < b.shift;
+        return __builtin_popcount(a.hash_ctl) < __builtin_popcount(b.hash_ctl);
     });
     return result;
 }
@@ -414,10 +594,17 @@ inline std::vector<uint64_t> candidate_offsets(uint64_t region_first, uint64_t m
     });
     for (auto off : grid) push(off);
 
-    // Power-of-two aligned bases below min_addr (handles >4 GiB TAD bases and small synthetic offsets).
+    // Power-of-two aligned bases below min_addr (handles >4 GiB NUMA/TAD bases
+    // and multi-channel NUMA bases shifted by 1-3 GiB PCI holes, e.g. 96 GiB + 2 GiB).
     const unsigned min_b = std::max(shift, 12u);
-    for (unsigned b = 40; b >= min_b; --b) {
-        push(min_addr & ~((1ULL << b) - 1));
+    for (unsigned b = 42; b >= min_b; --b) {
+        const uint64_t base = min_addr & ~((1ULL << b) - 1);
+        push(base);
+        if (b >= 32 && b <= 38 && base > 0) {
+            push(base + (uint64_t(2) << 30));
+            push(base + (uint64_t(1) << 30));
+            push(base + (uint64_t(3) << 30));
+        }
         if (b == 0) break;
     }
     return out;
@@ -550,115 +737,192 @@ inline bool verify_recovered_regions(const BankSets& local, const std::vector<Re
 inline bool discover(const BankSets& sets, const Region& region, const SolverOptions& options,
                      unsigned depth, std::vector<Region>& result, size_t& nodes);
 
+inline bool mask_is_constant_per_set(const BankSets& sets, uint64_t offset, uint64_t mask,
+                                       double max_outlier_rate) {
+    size_t total = 0;
+    for (const auto& s : sets) total += s.size();
+    const size_t max_allowed = size_t(double(total) * max_outlier_rate);
+    size_t mism = 0;
+    bool saw0 = false, saw1 = false;
+    for (const auto& s : sets) {
+        size_t c0 = 0, c1 = 0;
+        for (auto a : s) {
+            if (parity((a - offset) & mask)) ++c1;
+            else ++c0;
+        }
+        const size_t maj = (c1 > c0) ? c1 : c0;
+        const size_t bm = s.size() - maj;
+        if (max_outlier_rate == 0.0 ? (bm > 0) : (maj * 2 <= s.size())) return false;
+        mism += bm;
+        if (mism > max_allowed) return false;
+        if (c1 > c0) saw1 = true;
+        else saw0 = true;
+    }
+    return saw0 && saw1;
+}
+
+inline std::vector<Interleave> expand_interleave_variants(const InterleaveCandidate& cand,
+                                                          const BankSets& shifted_local,
+                                                          uint64_t offset,
+                                                          double max_outlier_rate) {
+    std::vector<Interleave> out;
+    if (cand.hash_mode != InterleaveHash::AmdDf4Np2) {
+        out.push_back(Interleave(cand.ways, cand.shift, offset));
+        return out;
+    }
+    const uint64_t mod = cand.ways; // 3 or 5
+    const bool g1_const = mask_is_constant_per_set(
+        shifted_local, offset, Interleave::df4_pa13_mask(cand.hash_ctl), max_outlier_rate);
+    const bool g0_const = (mod == 3) && mask_is_constant_per_set(
+        shifted_local, offset, Interleave::df4_pa12_mask(cand.hash_ctl), max_outlier_rate);
+    if (mod == 3 && g1_const && g0_const) {
+        out.push_back(Interleave(12, 14, offset, false, 0, InterleaveHash::AmdDf4Np2, cand.hash_ctl));
+    }
+    if (g1_const) {
+        out.push_back(Interleave(mod * 2, 14, offset, false, 0, InterleaveHash::AmdDf4Np2, cand.hash_ctl));
+    }
+    out.push_back(Interleave(mod, 14, offset, false, 0, InterleaveHash::AmdDf4Np2, cand.hash_ctl));
+    return out;
+}
+
 inline bool try_interleave(const BankSets& local, const Region& region, const SolverOptions& options,
                            unsigned depth, std::vector<Region>& result, size_t& nodes) {
     if (region.interleave.enabled() || !region.selectors.empty()) return false;
     const auto detected = detect_interleave(local, options);
     if (detected.empty()) return false;
 
-    uint64_t min_addr = UINT64_MAX, max_addr = 0;
+    uint64_t min_addr = UINT64_MAX;
     for (const auto& s : local)
-        for (auto a : s) {
-            min_addr = std::min(min_addr, a);
-            max_addr = std::max(max_addr, a);
-        }
+        for (auto a : s) min_addr = std::min(min_addr, a);
+    const uint64_t four_gib = uint64_t(1) << 32;
 
-    const size_t max_cands = std::min(size_t(4), detected.size());
+    const size_t max_cands = std::min(size_t(8), detected.size());
     for (size_t ci = 0; ci < max_cands; ++ci) {
         const auto& cand = detected[ci];
-        const auto offsets = candidate_offsets(region.first, min_addr, cand.shift);
+        const AddressOffset ao = cand.hole;
+        if (ao.enabled() && region.addr_offset.enabled()) continue;
+        const BankSets shifted_local = ao.enabled() ? transform_sets(local, ao) : local;
+        uint64_t eff_min = UINT64_MAX;
+        for (const auto& s : shifted_local)
+            for (auto a : s) eff_min = std::min(eff_min, a);
+        const std::vector<uint64_t> offsets = ao.is_hole()
+            ? std::vector<uint64_t>{0}
+            : candidate_offsets(region.first, eff_min, cand.shift);
 
         // Mode 1: Symmetric N-way interleave (all channels share identical intra-DIMM XOR functions).
         for (auto offset : offsets) {
-            Interleave ilv;
-            ilv.ways = cand.ways;
-            ilv.shift = cand.shift;
-            ilv.offset = offset;
-
-            BankSets ca_sets(local.size());
-            std::vector<size_t> groups(local.size(), 0);
-            bool valid_groups = true;
-            for (size_t i = 0; i < local.size(); ++i) {
-                std::array<size_t, 16> ch_cnt{};
-                for (auto a : local[i]) ++ch_cnt[ilv.channel_of(a)];
-                uint64_t best_ch = 0;
-                size_t best_c = 0;
-                for (uint64_t c = 0; c < ilv.ways; ++c) {
-                    if (ch_cnt[c] > best_c) {
-                        best_c = ch_cnt[c];
-                        best_ch = c;
+            const auto variants = expand_interleave_variants(cand, shifted_local, offset, options.max_outlier_rate);
+            for (const auto& ilv : variants) {
+                // Verify DF4 channel constancy at this concrete offset (exact bit 30/31/32).
+                if (ilv.is_df4_np2()) {
+                    size_t tot = 0, ch_mism = 0;
+                    for (const auto& s : shifted_local) tot += s.size();
+                    const size_t max_all = size_t(double(tot) * options.max_outlier_rate);
+                    bool ch_ok = true;
+                    std::set<uint64_t> seen_ch;
+                    for (const auto& s : shifted_local) {
+                        std::array<size_t, 16> cnt{};
+                        for (auto a : s) ++cnt[ilv.channel_of(a)];
+                        uint64_t bc = 0;
+                        size_t bm = 0;
+                        for (uint64_t c = 0; c < ilv.ways; ++c)
+                            if (cnt[c] > bm) { bm = cnt[c]; bc = c; }
+                        const size_t m = s.size() - bm;
+                        if (options.max_outlier_rate == 0.0 ? (m > 0) : (bm * 2 <= s.size())) {
+                            ch_ok = false; break;
+                        }
+                        ch_mism += m;
+                        if (ch_mism > max_all) { ch_ok = false; break; }
+                        seen_ch.insert(bc);
                     }
+                    if (!ch_ok || seen_ch.size() < 2) continue;
                 }
-                groups[i] = size_t(best_ch);
-                for (auto a : local[i])
-                    if (ilv.channel_of(a) == best_ch) ca_sets[i].push_back(ilv.transform(a));
-                if (ca_sets[i].empty()) { valid_groups = false; break; }
+
+                BankSets ca_sets(shifted_local.size());
+                std::vector<size_t> groups(shifted_local.size(), 0);
+                bool valid_groups = true;
+                for (size_t i = 0; i < shifted_local.size(); ++i) {
+                    std::array<size_t, 16> ch_cnt{};
+                    for (auto a : shifted_local[i]) ++ch_cnt[ilv.channel_of(a)];
+                    uint64_t best_ch = 0;
+                    size_t best_c = 0;
+                    for (uint64_t c = 0; c < ilv.ways; ++c) {
+                        if (ch_cnt[c] > best_c) {
+                            best_c = ch_cnt[c];
+                            best_ch = c;
+                        }
+                    }
+                    groups[i] = size_t(best_ch);
+                    for (auto a : shifted_local[i])
+                        if (ilv.channel_of(a) == best_ch) ca_sets[i].push_back(ilv.transform(a));
+                    if (ca_sets[i].empty()) { valid_groups = false; break; }
+                }
+                if (!valid_groups) continue;
+
+                std::vector<uint64_t> functions;
+                if (!fit_and_compact_grouped(ca_sets, groups, size_t(ilv.ways), options, functions))
+                    continue;
+
+                Region recovered = region;
+                if (ao.enabled()) recovered.addr_offset = ao;
+                recovered.interleave = ilv;
+                recovered.functions = std::move(functions);
+                if (!ao.is_hole() && offset > 0) {
+                    if (recovered.first < offset) recovered.first = offset;
+                    if (min_addr >= four_gib && recovered.first < four_gib)
+                        recovered.first = four_gib;
+                }
+                if (!verify_recovered_region(local, recovered, options.max_outlier_rate))
+                    continue;
+
+                result.push_back(std::move(recovered));
+                return true;
             }
-            if (!valid_groups) continue;
-
-            std::vector<uint64_t> functions;
-            if (!fit_and_compact_grouped(ca_sets, groups, size_t(ilv.ways), options, functions))
-                continue;
-
-            Region recovered = region;
-            recovered.interleave = ilv;
-            recovered.functions = std::move(functions);
-            if (recovered.first < offset) {
-                recovered.first = min_addr & ~uint64_t(4095);
-                if (recovered.last == UINT64_MAX) recovered.last = max_addr | uint64_t(4095);
-            }
-            if (!verify_recovered_region(local, recovered, options.max_outlier_rate))
-                continue;
-
-            result.push_back(std::move(recovered));
-            return true;
         }
 
         // Mode 2: Asymmetric N-way interleave (channels have distinct DIMM geometries/ranks).
         if (!options.automatic || depth >= options.max_depth) continue;
 
         struct OffsetScore {
-            uint64_t offset;
+            Interleave ilv;
             size_t fitted_channels;
             size_t total_collisions;
         };
         std::vector<OffsetScore> ranked;
         for (auto offset : offsets) {
-            Interleave ilv;
-            ilv.ways = cand.ways;
-            ilv.shift = cand.shift;
-            ilv.offset = offset;
-
-            std::vector<BankSets> by_ch(size_t(ilv.ways));
-            for (size_t i = 0; i < local.size(); ++i) {
-                std::array<size_t, 16> ch_cnt{};
-                for (auto a : local[i]) ++ch_cnt[ilv.channel_of(a)];
-                uint64_t best_ch = 0;
-                size_t best_c = 0;
-                for (uint64_t c = 0; c < ilv.ways; ++c) {
-                    if (ch_cnt[c] > best_c) {
-                        best_c = ch_cnt[c];
-                        best_ch = c;
+            const auto variants = expand_interleave_variants(cand, shifted_local, offset, options.max_outlier_rate);
+            for (const auto& ilv : variants) {
+                std::vector<BankSets> by_ch(size_t(ilv.ways));
+                for (size_t i = 0; i < shifted_local.size(); ++i) {
+                    std::array<size_t, 16> ch_cnt{};
+                    for (auto a : shifted_local[i]) ++ch_cnt[ilv.channel_of(a)];
+                    uint64_t best_ch = 0;
+                    size_t best_c = 0;
+                    for (uint64_t c = 0; c < ilv.ways; ++c) {
+                        if (ch_cnt[c] > best_c) {
+                            best_c = ch_cnt[c];
+                            best_ch = c;
+                        }
+                    }
+                    std::vector<uint64_t> ca_bank;
+                    for (auto a : shifted_local[i])
+                        if (ilv.channel_of(a) == best_ch) ca_bank.push_back(ilv.transform(a));
+                    if (!ca_bank.empty()) by_ch[size_t(best_ch)].push_back(std::move(ca_bank));
+                }
+                size_t fitted = 0, collisions = 0;
+                for (size_t c = 0; c < size_t(ilv.ways); ++c) {
+                    if (by_ch[c].size() < 2) continue;
+                    std::vector<uint64_t> fn;
+                    const std::vector<size_t> zeros(by_ch[c].size(), 0);
+                    if (fit_and_compact_grouped(by_ch[c], zeros, 1, options, fn)) {
+                        ++fitted;
+                    } else {
+                        const Fit f = fit(by_ch[c], options.low, options.high, options.min_samples);
+                        collisions += f.collisions;
                     }
                 }
-                std::vector<uint64_t> ca_bank;
-                for (auto a : local[i])
-                    if (ilv.channel_of(a) == best_ch) ca_bank.push_back(ilv.transform(a));
-                if (!ca_bank.empty()) by_ch[size_t(best_ch)].push_back(std::move(ca_bank));
+                if (fitted > 0) ranked.push_back(OffsetScore{ilv, fitted, collisions});
             }
-            size_t fitted = 0, collisions = 0;
-            for (size_t c = 0; c < size_t(ilv.ways); ++c) {
-                if (by_ch[c].size() < 2) continue;
-                std::vector<uint64_t> fn;
-                const std::vector<size_t> zeros(by_ch[c].size(), 0);
-                if (fit_and_compact_grouped(by_ch[c], zeros, 1, options, fn)) {
-                    ++fitted;
-                } else {
-                    const Fit f = fit(by_ch[c], options.low, options.high, options.min_samples);
-                    collisions += f.collisions;
-                }
-            }
-            if (fitted > 0) ranked.push_back(OffsetScore{offset, fitted, collisions});
         }
         std::stable_sort(ranked.begin(), ranked.end(), [](const OffsetScore& a, const OffsetScore& b) {
             if (a.fitted_channels != b.fitted_channels) return a.fitted_channels > b.fitted_channels;
@@ -667,16 +931,12 @@ inline bool try_interleave(const BankSets& local, const Region& region, const So
 
         const size_t max_off = std::min(size_t(2), ranked.size());
         for (size_t oi = 0; oi < max_off; ++oi) {
-            const uint64_t offset = ranked[oi].offset;
-            Interleave base_ilv;
-            base_ilv.ways = cand.ways;
-            base_ilv.shift = cand.shift;
-            base_ilv.offset = offset;
+            const Interleave base_ilv = ranked[oi].ilv;
 
             std::vector<BankSets> pa_by_ch(size_t(base_ilv.ways));
             for (size_t i = 0; i < local.size(); ++i) {
                 std::array<size_t, 16> ch_cnt{};
-                for (auto a : local[i]) ++ch_cnt[base_ilv.channel_of(a)];
+                for (auto a : shifted_local[i]) ++ch_cnt[base_ilv.channel_of(a)];
                 uint64_t best_ch = 0;
                 size_t best_c = 0;
                 for (uint64_t c = 0; c < base_ilv.ways; ++c) {
@@ -693,12 +953,14 @@ inline bool try_interleave(const BankSets& local, const Region& region, const So
             for (uint64_t c = 0; c < base_ilv.ways; ++c) {
                 if (pa_by_ch[size_t(c)].empty()) continue;
                 Region child = region;
+                if (ao.enabled()) child.addr_offset = ao;
                 child.interleave = base_ilv;
                 child.interleave.has_channel = true;
                 child.interleave.channel = c;
-                if (child.first < offset) {
-                    child.first = min_addr & ~uint64_t(4095);
-                    if (child.last == UINT64_MAX) child.last = max_addr | uint64_t(4095);
+                if (!ao.is_hole() && base_ilv.offset > 0) {
+                    if (child.first < base_ilv.offset) child.first = base_ilv.offset;
+                    if (min_addr >= four_gib && child.first < four_gib)
+                        child.first = four_gib;
                 }
                 if (!discover(pa_by_ch[size_t(c)], child, options, depth + 1, children, nodes)) {
                     all_ok = false;
@@ -1564,7 +1826,9 @@ inline void align_region_bases(const BankSets& sets, std::vector<Region>& region
             const Region& ref = regions[r];
             if (ref.functions.size() != m) continue;
             if (ref.interleave.ways != target.interleave.ways ||
-                ref.interleave.shift != target.interleave.shift) continue;
+                ref.interleave.shift != target.interleave.shift ||
+                ref.interleave.hash_mode != target.interleave.hash_mode ||
+                ref.interleave.hash_ctl != target.interleave.hash_ctl) continue;
             if ((target.bank_group_bits > 0 && ref.bank_group_bits != target.bank_group_bits) ||
                 (target.rank_bits > 0 && ref.rank_bits != target.rank_bits) ||
                 (target.subchannel_bits > 0 && ref.subchannel_bits != target.subchannel_bits) ||
@@ -3361,6 +3625,9 @@ inline HierarchyResult recover_region_hierarchy(
     if (valid_meds.size() < 4 && !have_channel_timings) return out;
     const double bank_gmed = valid_meds.empty() ? 0.0 : median_double(valid_meds);
 
+    const bool has_ilv_channels = work.interleave.enabled() && !work.interleave.has_channel;
+    const uint64_t ilv_ch_mult = has_ilv_channels ? work.interleave.ways : 1ULL;
+
     // Helper: run Level-3 channel / memory-controller detection on a given unit basis
     // using serialized single-address latency vectors (or pairwise bank medians).
     auto try_detect_channels = [&](const std::vector<uint64_t>& unit_basis,
@@ -3462,14 +3729,14 @@ inline HierarchyResult recover_region_hierarchy(
         const auto orth = detail::orthogonal_masks(unit_basis, ch.kernel);
         if (orth.size() != ch.channel_dim) return false;
         out.channel_found = true;
-        out.channels = uint64_t(1) << ch.channel_dim;
+        out.channels = ilv_ch_mult * (uint64_t(1) << ch.channel_dim);
         out.channel_min_gap = ch.min_gap;
         out.channel_within_spread = ch.max_within_spread;
         out_ch_basis = orth;
         return true;
     };
 
-    const bool can_detect_channels = !work.interleave.enabled() || work.interleave.has_channel;
+    const bool can_detect_bw_channels = !has_ilv_channels;
     const bool has_serialized_lats =
         (bank_latency_vecs && bank_latency_vecs->size() == banks.size() &&
          !bank_latency_vecs->empty() && !(*bank_latency_vecs)[0].empty()) ||
@@ -3551,7 +3818,7 @@ inline HierarchyResult recover_region_hierarchy(
                 }
                 out.channel_found = true;
                 out.channel_from_pairwise = true;
-                out.channels = uint64_t(1) << orth.size();
+                out.channels = ilv_ch_mult * (uint64_t(1) << orth.size());
                 out.channel_min_gap = sub.in_min - sub.out_max;
                 out.channel_within_spread = sub.in_max - sub.in_min;
                 out_ch_basis = orth;
@@ -3617,7 +3884,7 @@ inline HierarchyResult recover_region_hierarchy(
                     if (orth.size() == bg_basis.size() - bg_sub.kernel_dim) {
                         out.channel_found = true;
                         out.channel_from_pairwise = true;
-                        out.channels = uint64_t(1) << orth.size();
+                        out.channels = ilv_ch_mult * (uint64_t(1) << orth.size());
                         out.channel_min_gap = bg_sub.in_min - bg_sub.out_max;
                         out.channel_within_spread = bg_sub.in_max - bg_sub.in_min;
                         out_ch_basis = orth;
@@ -3673,10 +3940,10 @@ inline HierarchyResult recover_region_hierarchy(
     // single-address latencies on bg_basis so Level-2 sub-channel probing can scope
     // to same-controller BG pairs.
     std::vector<uint64_t> ch_basis;
-    if (can_detect_channels && channel_timings) {
+    if (can_detect_bw_channels && channel_timings) {
         try_detect_pairwise_channels(ch_basis);
     }
-    if (can_detect_channels && !out.channel_found && has_serialized_lats &&
+    if (!out.channel_found && has_serialized_lats &&
         out.bank_group.found && bg_basis.size() >= 2) {
         try_detect_channels(bg_basis, true, ch_basis, false);
     }
@@ -3762,7 +4029,7 @@ inline HierarchyResult recover_region_hierarchy(
         if (scoped && bg_basis.size() > scope_ch_basis->size() + 1) {
             // Restrict to same-MC cross-BG pairs so L1 == L2 (zero max(L1, L2) overlap skew),
             // subtracting each MC's 25th-percentile cross-BG pairwise latency.
-            std::map<uint64_t, std::vector<double>> mc_pair_vals;
+            std::map<std::pair<uint64_t, uint64_t>, std::vector<double>> mc_pair_vals;
             for (size_t p : active_p) {
                 for (size_t q : active_p) {
                     if (p >= q) continue;
@@ -3770,10 +4037,10 @@ inline HierarchyResult recover_region_hierarchy(
                     if (bank_mc[p] != bank_mc[q]) continue;
                     if (bg_code_of(r_banks[p]) == bg_code_of(r_banks[q])) continue;
                     const double t = timing_of(r_banks[p].index, r_banks[q].index);
-                    if (t > 0.0) mc_pair_vals[bank_mc[p]].push_back(t);
+                    if (t > 0.0) mc_pair_vals[std::make_pair(r_banks[p].channel, bank_mc[p])].push_back(t);
                 }
             }
-            std::map<uint64_t, double> mc_base;
+            std::map<std::pair<uint64_t, uint64_t>, double> mc_base;
             for (auto& kv : mc_pair_vals) {
                 auto& vals = kv.second;
                 std::sort(vals.begin(), vals.end());
@@ -3791,7 +4058,7 @@ inline HierarchyResult recover_region_hierarchy(
                     if (g1 > g2) std::swap(g1, g2);
                     const double t = timing_of(r_banks[p].index, r_banks[q].index);
                     if (t <= 0.0) continue;
-                    const double delta = t - mc_base[bank_mc[p]];
+                    const double delta = t - mc_base[std::make_pair(r_banks[p].channel, bank_mc[p])];
                     pair_deltas[std::make_pair(r_banks[p].channel, std::make_pair(g1, g2))].push_back(delta);
                 }
             }
@@ -4202,7 +4469,7 @@ inline HierarchyResult recover_region_hierarchy(
 
     // Level 3 (fallback / refinement): if channels weren't already found on bg_basis,
     // try on the coarsest available unit space (sub-channels, ranks, bank groups, or banks).
-    if (can_detect_channels && !out.channel_found) {
+    if (!out.channel_found) {
         const std::vector<uint64_t>* unit_basis = nullptr;
         if (out.subchannel_found) unit_basis = &sc_basis;
         else if (out.rank_found) unit_basis = &rk_basis;
@@ -4238,13 +4505,13 @@ inline HierarchyResult recover_region_hierarchy(
             out.bank_group = BankGroupResult();
             bg_basis.clear();
         }
-    } else if (!work.interleave.enabled() && out.subchannel_found &&
-               (out.bank_group.found || out.rank_found)) {
+    } else if (out.subchannel_found && (out.bank_group.found || out.rank_found)) {
         // Pure pairwise L2 (or L1 dual-rank coset) promotion when no latency skew exists:
         //   - If a strictly finer sub-tier exists inside each L2 coset (e.g.
-        //     single-CCD symmetric DDR5), promote the coarse L2 tier to Channel
-        //     and keep the finer tier as Sub-channel (and any inner Rank).
-        //   - Otherwise (e.g. symmetric multi-channel DDR4 or dual-rank LPDDR4),
+        //     single-CCD symmetric DDR5, or multi-node NPS4 interleaved DDR5 where
+        //     NUMA/channel bits sit above sub-channels), promote the coarse L2 tier
+        //     to Channel and keep the finer tier as Sub-channel (and any inner Rank).
+        //   - Otherwise, when channels are not already separated by interleave,
         //     promote the lone parent tier directly to Channel / memory controller
         //     rather than reporting a sub-channel without a parent channel.
         std::vector<uint64_t> inner_sc;
@@ -4261,29 +4528,31 @@ inline HierarchyResult recover_region_hierarchy(
                               inner_gps, inner_cnt, inner_delta, inner_out_max, &inner_rk) &&
             inner_sc.size() > sc_basis.size();
 
-        out.channel_found = true;
-        out.channel_from_pairwise = true;
-        out.channels = out.subchannels;
-        out.channel_min_gap = out.subchannel_delta - out.subchannel_out_max;
-        out.channel_within_spread = 0.0;
-        ch_basis = std::move(sc_basis);
-        if (has_inner) {
-            sc_basis = std::move(inner_sc);
-            out.groups_per_subchannel = inner_gps;
-            out.subchannels = inner_cnt;
-            out.subchannel_delta = inner_delta;
-            out.subchannel_out_max = inner_out_max;
-            if (inner_rk.found) apply_l2_rank(inner_rk);
-        } else {
-            out.subchannel_found = false;
-            out.subchannels = 0;
-            out.groups_per_subchannel = 0;
-            out.subchannel_delta = 0.0;
-            out.subchannel_out_max = 0.0;
-            sc_basis.clear();
-            if (inner_rk.found) apply_l2_rank(inner_rk);
+        if (!has_ilv_channels || has_inner) {
+            out.channel_found = true;
+            out.channel_from_pairwise = true;
+            out.channels = out.subchannels;
+            out.channel_min_gap = out.subchannel_delta - out.subchannel_out_max;
+            out.channel_within_spread = 0.0;
+            ch_basis = std::move(sc_basis);
+            if (has_inner) {
+                sc_basis = std::move(inner_sc);
+                out.groups_per_subchannel = inner_gps;
+                out.subchannels = inner_cnt;
+                out.subchannel_delta = inner_delta;
+                out.subchannel_out_max = inner_out_max;
+                if (inner_rk.found) apply_l2_rank(inner_rk);
+            } else {
+                out.subchannel_found = false;
+                out.subchannels = 0;
+                out.groups_per_subchannel = 0;
+                out.subchannel_delta = 0.0;
+                out.subchannel_out_max = 0.0;
+                sc_basis.clear();
+                if (inner_rk.found) apply_l2_rank(inner_rk);
+            }
         }
-    } else if (can_detect_channels && !out.subchannel_found && !out.rank_found &&
+    } else if (can_detect_bw_channels && !out.subchannel_found && !out.rank_found &&
                out.bank_group.found && out.bank_group.banks_per_group >= 8) {
         // No JEDEC DRAM architecture has >= 8 banks inside a single bank group
         // (DDR4/DDR5/LPDDR5/HBM/GDDR6 all use 4 banks/BG). A >= 8-bank pairwise

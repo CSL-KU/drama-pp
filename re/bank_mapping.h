@@ -19,27 +19,95 @@ struct Selector {
     unsigned value;
 };
 
+enum class InterleaveHash : unsigned {
+    None = 0,
+    AmdDf4Np2 = 1, // AMD DF4 NP2 hashed interleaving (3/5/6/10/12 channels, 1-socket)
+};
+
 struct Interleave {
     uint64_t ways = 1;
     unsigned shift = 0;
     uint64_t offset = 0;
     bool has_channel = false;
     uint64_t channel = 0;
+    InterleaveHash hash_mode = InterleaveHash::None;
+    unsigned hash_ctl = 0; // DF4 hash bits: bit0=64K, bit1=2M, bit2=1G
 
     Interleave() = default;
-    Interleave(uint64_t w, unsigned s, uint64_t off = 0, bool hc = false, uint64_t ch = 0)
-        : ways(w), shift(s), offset(off), has_channel(hc), channel(ch) {}
+    Interleave(uint64_t w, unsigned s, uint64_t off = 0, bool hc = false, uint64_t ch = 0,
+               InterleaveHash hm = InterleaveHash::None, unsigned hctl = 0)
+        : ways(w), shift(s), offset(off), has_channel(hc), channel(ch),
+          hash_mode(hm), hash_ctl(hctl) {}
 
     bool enabled() const { return ways > 1; }
+    bool is_df4_np2() const { return hash_mode == InterleaveHash::AmdDf4Np2; }
+
+    static bool valid_df4_np2_ways(uint64_t w) {
+        return w == 3 || w == 5 || w == 6 || w == 10 || w == 12;
+    }
+
+    uint64_t df4_mod_value() const { return (ways % 5 == 0) ? 5ULL : 3ULL; }
+
+    unsigned df4_group_bits() const {
+        const uint64_t g = ways / df4_mod_value();
+        return (g >= 4) ? 2u : (g >= 2 ? 1u : 0u);
+    }
+
+    static uint64_t df4_pa8_mask(unsigned ctl) {
+        return (1ULL << 8) | (1ULL << 14) |
+               ((ctl & 1u) ? (1ULL << 16) : 0ULL) |
+               ((ctl & 2u) ? (1ULL << 21) : 0ULL) |
+               ((ctl & 4u) ? (1ULL << 30) : 0ULL);
+    }
+
+    static uint64_t df4_pa13_mask(unsigned ctl) {
+        return (1ULL << 13) |
+               ((ctl & 1u) ? (1ULL << 18) : 0ULL) |
+               ((ctl & 2u) ? (1ULL << 23) : 0ULL) |
+               ((ctl & 4u) ? (1ULL << 32) : 0ULL);
+    }
+
+    static uint64_t df4_pa12_mask(unsigned ctl) {
+        return (1ULL << 12) |
+               ((ctl & 1u) ? (1ULL << 17) : 0ULL) |
+               ((ctl & 2u) ? (1ULL << 22) : 0ULL) |
+               ((ctl & 4u) ? (1ULL << 31) : 0ULL);
+    }
 
     uint64_t channel_of(uint64_t address) const {
         if (!enabled()) return 0;
-        return ((address - offset) >> shift) % ways;
+        const uint64_t adjusted = address - offset;
+        if (is_df4_np2()) {
+            const uint64_t mod = df4_mod_value();
+            const unsigned h8 = parity(adjusted & df4_pa8_mask(hash_ctl));
+            const uint64_t group_offset = ((adjusted >> 14) + h8) % mod;
+            const unsigned gb = df4_group_bits();
+            uint64_t group = 0;
+            if (gb == 1) {
+                group = parity(adjusted & df4_pa13_mask(hash_ctl));
+            } else if (gb == 2) {
+                const uint64_t g1 = parity(adjusted & df4_pa13_mask(hash_ctl));
+                const uint64_t g0 = parity(adjusted & df4_pa12_mask(hash_ctl));
+                group = (g1 << 1) | g0;
+            }
+            return group * mod + group_offset;
+        }
+        return (adjusted >> shift) % ways;
     }
 
     uint64_t transform(uint64_t address) const {
         if (!enabled()) return address;
         const uint64_t adjusted = address - offset;
+        if (is_df4_np2()) {
+            const uint64_t mod = df4_mod_value();
+            const unsigned h8 = parity(adjusted & df4_pa8_mask(hash_ctl));
+            const unsigned gb = df4_group_bits();
+            const unsigned mid_bits = 5u - gb;
+            const unsigned h8_pos = 13u - gb;
+            const uint64_t q = (adjusted >> 14) / mod;
+            const uint64_t mid = (adjusted >> 9) & ((1ULL << mid_bits) - 1);
+            return (q << (h8_pos + 1)) | (uint64_t(h8) << h8_pos) | (mid << 8) | (adjusted & 0xffULL);
+        }
         const uint64_t low_mask = shift ? ((1ULL << shift) - 1) : 0;
         return (((adjusted >> shift) / ways) << shift) | (adjusted & low_mask);
     }
@@ -342,24 +410,41 @@ inline std::vector<Region> read_map(std::istream& input) {
                     if (!sectioned || !regions.back().functions.empty() || !regions.back().selectors.empty() ||
                         regions.back().interleave.enabled())
                         throw std::runtime_error("interleave must follow a region header and precede selectors/functions");
-                    std::string ways_tok, shift_tok, offset_tok, extra;
+                    std::string ways_tok, shift_tok, offset_tok, mode_tok, ctl_tok, extra;
                     if (!(tokens >> ways_tok >> shift_tok))
-                        throw std::runtime_error("interleave requires WAYS SHIFT [OFFSET]");
+                        throw std::runtime_error("interleave requires WAYS SHIFT [OFFSET [df4_hash CTL]]");
                     const uint64_t ways = number(ways_tok);
                     const uint64_t shift = number(shift_tok);
                     uint64_t offset = 0;
+                    InterleaveHash hash_mode = InterleaveHash::None;
+                    unsigned hash_ctl = 0;
                     if (tokens >> offset_tok) {
                         offset = number(offset_tok);
-                        if (tokens >> extra)
-                            throw std::runtime_error("unexpected token after interleave offset: " + extra);
+                        if (tokens >> mode_tok) {
+                            if (mode_tok != "df4_hash" || !(tokens >> ctl_tok) || (tokens >> extra))
+                                throw std::runtime_error("unexpected token after interleave offset: " + mode_tok);
+                            const uint64_t ctl = number(ctl_tok);
+                            if (ctl > 7)
+                                throw std::runtime_error("df4_hash control mask must be in 0..7");
+                            hash_mode = InterleaveHash::AmdDf4Np2;
+                            hash_ctl = unsigned(ctl);
+                        }
                     }
                     if (ways < 2) throw std::runtime_error("interleave ways must be at least 2");
                     if (shift > 63) throw std::runtime_error("interleave shift must be <= 63");
+                    if (hash_mode == InterleaveHash::AmdDf4Np2) {
+                        if (!Interleave::valid_df4_np2_ways(ways))
+                            throw std::runtime_error("df4_hash requires ways in {3, 5, 6, 10, 12}");
+                        if (shift != 14)
+                            throw std::runtime_error("df4_hash requires interleave shift 14");
+                    }
                     if (offset > regions.back().last)
                         throw std::runtime_error("interleave offset exceeds region end");
                     regions.back().interleave.ways = ways;
                     regions.back().interleave.shift = unsigned(shift);
                     regions.back().interleave.offset = offset;
+                    regions.back().interleave.hash_mode = hash_mode;
+                    regions.back().interleave.hash_ctl = hash_ctl;
                 } else if (keyword == "channel") {
                     if (!sectioned || !regions.back().interleave.enabled() ||
                         regions.back().interleave.has_channel || !regions.back().functions.empty())
@@ -456,7 +541,11 @@ inline void write_map(std::ostream& output, const std::vector<Region>& regions, 
             if (region.interleave.enabled()) {
                 output << "interleave " << region.interleave.ways << ' '
                        << region.interleave.shift << " 0x" << std::hex
-                       << region.interleave.offset << std::dec << '\n';
+                       << region.interleave.offset << std::dec;
+                if (region.interleave.is_df4_np2()) {
+                    output << " df4_hash 0x" << std::hex << region.interleave.hash_ctl << std::dec;
+                }
+                output << '\n';
                 if (region.interleave.has_channel)
                     output << "channel " << region.interleave.channel << '\n';
             }

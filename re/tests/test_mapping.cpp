@@ -1,6 +1,7 @@
 #include "../mapping_solver.h"
 #include "../measure.h"
 #include "../memory_info.h"
+#include "../row_col_masks.h"
 #include <cassert>
 #include <cstdio>
 #include <fstream>
@@ -361,7 +362,8 @@ int main() {
     verify(asym_3ch, asym_3ch_map);
     verify_predictions({ac0, ac1, ac2}, asym_3ch, asym_3ch_map);
 
-    // Multi-range 3-channel spanning low RAM (offset 0) and high RAM (offset 0x40000000).
+    // Multi-range 3-channel spanning low RAM (offset 0) and high RAM (offset 0x40000000):
+    // unified into a single region with hole 0xc0000000-0xffffffff + interleave 3 6 0x0.
     Region low_3ch = x99_3ch;
     low_3ch.first = 0;
     low_3ch.last = 0xbfffffffULL;
@@ -373,8 +375,11 @@ int main() {
         spanning_3ch[i].insert(spanning_3ch[i].end(), low_sets[i].begin(), low_sets[i].end());
         spanning_3ch[i].insert(spanning_3ch[i].end(), high_sets_3ch[i].begin(), high_sets_3ch[i].end());
     }
-    const auto spanning_map = recover(spanning_3ch, {}, automatic);
-    assert(spanning_map.size() == 2);
+    const auto spanning_map = recover(spanning_3ch, {}, uniform);
+    assert(spanning_map.size() == 1 && spanning_map[0].addr_offset.is_hole() &&
+           spanning_map[0].addr_offset.hole_first() == 0xc0000000ULL &&
+           spanning_map[0].addr_offset.hole_last() == 0xffffffffULL &&
+           spanning_map[0].interleave.ways == 3 && spanning_map[0].interleave.shift == 6);
     verify(spanning_3ch, spanning_map);
     verify_predictions({low_3ch, x99_3ch}, [&]() {
         BankSets sep = low_sets;
@@ -3384,6 +3389,505 @@ int main() {
         {
             assert(estimate_banks_from_probes({}).estimated_banks == 0);
             assert(estimate_banks_from_probes({{1000, 0}, {1000, 600}}).estimated_banks == 0);
+        }
+    }
+
+    // AMD DF4 NP2 hashed interleaving (drivers/ras/amd/atl/denormalize.c: denorm_addr_df4_np2):
+    // 3/5/6/10/12-channel hashed modes (e.g. EPYC 9354P Genoa NPS4 3-channel, NPS2 6-channel,
+    // NPS1 12-channel), including PCI hole composition, odd-GiB offset, and multi-NUMA NPS4 split.
+    {
+        auto remove_bit = [](uint64_t val, unsigned pos) -> uint64_t {
+            const uint64_t low = val & ((1ULL << pos) - 1);
+            const uint64_t high = (val >> (pos + 1)) << pos;
+            return high | low;
+        };
+        auto expand_bits = [](uint64_t val, unsigned pos, unsigned nbits) -> uint64_t {
+            const uint64_t low = val & ((1ULL << pos) - 1);
+            const uint64_t high = (val >> pos) << (pos + nbits);
+            return high | low;
+        };
+        // Exact port of Linux drivers/ras/amd/atl/denormalize.c: denorm_addr_df4_np2() (1-socket).
+        auto df4_denorm = [&](uint64_t norm, uint64_t ch, uint64_t ways, unsigned ctl) -> uint64_t {
+            const uint64_t mod = (ways % 5 == 0) ? 5ULL : 3ULL;
+            const unsigned shift_val = (ways == 12) ? 11u : ((ways == 6 || ways == 10) ? 12u : 13u);
+            const uint64_t hash_pa8 = (norm >> shift_val) & 1ULL;
+            uint64_t temp_a = remove_bit(norm, shift_val);
+            temp_a = expand_bits(temp_a, 8, 1);
+            if (ways == 6 || ways == 10) temp_a = expand_bits(temp_a, 13, 1);
+            else if (ways == 12) temp_a = expand_bits(temp_a, 12, 2);
+            temp_a &= (1ULL << 14) - 1;
+
+            uint64_t temp_b = norm >> (shift_val + 1);
+            temp_b *= mod;
+            const uint64_t group = ch / mod;
+            uint64_t group_offset = ch % mod;
+            if (hash_pa8) group_offset = (group_offset == 0) ? (mod - 1) : (group_offset - 1);
+            temp_b = (temp_b + group_offset) << 14;
+            uint64_t da = temp_a | temp_b;
+
+            const uint64_t c64k = (ctl & 1u) ? 1ULL : 0ULL;
+            const uint64_t c2M  = (ctl & 2u) ? 1ULL : 0ULL;
+            const uint64_t c1G  = (ctl & 4u) ? 1ULL : 0ULL;
+            uint64_t hb = hash_pa8;
+            hb ^= (da >> 14) & 1ULL;
+            hb ^= ((da >> 16) & 1ULL) & c64k;
+            hb ^= ((da >> 21) & 1ULL) & c2M;
+            hb ^= ((da >> 30) & 1ULL) & c1G;
+            da |= hb << 8;
+
+            if (ways == 3 || ways == 5) return da;
+
+            uint64_t hb13 = (ways == 12) ? ((group >> 1) & 1ULL) : (group & 1ULL);
+            hb13 ^= ((da >> 18) & 1ULL) & c64k;
+            hb13 ^= ((da >> 23) & 1ULL) & c2M;
+            hb13 ^= ((da >> 32) & 1ULL) & c1G;
+            da |= hb13 << 13;
+
+            if (ways != 12) return da;
+
+            uint64_t hb12 = group & 1ULL;
+            hb12 ^= ((da >> 17) & 1ULL) & c64k;
+            hb12 ^= ((da >> 22) & 1ULL) & c2M;
+            hb12 ^= ((da >> 31) & 1ULL) & c1G;
+            da |= hb12 << 12;
+            return da;
+        };
+
+        // 1. Bit-exact invertibility check against denorm_addr_df4_np2 across all 5 modes and all 8 hash_ctls.
+        {
+            std::mt19937_64 rng(0xDF4001ULL);
+            const uint64_t all_ways[] = {3, 5, 6, 10, 12};
+            for (uint64_t w : all_ways) {
+                for (unsigned ctl = 0; ctl < 8; ++ctl) {
+                    const Interleave ilv(w, 14, 0, false, 0, InterleaveHash::AmdDf4Np2, ctl);
+                    for (int t = 0; t < 200; ++t) {
+                        const uint64_t norm = (rng() & ((1ULL << 36) - 1)) & ~63ULL;
+                        const uint64_t ch = rng() % w;
+                        const uint64_t da = df4_denorm(norm, ch, w, ctl);
+                        assert(ilv.channel_of(da) == ch);
+                        assert(ilv.transform(da) == norm);
+                    }
+                }
+            }
+        }
+
+        // Zen 4/5-style UMC DDR5 bank/BG/rank functions on normalized address (including bit 13 = hash_pa8!).
+        const std::vector<uint64_t> umc_fns = {
+            (1ULL << 11) | (1ULL << 20) | (1ULL << 25) | (1ULL << 30),
+            (1ULL << 12) | (1ULL << 21) | (1ULL << 26) | (1ULL << 31),
+            (1ULL << 9)  | (1ULL << 22) | (1ULL << 27) | (1ULL << 32),
+            (1ULL << 10) | (1ULL << 23) | (1ULL << 28) | (1ULL << 33),
+            (1ULL << 13) | (1ULL << 24) | (1ULL << 29) | (1ULL << 34),
+        };
+        auto eval_umc = [&](uint64_t norm) -> uint64_t {
+            uint64_t c = 0;
+            for (size_t i = 0; i < umc_fns.size(); ++i)
+                c |= uint64_t(parity(norm & umc_fns[i])) << i;
+            return c;
+        };
+
+        // 2. DF4_NPS4_3CHAN_HASH (ctl=0x7) spanning a 2 GiB PCI MMIO hole (0x80000000-0xffffffff).
+        {
+            std::mt19937_64 rng(0x935401ULL);
+            const uint64_t hole_base = 0x80000000ULL;
+            const uint64_t hole_size = 0x80000000ULL;
+            const size_t nbanks = 3 * (1u << umc_fns.size());
+            BankSets sets(nbanks);
+            while (std::any_of(sets.begin(), sets.end(), [](const std::vector<uint64_t>& s) { return s.size() < 40; })) {
+                const uint64_t ch = rng() % 3;
+                uint64_t norm;
+                if (rng() % 8 == 0) {
+                    norm = (rng() % (hole_base / 3)) & ~63ULL;
+                } else {
+                    norm = ((hole_base / 3) + (rng() % (16ULL << 30))) & ~63ULL;
+                }
+                const uint64_t da = df4_denorm(norm, ch, 3, 7);
+                const uint64_t pa = (da >= hole_base) ? (da + hole_size) : da;
+                const uint64_t bid = ch * (1u << umc_fns.size()) + eval_umc(norm);
+                if (sets[bid].size() < 40) sets[bid].push_back(pa);
+            }
+            const auto rec = recover(sets, {}, uniform);
+            assert(rec.size() == 1);
+            assert(rec[0].addr_offset.is_hole() && rec[0].addr_offset.hole_first() == 0x80000000ULL &&
+                   rec[0].addr_offset.hole_last() == 0xffffffffULL);
+            assert(rec[0].interleave.is_df4_np2() && rec[0].interleave.ways == 3 &&
+                   rec[0].interleave.shift == 14 && rec[0].interleave.hash_ctl == 7);
+            assert(rec[0].bank_count() == nbanks);
+            verify(sets, rec);
+            // Round-trip through write_map / read_map.
+            std::ostringstream out;
+            write_map(out, rec, true);
+            assert(out.str().find("hole 0x80000000-0xffffffff") != std::string::npos);
+            assert(out.str().find("interleave 3 14 0x0 df4_hash 0x7") != std::string::npos);
+            std::istringstream in(out.str());
+            const auto rt = read_map(in);
+            verify(sets, rt);
+        }
+
+        // 3. DF4_NPS4_3CHAN_HASH on NUMA Node 1 (base = 98 GiB = 0x1880000000, odd-GiB test + >4 GiB base)
+        //    and multi-NUMA NPS4 (Node 0 + Node 1) automatic range split recovery.
+        {
+            std::mt19937_64 rng(0x935402ULL);
+            const uint64_t n0_off = 0x40000000ULL;      // 1 GiB odd-GiB offset (flips bit 30!)
+            const uint64_t n1_off = 0x1880000000ULL;    // 98 GiB = 96 GiB + 2 GiB hole
+            const size_t per_node = 3 * 16;             // 4 UMC bits = 16 banks/ch -> 48 banks/node
+            const std::vector<uint64_t> f4(umc_fns.begin(), umc_fns.begin() + 4);
+            auto eval4 = [&](uint64_t norm) -> uint64_t {
+                uint64_t c = 0;
+                for (size_t i = 0; i < 4; ++i) c |= uint64_t(parity(norm & f4[i])) << i;
+                return c;
+            };
+            BankSets n0(per_node), n1(per_node);
+            while (std::any_of(n0.begin(), n0.end(), [](const std::vector<uint64_t>& s) { return s.size() < 40; })) {
+                const uint64_t ch = rng() % 3;
+                const uint64_t norm = ((2ULL << 30) + (rng() % (8ULL << 30))) & ~63ULL;
+                const uint64_t pa = df4_denorm(norm, ch, 3, 7) + n0_off;
+                const uint64_t bid = ch * 16 + eval4(norm);
+                if (n0[bid].size() < 40) n0[bid].push_back(pa);
+            }
+            while (std::any_of(n1.begin(), n1.end(), [](const std::vector<uint64_t>& s) { return s.size() < 40; })) {
+                const uint64_t ch = rng() % 3;
+                const uint64_t norm = ((1ULL << 30) + (rng() % (8ULL << 30))) & ~63ULL;
+                const uint64_t pa = df4_denorm(norm, ch, 3, 7) + n1_off;
+                const uint64_t bid = ch * 16 + eval4(norm);
+                if (n1[bid].size() < 40) n1[bid].push_back(pa);
+            }
+            // Single node with odd-GiB offset (tests bit-30 inversion in detect_interleave).
+            const auto rec0 = recover(n0, {}, uniform);
+            assert(rec0.size() == 1 && rec0[0].interleave.is_df4_np2() &&
+                   rec0[0].interleave.ways == 3 && rec0[0].interleave.offset == n0_off);
+            verify(n0, rec0);
+
+            // Single node at 98 GiB >4 GiB NUMA base (even when first 3 GiB of Node 1 aren't sampled).
+            // Note: 98 GiB - 2 GiB = 96 GiB = 3 * 2^35, so offset 2 GiB and 98 GiB are bit-identical
+            // on norm bits [34:0] across the entire 96 GiB node; verify both training and unseen PAs
+            // including addresses below min_addr and above max_addr (no over-tight sample clamping).
+            const auto rec1 = recover(n1, {}, uniform);
+            assert(rec1.size() == 1 && rec1[0].interleave.is_df4_np2() &&
+                   rec1[0].interleave.ways == 3 && rec1[0].interleave.hash_ctl == 7);
+            assert(rec1[0].first == std::max<uint64_t>(rec1[0].interleave.offset, uint64_t(1) << 32) &&
+                   rec1[0].last == UINT64_MAX);
+            verify(n1, rec1);
+            for (int u = 0; u < 200; ++u) {
+                const uint64_t ch = rng() % 3;
+                const uint64_t norm = ((u < 50 ? 0ULL : (10ULL << 30)) + (rng() % (1ULL << 30))) & ~63ULL;
+                const uint64_t pa = df4_denorm(norm, ch, 3, 7) + n1_off;
+                const uint64_t bid = ch * 16 + eval4(norm);
+                assert(bank_id(rec1, pa) == bank_id(rec1, n1[bid].front()));
+            }
+
+            // Combined 2-node NPS4 dataset automatically splits into 2 DF4 3-channel regions.
+            BankSets both = n0;
+            both.insert(both.end(), n1.begin(), n1.end());
+            const auto rec_both = recover(both, {}, automatic);
+            assert(rec_both.size() == 2);
+            assert(rec_both[0].interleave.is_df4_np2() && rec_both[1].interleave.is_df4_np2());
+            verify(both, rec_both);
+        }
+
+        // 4. DF4_NPS2_6CHAN_HASH (ctl=0x7, 2 GiB offset), DF4_NPS1_12CHAN_HASH (ctl=0x7, 2 GiB offset),
+        //    and DF4_NPS2_5CHAN_HASH (ctl=0x5, offset=0).
+        {
+            std::mt19937_64 rng(0x935406ULL);
+            const std::vector<uint64_t> f3 = {
+                (1ULL << 10) | (1ULL << 20) | (1ULL << 25),
+                (1ULL << 11) | (1ULL << 21) | (1ULL << 26),
+                (1ULL << 9)  | (1ULL << 22) | (1ULL << 27),
+            };
+            auto eval3 = [&](uint64_t norm) -> uint64_t {
+                uint64_t c = 0;
+                for (size_t i = 0; i < 3; ++i) c |= uint64_t(parity(norm & f3[i])) << i;
+                return c;
+            };
+            struct Case { uint64_t ways; unsigned ctl; uint64_t off; };
+            const Case cases[] = {
+                {6, 7, 0x80000000ULL},
+                {12, 7, 0x80000000ULL},
+                {5, 5, 0ULL},
+            };
+            for (const auto& tc : cases) {
+                BankSets sets(size_t(tc.ways) * 8);
+                while (std::any_of(sets.begin(), sets.end(), [](const std::vector<uint64_t>& s) { return s.size() < 36; })) {
+                    const uint64_t ch = rng() % tc.ways;
+                    const uint64_t norm = ((1ULL << 30) + (rng() % (4ULL << 30))) & ~63ULL;
+                    const uint64_t pa = df4_denorm(norm, ch, tc.ways, tc.ctl) + tc.off;
+                    const uint64_t bid = ch * 8 + eval3(norm);
+                    if (sets[bid].size() < 36) sets[bid].push_back(pa);
+                }
+                const auto rec = recover(sets, {}, uniform);
+                assert(rec.size() == 1);
+                assert(rec[0].interleave.is_df4_np2() && rec[0].interleave.ways == tc.ways &&
+                       rec[0].interleave.hash_ctl == tc.ctl && rec[0].interleave.offset == tc.off);
+                verify(sets, rec);
+                std::ostringstream out;
+                write_map(out, rec, true);
+                std::istringstream in(out.str());
+                verify(sets, read_map(in));
+            }
+        }
+
+        // 5. EPYC 9354P-style 4-node NPS4 single-region recovery (interleave 3 df4_hash 0x7 +
+        //    NUMA node bits 34,35 + subchannel + BG + bank) and hierarchy detection:
+        //    (a) range covers [0x100000000, UINT64_MAX] (not clamped to observed samples),
+        //    (b) multi-CPU NUMA latency vectors recover 12 channels (3 * 4) + 24 subchannels,
+        //    (c) pairwise-only timings promote {34,35} to 12 channels when inner subchannels exist,
+        //    (d) single-node 3-channel DDR5 keeps subchannels as Subchannel (3 channels, 6 subchannels).
+        {
+            std::mt19937_64 rng(0x935404ULL);
+            const uint64_t hole_off = 0x80000000ULL;
+            // Compact EPYC-like DDR5 geometry: 2 bank-in-BG + 1 BG + 1 subch + 2 NUMA = 6 local bits
+            // -> 64 banks/ch * 3 interleave ch = 192 banks across 4 NUMA nodes (12 physical channels).
+            const std::vector<uint64_t> epyc_fns = {
+                bits({10, 18, 23, 28, 33}), // bank-within-BG 0
+                bits({11, 19, 24, 29}),     // bank-within-BG 1
+                bits({8, 20, 25, 30}),      // BG-within-subchannel 0
+                bits({6, 8, 10, 11}),       // subchannel-within-channel
+                bits({34}),                 // NUMA node bit 0 (channel)
+                bits({35}),                 // NUMA node bit 1 (channel)
+            };
+            auto eval_epyc = [&](uint64_t norm) -> uint64_t {
+                uint64_t c = 0;
+                for (size_t i = 0; i < epyc_fns.size(); ++i)
+                    c |= uint64_t(parity(norm & epyc_fns[i])) << i;
+                return c;
+            };
+            const size_t n_banks = 3 * 64;
+            BankSets epyc_sets(n_banks);
+            while (std::any_of(epyc_sets.begin(), epyc_sets.end(),
+                               [](const std::vector<uint64_t>& s) { return s.size() < 32; })) {
+                const uint64_t ch = rng() % 3;
+                const uint64_t node = rng() % 4;
+                // Sample strictly inside [4 GiB, 14 GiB) of each 16 GiB channel (matching real EPYC partial hugepages,
+                // covering (bit33,bit32) in {01,10,11} while leaving [0,4 GiB) and [14,16 GiB) unsampled).
+                const uint64_t local_norm = ((4ULL << 30) + (rng() % (10ULL << 30))) & ~63ULL;
+                const uint64_t norm = (node << 34) | local_norm;
+                const uint64_t pa = df4_denorm(norm, ch, 3, 7) + hole_off;
+                const uint64_t bid = ch * 64 + eval_epyc(norm);
+                if (epyc_sets[bid].size() < 32) epyc_sets[bid].push_back(pa);
+            }
+
+            // (a) Recover single region covering all high memory >= 4 GiB.
+            const auto rec = recover(epyc_sets, {}, uniform);
+            assert(rec.size() == 1);
+            assert(rec[0].first == (1ULL << 32) && rec[0].last == UINT64_MAX);
+            assert(rec[0].interleave.is_df4_np2() && rec[0].interleave.ways == 3 &&
+                   rec[0].interleave.offset == hole_off && rec[0].interleave.hash_ctl == 7);
+            assert(rec[0].bank_count() == n_banks);
+            verify(epyc_sets, rec);
+            // Verify valid high-memory PAs outside the sampled hugepage window (e.g. 4 GiB and 190 GiB).
+            for (uint64_t test_pa : {0x100000000ULL, 0x2f80000000ULL}) {
+                const uint64_t expected_ch = rec[0].interleave.channel_of(test_pa);
+                const uint64_t expected_norm = rec[0].interleave.transform(test_pa);
+                const uint64_t expected_bid = expected_ch * 64 + eval_epyc(expected_norm);
+                assert(bank_id(rec, test_pa) == bank_id(rec, epyc_sets[expected_bid].front()));
+            }
+
+            // Build synthetic timing matrices:
+            //   same-BG: +30, same-subch diff-BG: +8, same-channel diff-subch: +0, cross-NUMA: +0
+            //   plus 4D NUMA latency vectors (local node=29, remote nodes=41).
+            std::mt19937 hrng(0x935405u);
+            std::normal_distribution<double> hnoise(0.0, 0.5);
+            std::vector<std::vector<double>> timings(n_banks, std::vector<double>(n_banks, 0.0));
+            std::vector<std::vector<double>> pw_timings(n_banks, std::vector<double>(n_banks, 0.0));
+            std::vector<std::vector<double>> lat_vecs(n_banks, std::vector<double>(4, 0.0));
+            for (size_t i = 0; i < n_banks; ++i) {
+                const uint64_t ch_i = i / 64;
+                const uint64_t code_i = i % 64;
+                const uint64_t node_i = (code_i >> 4) & 3;
+                const uint64_t sc_i = (code_i >> 3) & 7;
+                const uint64_t bg_i = (code_i >> 2) & 15;
+                for (size_t c = 0; c < 4; ++c)
+                    lat_vecs[i][c] = (c == node_i ? 29.0 : 41.0) + hnoise(hrng);
+                for (size_t j = i + 1; j < n_banks; ++j) {
+                    const uint64_t ch_j = j / 64;
+                    const uint64_t code_j = j % 64;
+                    const uint64_t node_j = (code_j >> 4) & 3;
+                    const uint64_t sc_j = (code_j >> 3) & 7;
+                    const uint64_t bg_j = (code_j >> 2) & 15;
+                    const double n = hnoise(hrng);
+                    double t = 400.0 + n;
+                    if (ch_i == ch_j && node_i == node_j) {
+                        if (bg_i == bg_j) t += 30.0;
+                        else if (sc_i == sc_j) t += 8.0;
+                    }
+                    timings[i][j] = timings[j][i] = t;
+
+                    // Pairwise-only version matching real DDR5 contention: larger channel
+                    // cliff (+16) with a finer inner subchannel delta (+5 -> +21).
+                    double tp = 400.0 + n;
+                    if (ch_i == ch_j && node_i == node_j) {
+                        if (bg_i == bg_j) tp += 45.0;
+                        else if (sc_i == sc_j) tp += 21.0;
+                        else tp += 16.0;
+                    }
+                    pw_timings[i][j] = pw_timings[j][i] = tp;
+                }
+            }
+
+            // (b) Multi-CPU latency vectors + BG/subch pairwise timings -> 12 channels, 24 subchannels, 48 BGs.
+            {
+                auto h_rec = rec;
+                const auto h_res = recover_hierarchy(epyc_sets, h_rec, timings,
+                                                     BankGroupOptions(), nullptr, &lat_vecs);
+                assert(h_res.size() == 1);
+                assert(h_res[0].channel_found && h_res[0].channels == 12 && h_rec[0].channel_bits == 2);
+                assert(h_res[0].subchannel_found && h_res[0].subchannels == 24 && h_rec[0].subchannel_bits == 3);
+                assert(h_res[0].bank_group.found && h_res[0].bank_group.bank_groups == 48 &&
+                       h_rec[0].bank_group_bits == 4);
+                assert(h_rec[0].channel_count() == 12);
+                assert(h_rec[0].subchannel_count() == 24);
+                assert(h_rec[0].bank_group_count() == 48);
+                // Verify all 12 physical channels get distinct channel_id values and round-trip cleanly.
+                std::set<uint64_t> ch_ids, sc_ids;
+                for (const auto& s : epyc_sets) {
+                    const uint64_t a = s.front();
+                    ch_ids.insert(channel_id(h_rec, a));
+                    sc_ids.insert(subchannel_id(h_rec, a));
+                    assert(bank_id(h_rec, a) / 16 == channel_id(h_rec, a));
+                    assert(bank_id(h_rec, a) / 8 == subchannel_id(h_rec, a));
+                    assert(bank_id(h_rec, a) / 4 == bank_group_id(h_rec, a));
+                }
+                assert(ch_ids.size() == 12 && sc_ids.size() == 24);
+                std::ostringstream out;
+                write_map(out, h_rec, true);
+                std::istringstream in(out.str());
+                const auto rt = read_map(in);
+                assert(rt[0].channel_count() == 12 && rt[0].subchannel_count() == 24 &&
+                       rt[0].bank_group_count() == 48);
+                verify(epyc_sets, rt);
+            }
+
+            // (c) Pairwise-only timings (no latency vectors) -> tier promotion lifts {34,35} to 12 channels.
+            {
+                auto h_rec = rec;
+                const auto h_res = recover_hierarchy(epyc_sets, h_rec, pw_timings);
+                assert(h_res.size() == 1);
+                assert(h_res[0].channel_found && h_res[0].channels == 12 && h_rec[0].channel_bits == 2);
+                assert(h_res[0].subchannel_found && h_res[0].subchannels == 24 && h_rec[0].subchannel_bits == 3);
+                assert(h_res[0].bank_group.found && h_res[0].bank_group.bank_groups == 48);
+                assert(h_rec[0].channel_count() == 12);
+            }
+
+            // (d) Single-node 3-channel DDR5 (node 0 only, 48 banks): must NOT falsely promote
+            //     the lone subchannel bit to channel (stays 3 channels, 6 subchannels, 12 BGs).
+            {
+                BankSets node0_sets;
+                std::vector<size_t> node0_idx;
+                for (size_t i = 0; i < n_banks; ++i) {
+                    if (((i % 64) >> 4) == 0) {
+                        node0_sets.push_back(epyc_sets[i]);
+                        node0_idx.push_back(i);
+                    }
+                }
+                const size_t n0 = node0_sets.size();
+                assert(n0 == 48);
+                std::vector<std::vector<double>> t0(n0, std::vector<double>(n0, 0.0));
+                std::vector<std::vector<double>> l0(n0, std::vector<double>(4, 0.0));
+                for (size_t a = 0; a < n0; ++a) {
+                    l0[a] = lat_vecs[node0_idx[a]];
+                    for (size_t b = a + 1; b < n0; ++b)
+                        t0[a][b] = t0[b][a] = timings[node0_idx[a]][node0_idx[b]];
+                }
+                auto rec0 = recover(node0_sets, {}, uniform);
+                assert(rec0.size() == 1 && rec0[0].first == (1ULL << 32) && rec0[0].last == UINT64_MAX);
+                const auto h0 = recover_hierarchy(node0_sets, rec0, t0, BankGroupOptions(), nullptr, &l0);
+                assert(h0.size() == 1);
+                assert(!h0[0].channel_found && rec0[0].channel_bits == 0);
+                assert(h0[0].subchannel_found && h0[0].subchannels == 6 && rec0[0].subchannel_bits == 1);
+                assert(h0[0].bank_group.found && h0[0].bank_group.bank_groups == 12);
+                assert(rec0[0].channel_count() == 3 && rec0[0].subchannel_count() == 6);
+            }
+        }
+    }
+
+    // Row and column bitmask inference (re/row_col_masks.h) via GF(2) duality.
+    {
+        auto gen_row_hits = [](const std::vector<uint64_t>& basis_vecs) {
+            std::vector<uint64_t> diffs;
+            const size_t k = basis_vecs.size();
+            for (size_t mask = 1; mask < (1ULL << k); ++mask) {
+                uint64_t v = 0;
+                for (size_t i = 0; i < k; ++i)
+                    if ((mask >> i) & 1ULL) v ^= basis_vecs[i];
+                diffs.push_back(v);
+            }
+            return diffs;
+        };
+
+        // 1. Raspberry Pi 5 (8 GiB, 16 banks = {12, 30, 31, 32}, 4 KiB row -> col 0..11, row 13..29).
+        {
+            Region r;
+            r.functions = {bits({12}), bits({30}), bits({31}), bits({32})};
+            const auto diffs = gen_row_hits({bits({6}), bits({7}), bits({8}), bits({9}), bits({10}), bits({11})});
+            const int top = region_top_bit(r, 8ULL << 30);
+            assert(top == 32);
+            const auto m = infer_row_col_masks(diffs, r, 64, top);
+            assert(m.valid && m.bank_consistent);
+            assert(m.col_bits_count == 12 && m.col_bit_mask == 0xfffULL);
+            assert(m.bank_bits_count == 4 && m.bank_bit_mask == (bits({12, 30, 31, 32})));
+            assert(m.row_bits_count == 17 && m.row_bit_mask == (((1ULL << 17) - 1) << 13));
+            assert((m.col_bit_mask & m.bank_bit_mask) == 0 &&
+                   (m.col_bit_mask & m.row_bit_mask) == 0 &&
+                   (m.bank_bit_mask & m.row_bit_mask) == 0);
+            assert((m.col_bit_mask | m.bank_bit_mask | m.row_bit_mask) == ((1ULL << 33) - 1));
+            assert(format_bit_ranges(m.col_bit_mask) == "0-11");
+            assert(format_bit_ranges(m.row_bit_mask) == "13-29");
+        }
+
+        // 2. AMD Ryzen 9 9900X (64 GiB DDR5, 4 KiB row, non-contiguous col bits 0-5, 7, 14-18, row 20-35).
+        {
+            Region r;
+            r.addr_offset = AddressOffset(0x80000000ULL, 0);
+            r.functions = {
+                bits({12, 21, 26, 31}),
+                bits({11, 20, 25, 30, 35}),
+                bits({9, 22, 27, 32}),
+                bits({10, 23, 28, 33}),
+                bits({13, 24, 29, 34}),
+                bits({19}),
+                bits({6, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35}),
+                bits({8}),
+            };
+            auto diffs = gen_row_hits({bits({7}), bits({14}), bits({15}), bits({16}), bits({17}), bits({18})});
+            // Inject 1 stray timing outlier flipping row bit 25: outlier filter must reject it.
+            diffs.push_back(bits({7, 25}));
+            const int top = region_top_bit(r, 64ULL << 30);
+            assert(top == 35);
+            const auto m = infer_row_col_masks(diffs, r, 64, top);
+            assert(m.valid && m.bank_consistent);
+            assert(m.col_bits_count == 12 && format_bit_ranges(m.col_bit_mask) == "0-5, 7, 14-18");
+            assert(m.bank_bits_count == 8 && format_bit_ranges(m.bank_bit_mask) == "6, 8-13, 19");
+            assert(m.row_bits_count == 16 && format_bit_ranges(m.row_bit_mask) == "20-35");
+        }
+
+        // 3. Intel Skylake/Coffee Lake DDR4 (48 GiB Flex Region 0, 8 KiB row, bank-XOR coupling
+        //    column bit 7 with BG0 bit 14 and channel selector 8^9^12^13^18^19 + region selector 35).
+        {
+            Region r;
+            r.selectors = {Selector{bits({35}), 0}, Selector{bits({8, 9, 12, 13, 18, 19}), 0}};
+            r.functions = {
+                bits({7, 14}), bits({15, 20}), bits({16, 21}),
+                bits({17, 22}), bits({18, 23}), bits({19, 24}),
+            };
+            const auto diffs = gen_row_hits({
+                bits({6}), bits({7, 14}), bits({8, 9}), bits({8, 12}), bits({8, 13}),
+                bits({10}), bits({11}),
+            });
+            const int top = region_top_bit(r, 48ULL << 30);
+            assert(top == 35);
+            const auto m = infer_row_col_masks(diffs, r, 64, top);
+            assert(m.valid && m.bank_consistent);
+            assert(m.col_bits_count == 13 && format_bit_ranges(m.col_bit_mask) == "0-12");
+            assert(m.bank_bits_count == 8 && format_bit_ranges(m.bank_bit_mask) == "13-19, 35");
+            assert(m.row_bits_count == 15 && format_bit_ranges(m.row_bit_mask) == "20-34");
+        }
+
+        // 4. Standalone mode (empty Region): recovers column bits only without crashing.
+        {
+            const auto diffs = gen_row_hits({bits({6}), bits({7}), bits({8}), bits({9}), bits({10})});
+            const auto m = infer_row_col_masks(diffs, Region(), 64, 0);
+            assert(m.valid && m.col_bits_count == 11 && format_bit_ranges(m.col_bit_mask) == "0-10");
+            assert(m.bank_bits_count == 0 && m.row_bits_count == 0);
         }
     }
 
