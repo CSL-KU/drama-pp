@@ -251,3 +251,48 @@ SDRAM_BANKLOW = 1 (default):
 	10 11 14 16 17 19 22 24 26 27 29 31
 	7 9 10 11 17 18 21 24 26 27 30 32
 	9 12 13 15 18 20 21 23 25 28 30 32
+
+## 13th Gen Intel(R) Core(TM) i9-13900K (Raptor Lake, 2x 32 GiB DDR5; 2 ranks/dimm; 256 banks)
+
+	# Bank-within-BG (2 bits)
+	19 25 29
+	18 24 28 32	
+	# BG-within-rank (3 bits)
+	8 13 20	
+	15 21 26 30	
+	16 22 27 31	
+	# Rank-within-channel (1 bit)
+	17 23
+	# Channel / memory controller (2 bits)
+	9 14 20	
+	9 10 13 19
+
+## Intel(R) Xeon(R) CPU Max 9462 (HBM2e: 4 x 16 GB stacks;  Per stack: 8 DRAM dies, 2 channels/die; 8 stack channels x 2 ranks/channel x 2 pseudochannels/channel x 4 bank groups/pseudochannel/rank x 4 banks/group = 512 banks/stack)
+
+    # Bank-within-BG (2 bits)
+	15
+	17
+	# BG-within-channel (4 bits)
+	6
+	12
+	14
+	18
+	# Channel / memory controller (3 bits)
+	8 14 22
+	9 15 23
+	10 16 24
+
+## AMD EPYC 9354P 32-Core (3x 16 GiB DDR5 dimm, 1 rank/dimm; 192 banks)
+
+	interleave 3 14 0x80000000 df4 8 14 16 21 30
+	# Bank-within-BG (2 bits)
+	11 19 24 29
+	10 18 23 28 33
+
+	# BG-within-subchannel (3 bits)
+	8 20 25 30
+	9 21 26 31
+	12 22 27 32
+
+	# Subchannel (1 bit)
+	6 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33
