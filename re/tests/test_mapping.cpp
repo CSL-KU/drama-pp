@@ -3891,5 +3891,222 @@ int main() {
         }
     }
 
+    // Intel Sapphire Rapids (Xeon Max 9462) DDR5 256-bank NUMA-node model:
+    //   2 channels (8^14^22) x 2 sub-channels (6) x 16 BGs/sub-ch x 4 banks/BG ({15, 22^32}).
+    // Covers all failure modes observed on SPR:
+    //   1. Global PCI-hole offset (0x80000000) vs spurious mid-region hole with sparse timing outliers.
+    //   2. Stage-2 streaming reads where same-subchannel plateau (+7.0) compresses k=4 rel_gap to 20%.
+    //   3. Stage-3 half-duplex R/W channel separation for 128-bank channels (kernel_dim=7), both
+    //      when all 127 same-channel diffs are elevated and when only the 64-diff sibling-subchannel
+    //      affine coset (b7=0, b0=1) spikes to +4000..+5200.
+    //   4. Dominant-PA lookup in try_detect_channels when banks[i][0] is an outlier.
+    {
+        const uint64_t pci_off = 0x80000000ULL;
+        const std::vector<uint64_t> spr_masks = {
+            bits({6}),           // b0: sub-channel
+            bits({15}),          // b1: bank-within-BG
+            bits({16}),          // b2: BG/rank
+            bits({9, 30}),       // b3: BG/rank
+            bits({20, 31}),      // b4: BG/rank
+            bits({22, 32}),      // b5: bank-within-BG
+            bits({21, 34}),      // b6: BG/rank
+            bits({8, 14, 22}),   // b7: channel
+        };
+        BankSets spr_sets(256);
+        uint64_t rng = 0x51a9f00d12345678ULL;
+        auto next_u64 = [&]() {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            return rng;
+        };
+        // Generate PAs mimicking SPR NUMA node 2: ~1% below 0x8980000000 (546..550 GiB),
+        // empty gap 0x8980000000..0x8affffffff, ~99% in 0x8b00000000..0xc700000000.
+        for (int s = 0; s < 16000; ++s) {
+            uint64_t pa = 0;
+            if ((s % 100) == 0) {
+                pa = 0x88c0000000ULL + ((next_u64() % (0x00b0000000ULL >> 6)) << 6);
+            } else {
+                pa = 0x8b00000000ULL + ((next_u64() % (0x3c00000000ULL >> 6)) << 6);
+            }
+            const uint64_t adj = pa - pci_off;
+            const uint64_t c = eval_masks(adj, spr_masks);
+            if (spr_sets[c].size() < 48) spr_sets[c].push_back(pa);
+        }
+        for (size_t i = 0; i < 256; ++i) assert(spr_sets[i].size() >= 20);
+
+        // Inject 5 timing outliers (including index 0 of banks 39 and 73 to test dominant PA lookup).
+        spr_sets[39][0] ^= bits({15, 20});
+        spr_sets[73][0] ^= bits({6, 16});
+        spr_sets[100][5] ^= bits({8});
+        spr_sets[150][7] ^= bits({22});
+        spr_sets[200][9] ^= bits({30});
+
+        SolverOptions spr_opts;
+        spr_opts.max_outlier_rate = 0.02;
+        const auto spr_rec = recover(spr_sets, {}, spr_opts);
+        assert(spr_rec.size() == 1);
+        assert(!spr_rec[0].addr_offset.is_hole());
+        assert(spr_rec[0].addr_offset.enabled() && spr_rec[0].addr_offset.subtract == pci_off);
+        assert(spr_rec[0].functions.size() == 8);
+        assert(count_mismatches(spr_sets, spr_rec).first == 5);
+
+        // Build Stage-2 streaming-read timing matrix (32 coprime-stride anchors x 256 banks):
+        //   - diff-channel (b7=1): 29.0 +/- 0.3
+        //   - same-channel diff-subch (b7=0, b0=1): 29.3 +/- 0.3
+        //   - same-subch diff-BG (b7=0, b0=0): 36.0 +/- 0.3 (+6.9..+7.1 plateau!)
+        //   - same-BG (b7=0, b0=0, only b1/b5 differ):
+        //       0x02 (+14.7), 0x22 (+10.2), 0x20 (+8.8) -> rel_gap = 1.7 / 8.5 = 20.0%!
+        const size_t n = 256;
+        std::vector<std::vector<double>> rd_timings(n, std::vector<double>(n, 0.0));
+        auto noise = [&]() { return (double(int(next_u64() % 61) - 30)) * 0.01; };
+        const size_t step = 161; // gcd(161, 256) == 1
+        for (size_t k = 0; k < 32; ++k) {
+            const size_t a = (k * step) % n;
+            for (size_t b = 0; b < n; ++b) {
+                if (a == b || rd_timings[a][b] > 0.0) continue;
+                const uint64_t d = a ^ b;
+                double t = 29.0;
+                if ((d & 0x80) == 0) {
+                    if ((d & 0x01) == 0) {
+                        if (d == 0x02) t = 29.0 + 14.7;
+                        else if (d == 0x22) t = 29.0 + 10.2;
+                        else if (d == 0x20) t = 29.0 + 8.8;
+                        else t = 29.0 + 6.9;
+                    } else {
+                        t = 29.0 + 0.3;
+                    }
+                }
+                t += noise();
+                rd_timings[a][b] = rd_timings[b][a] = t;
+            }
+        }
+
+        // (a) Stage 2 alone (flat movntdq): must recover 64 BGs ({15, 22^32} within-BG) and
+        //     promote the 4 sub-channels ({6, 8^14^22}) via L2.
+        {
+            std::vector<std::vector<double>> flat_nt(n, std::vector<double>(n, 0.0));
+            for (size_t k = 0; k < 32; ++k) {
+                const size_t a = (k * 8) % n;
+                for (size_t b = 0; b < n; ++b) {
+                    if (a == b || flat_nt[a][b] > 0.0) continue;
+                    flat_nt[a][b] = flat_nt[b][a] = 23.2 + noise();
+                }
+            }
+            const auto h = recover_region_hierarchy(
+                spr_sets, spr_rec[0], rd_timings, BankGroupOptions(), nullptr, nullptr, &flat_nt);
+            assert(h.bank_group.found && h.bank_group.bank_groups == 64 && h.bank_group.banks_per_group == 4);
+            assert(h.channel_found && h.channel_from_pairwise && h.channels == 4 && !h.subchannel_found);
+            assert(h.channel_bits == 2 && h.bank_group_bits == 6);
+            std::vector<uint64_t> ch_part(h.nested_functions.end() - 2, h.nested_functions.end());
+            assert(same_gf2_span(ch_part, {bits({6}), bits({8, 14, 22})}));
+        }
+
+        // (b) Stage 2 + Stage 3 R/W (Case I: all 127 same-channel diffs elevated, sibling SC higher):
+        //     must recover full 4-level hierarchy: 2 channels (8^14^22), 4 sub-channels (6),
+        //     64 BGs, 256 banks.
+        {
+            std::vector<std::vector<double>> rw_all(n, std::vector<double>(n, 0.0));
+            for (size_t k = 0; k < 16; ++k) {
+                const size_t a = (k * 16) % n;
+                for (size_t b = 0; b < n; ++b) {
+                    if (a == b || rw_all[a][b] > 0.0) continue;
+                    const uint64_t d = a ^ b;
+                    double t = 50.6 + noise() * 5.0;
+                    if ((d & 0x80) == 0) {
+                        t += ((d & 0x01) ? 4500.0 : 2200.0) + noise() * 400.0;
+                    }
+                    rw_all[a][b] = rw_all[b][a] = t;
+                }
+            }
+            const auto h = recover_region_hierarchy(
+                spr_sets, spr_rec[0], rd_timings, BankGroupOptions(), nullptr, nullptr, &rw_all);
+            assert(h.channel_found && h.channels == 2 && h.channel_bits == 1);
+            assert(h.subchannel_found && h.subchannels == 4 && h.subchannel_bits == 2);
+            assert(h.bank_group.found && h.bank_group.bank_groups == 64 && h.bank_group_bits == 6);
+            assert(h.nested_functions.back() == bits({8, 14, 22}));
+            assert(h.nested_functions[6] == bits({6}));
+
+            // Also verify standalone bank-level k=128 channel recovery (empty BG timings).
+            const std::vector<std::vector<double>> empty_t(n, std::vector<double>(n, 0.0));
+            const auto h_ch = recover_region_hierarchy(
+                spr_sets, spr_rec[0], empty_t, BankGroupOptions(), nullptr, nullptr, &rw_all);
+            assert(h_ch.channel_found && h_ch.channels == 2 && h_ch.channel_bits == 1);
+            assert(h_ch.nested_functions.back() == bits({8, 14, 22}));
+        }
+
+        // (c) Stage 2 + Stage 3 R/W (Case II: ONLY sibling-subchannel affine coset b7=0,b0=1 spikes
+        //     to +3500..+5200 while b7=0,b0=0 sits near baseline): test both 16-anchor bank mode and
+        //     64-BG-representative mode.
+        {
+            std::vector<std::vector<double>> rw_coset(n, std::vector<double>(n, 0.0));
+            for (size_t k = 0; k < 16; ++k) {
+                const size_t a = (k * 16) % n;
+                for (size_t b = 0; b < n; ++b) {
+                    if (a == b || rw_coset[a][b] > 0.0) continue;
+                    const uint64_t d = a ^ b;
+                    double t = 50.6 + noise() * 5.0;
+                    if ((d & 0x80) == 0 && (d & 0x01) == 1) {
+                        t += 4200.0 + double((d * 37) % 1000) + noise() * 100.0;
+                    } else if ((d & 0x80) == 0) {
+                        t += 20.0 + noise() * 10.0;
+                    }
+                    rw_coset[a][b] = rw_coset[b][a] = t;
+                }
+            }
+            const auto h = recover_region_hierarchy(
+                spr_sets, spr_rec[0], rd_timings, BankGroupOptions(), nullptr, nullptr, &rw_coset);
+            assert(h.channel_found && h.channels == 2 && h.channel_bits == 1);
+            assert(h.subchannel_found && h.subchannels == 4 && h.subchannel_bits == 2);
+            assert(h.bank_group.found && h.bank_group.bank_groups == 64 && h.bank_group_bits == 6);
+            assert(h.nested_functions.back() == bits({8, 14, 22}));
+            assert(h.nested_functions[6] == bits({6}));
+
+            // BG-representative dense mode (1 rep per BG = 64 reps, cross-BG pairs only).
+            std::vector<std::vector<double>> rw_bg_rep(n, std::vector<double>(n, 0.0));
+            std::vector<size_t> bg_reps;
+            for (size_t code = 0; code < n; ++code) {
+                if ((code & 0x22) == 0) bg_reps.push_back(code); // 1 rep per BG (b1=0, b5=0)
+            }
+            assert(bg_reps.size() == 64);
+            for (size_t i = 0; i < bg_reps.size(); ++i) {
+                for (size_t j = i + 1; j < bg_reps.size(); ++j) {
+                    const size_t a = bg_reps[i], b = bg_reps[j];
+                    const uint64_t d = a ^ b;
+                    double t = 50.6 + noise() * 5.0;
+                    if ((d & 0x80) == 0 && (d & 0x01) == 1) {
+                        t += 4200.0 + double((d * 37) % 1000) + noise() * 100.0;
+                    } else if ((d & 0x80) == 0) {
+                        t += 20.0 + noise() * 10.0;
+                    }
+                    rw_bg_rep[a][b] = rw_bg_rep[b][a] = t;
+                }
+            }
+            const auto h_rep = recover_region_hierarchy(
+                spr_sets, spr_rec[0], rd_timings, BankGroupOptions(), nullptr, nullptr, &rw_bg_rep);
+            assert(h_rep.channel_found && h_rep.channels == 2 && h_rep.channel_bits == 1);
+            assert(h_rep.subchannel_found && h_rep.subchannels == 4 && h_rep.subchannel_bits == 2);
+            assert(h_rep.bank_group.found && h_rep.bank_group.bank_groups == 64 && h_rep.bank_group_bits == 6);
+            assert(h_rep.nested_functions.back() == bits({8, 14, 22}));
+            assert(h_rep.nested_functions[6] == bits({6}));
+        }
+
+        // (d) Dominant-PA check in try_detect_channels: serialized latencies with 2 channels
+        //     must still see all 256 unique units even though banks[39][0] and banks[73][0] are outliers.
+        {
+            std::vector<std::vector<double>> lats(n, std::vector<double>(1, 0.0));
+            for (size_t i = 0; i < n; ++i) {
+                lats[i][0] = ((i & 0x80) ? 200.0 : 180.0) + noise();
+            }
+            const auto h = recover_region_hierarchy(
+                spr_sets, spr_rec[0], rd_timings, BankGroupOptions(), nullptr, &lats, nullptr);
+            assert(h.channel_found && h.channels == 2 && h.channel_bits == 1);
+            assert(h.subchannel_found && h.subchannels == 4 && h.subchannel_bits == 2);
+            assert(h.bank_group.found && h.bank_group.bank_groups == 64 && h.bank_group_bits == 6);
+            assert(h.nested_functions.back() == bits({8, 14, 22}));
+            assert(h.nested_functions[6] == bits({6}));
+        }
+    }
+
     std::cout << "Mapping solver and format tests passed\n";
 }

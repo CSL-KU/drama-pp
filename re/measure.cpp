@@ -412,6 +412,28 @@ static void warmup_clocks(const std::vector<std::vector<addrpair>>& live_sets, d
     }
 }
 
+// Return a physical address from `set` that lies in `reg` and matches the set's
+// dominant bank color under `reg` (avoiding single-address timing outliers at index 0).
+static uint64_t dominant_bank_pa(const std::vector<uint64_t>& set, const drama::Region& reg) {
+    std::map<uint64_t, size_t> freq;
+    std::map<uint64_t, uint64_t> rep_pa;
+    uint64_t best_color = 0;
+    size_t best_cnt = 0;
+    uint64_t fallback_pa = 0;
+    for (uint64_t a : set) {
+        if (!reg.contains(a)) continue;
+        if (fallback_pa == 0) fallback_pa = a;
+        const uint64_t c = reg.color(a);
+        const size_t cnt = ++freq[c];
+        if (cnt == 1) rep_pa[c] = a;
+        if (cnt > best_cnt) {
+            best_cnt = cnt;
+            best_color = c;
+        }
+    }
+    return best_cnt ? rep_pa[best_color] : fallback_pa;
+}
+
 // Probe inter-bank pairwise latencies on live bank sets to detect bank groups
 // and sub-channels. Probing is performed per region (avoiding wasted cross-region
 // pairs): dense all-pairs for regions with <= 128 banks, or 32 anchors per region
@@ -549,8 +571,7 @@ static std::vector<std::vector<double>> probe_bank_groups(
             // Collect up to reps_per_bg representative banks per (channel, bg_code).
             std::map<std::pair<uint64_t, uint64_t>, std::vector<size_t>> by_bg;
             for (size_t idx : region_banks[r]) {
-                uint64_t pa = 0;
-                for (auto a : banks[idx]) if (reg.contains(a)) { pa = a; break; }
+                const uint64_t pa = dominant_bank_pa(banks[idx], reg);
                 const uint64_t adj = reg.addr_offset.apply(pa);
                 const uint64_t ch = (reg.interleave.enabled() && !reg.interleave.has_channel)
                                         ? reg.interleave.channel_of(adj) : 0;
@@ -1326,8 +1347,7 @@ static void probe_x86_nt_bg_dense(
     std::map<std::pair<uint64_t, uint64_t>, std::vector<size_t>> by_bg;
     for (const auto& kv : by_deg) {
         const size_t idx = kv.second;
-        uint64_t pa = 0;
-        for (auto a : banks[idx]) if (orig_reg.contains(a)) { pa = a; break; }
+        const uint64_t pa = dominant_bank_pa(banks[idx], orig_reg);
         const uint64_t adj = orig_reg.addr_offset.apply(pa);
         const uint64_t ch = (orig_reg.interleave.enabled() && !orig_reg.interleave.has_channel)
                                 ? orig_reg.interleave.channel_of(adj) : 0;
@@ -1395,8 +1415,7 @@ static std::vector<std::vector<double>> probe_x86_bank_groups_read(
         std::map<uint64_t, std::vector<size_t>> by_ch;
         for (size_t idx : rb) {
             if (bank_lines[idx].size() < 256) continue;
-            uint64_t pa = 0;
-            for (uint64_t a : banks[idx]) if (reg.contains(a)) { pa = a; break; }
+            const uint64_t pa = dominant_bank_pa(banks[idx], reg);
             uint64_t ch_key = 0;
             if (!ch_masks.empty()) {
                 ch_key = drama::eval_masks(reg.transform(pa), ch_masks);
@@ -1533,8 +1552,7 @@ static std::vector<std::vector<double>> probe_x86_channels_rw(
             std::map<std::pair<uint64_t, uint64_t>, std::vector<size_t>> by_bg;
             for (size_t idx : rb) {
                 if (bank_lines[idx].size() < 256) continue;
-                uint64_t pa = 0;
-                for (auto a : banks[idx]) if (reg.contains(a)) { pa = a; break; }
+                const uint64_t pa = dominant_bank_pa(banks[idx], reg);
                 const uint64_t adj = reg.addr_offset.apply(pa);
                 const uint64_t ch = (reg.interleave.enabled() && !reg.interleave.has_channel)
                                         ? reg.interleave.channel_of(adj) : 0;
@@ -1830,8 +1848,7 @@ static void probe_arm64_bw_bg_dense(
     std::map<std::pair<uint64_t, uint64_t>, std::vector<size_t>> by_bg;
     for (const auto& kv : by_deg) {
         const size_t idx = kv.second;
-        uint64_t pa = 0;
-        for (auto a : banks[idx]) if (orig_reg.contains(a)) { pa = a; break; }
+        const uint64_t pa = dominant_bank_pa(banks[idx], orig_reg);
         const uint64_t adj = orig_reg.addr_offset.apply(pa);
         const uint64_t ch = (orig_reg.interleave.enabled() && !orig_reg.interleave.has_channel)
                                 ? orig_reg.interleave.channel_of(adj) : 0;
@@ -2023,14 +2040,25 @@ static std::vector<drama::HierarchyResult> run_hierarchy_recovery(
 
                 // Stage 3 fallback: for any region that still lacks channel separation
                 // (e.g. fast 1Rx8 DDR4-2600+ where single-bank movntdq/reads stay below
-                // channel peak or hit IMC WPQ coalescing), run a half-duplex Read-vs-Write
+                // channel peak or hit IMC WPQ coalescing), or where Stage 1 movntdq was
+                // flat and Stage 2 streaming reads promoted >= 4 DDR5 sub-channels to
+                // channels without a parent channel tier, run a half-duplex Read-vs-Write
                 // channel probe. Skip regions where ranks were already recovered without
                 // channels (all cross-rank diffs were slow, proving single-channel 2R/4R).
                 std::vector<bool> needs_rw(regions.size(), false);
                 bool any_rw = false;
                 for (size_t r = 0; r < regions.size(); ++r) {
-                    if (!needs_ch[r] || hier_results[r].channel_found) continue;
-                    if (hier_results[r].rank_found) continue;
+                    if (!needs_ch[r]) continue;
+                    const bool check_ddr5_parent =
+                        known_ch_masks[r].empty() &&
+                        hier_results[r].bank_group.found &&
+                        hier_results[r].channel_found &&
+                        hier_results[r].channel_from_pairwise &&
+                        !hier_results[r].subchannel_found &&
+                        hier_results[r].channels >= 4 &&
+                        hier_results[r].bank_group.bank_groups >= 16;
+                    if (hier_results[r].channel_found && !check_ddr5_parent) continue;
+                    if (!check_ddr5_parent && hier_results[r].rank_found) continue;
                     needs_rw[r] = true;
                     any_rw = true;
                 }

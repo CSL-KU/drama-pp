@@ -1080,9 +1080,27 @@ inline bool try_address_offset(const BankSets& local, const Region& region,
     if (candidates.empty()) return false;
 
     const std::vector<size_t> single_group(local.size(), 0);
+    auto count_region_mismatches = [&](const Region& reg) -> std::pair<size_t, size_t> {
+        size_t mismatches = 0, total = 0;
+        for (const auto& s : local) {
+            std::map<uint64_t, size_t> freq;
+            size_t best_cnt = 0;
+            for (auto a : s) {
+                ++total;
+                if (!reg.contains(a)) continue;
+                const size_t cnt = ++freq[reg.color(a)];
+                if (cnt > best_cnt) best_cnt = cnt;
+            }
+            mismatches += s.size() - best_cnt;
+        }
+        return std::make_pair(mismatches, total);
+    };
     auto try_pass = [&](double outlier_rate) -> bool {
         SolverOptions trial_opts = options;
         trial_opts.max_outlier_rate = outlier_rate;
+        bool found = false;
+        size_t best_mismatches = SIZE_MAX;
+        Region best_region;
         for (const auto& ao : candidates) {
             bool all_valid = true;
             for (const auto& s : local) {
@@ -1106,10 +1124,33 @@ inline bool try_address_offset(const BankSets& local, const Region& region,
                 if (min_addr >= four_gib && recovered.first < four_gib)
                     recovered.first = four_gib;
             }
-            if (!verify_recovered_region(local, recovered, outlier_rate))
+            if (!verify_recovered_region(local, recovered, trial_opts.max_outlier_rate))
                 continue;
 
-            result.push_back(std::move(recovered));
+            if (outlier_rate == 0.0) {
+                result.push_back(std::move(recovered));
+                return true;
+            }
+            const auto mm = count_region_mismatches(recovered);
+            const bool better = !found ||
+                                mm.first < best_mismatches ||
+                                (mm.first == best_mismatches &&
+                                 best_region.addr_offset.is_hole() &&
+                                 !recovered.addr_offset.is_hole());
+            if (better) {
+                found = true;
+                best_mismatches = mm.first;
+                best_region = std::move(recovered);
+                if (mm.second > 0) {
+                    const double tighter = double(best_mismatches) / double(mm.second);
+                    if (tighter < trial_opts.max_outlier_rate)
+                        trial_opts.max_outlier_rate = tighter;
+                }
+                if (best_mismatches == 0) break;
+            }
+        }
+        if (found) {
+            result.push_back(std::move(best_region));
             return true;
         }
         return false;
@@ -2070,10 +2111,23 @@ inline PairwiseSubspace detect_pairwise_subspace(
             gap >= 10.0 * sigma_out && gap >= 0.80 * lift &&
             in_frac >= 0.95 && out_frac >= 0.90;
 
+        // When an unseparated parent tier (e.g. a 64-bank DDR5 sub-channel plateau)
+        // elevates out_max far above the cross-channel out_med, gap / lift is
+        // compressed even though the XOR-closed k == 4 bank-group subspace stands
+        // cleanly above the parent plateau with overwhelming per-pair separation.
+        // Restrict to k == 4 so L2 does not prematurely pick a sub-channel (k >= 8)
+        // ahead of its enclosing channel subspace.
+        const bool nested_tier_rel_ok =
+            k == 4 &&
+            (out_max - out_med) >= std::max(2.0 * options.min_absolute_delta, 4.0 * sigma_out) &&
+            gap >= std::max(options.min_absolute_delta, std::max(3.0, options.min_sigma_gap) * sigma_out) &&
+            gap >= 0.15 * lift &&
+            in_frac >= 0.95 && out_frac >= 0.95;
+
         const char* fail_reason = nullptr;
         if (lift < options.min_absolute_delta || gap <= 0.0) fail_reason = "lift/gap";
         else if (gap < req_sigma * sigma_out) fail_reason = "sigma_gap";
-        else if (gap < req_rel * lift) fail_reason = "rel_gap";
+        else if (gap < req_rel * lift && !nested_tier_rel_ok) fail_reason = "rel_gap";
         else if (peak_lift > 0.0 && lift < options.min_uniformity * peak_lift && !dual_rank_coset_ok)
             fail_reason = "uniformity";
         else if (in_frac < req_pair || out_frac < 0.85) fail_reason = "pair_sep";
@@ -2243,6 +2297,10 @@ inline DualRankCoset detect_dual_rank_coset(
         const double req_unif = (k_rk >= 8 && coset_gap >= 0.50 * lift)
                                     ? std::min(options.min_uniformity, 0.35)
                                     : options.min_uniformity;
+        const bool strong_coset_cliff =
+            k_rk >= 16 &&
+            coset_gap >= 10.0 * sigma_out && coset_gap >= 0.80 * lift &&
+            in_frac >= 0.95 && out_frac >= 0.90;
 
         const char* fail_reason = nullptr;
         if (lift < std::max(2.0, options.min_absolute_delta) || coset_gap <= 0.0 || out_gap <= 0.0)
@@ -2251,7 +2309,7 @@ inline DualRankCoset detect_dual_rank_coset(
             fail_reason = "rel_gap";
         else if (coset_gap < req_sigma * sigma_out)
             fail_reason = "sigma_gap";
-        else if (peak_lift > 0.0 && lift < req_unif * peak_lift)
+        else if (peak_lift > 0.0 && lift < req_unif * peak_lift && !strong_coset_cliff)
             fail_reason = "uniformity";
         else if (!single_parent && !sr_vals.empty() &&
                  median_double(sr_vals) < out_med - std::max(1.0, 2.0 * sigma_out))
@@ -3557,10 +3615,12 @@ inline HierarchyResult recover_region_hierarchy(
         size_t index;
         uint64_t channel;
         uint64_t code;
+        uint64_t sample_pa;
     };
     std::vector<RegionBank> r_banks;
     for (size_t i = 0; i < banks.size(); ++i) {
         std::map<std::pair<uint64_t, uint64_t>, size_t> freq;
+        std::map<std::pair<uint64_t, uint64_t>, uint64_t> rep_pa;
         size_t in_region = 0;
         for (auto a : banks[i]) {
             if (!work.contains(a)) continue;
@@ -3570,7 +3630,8 @@ inline HierarchyResult recover_region_hierarchy(
                                     ? work.interleave.channel_of(adj)
                                     : 0;
             const uint64_t code = eval_masks(work.interleave.transform(adj), work.functions);
-            ++freq[std::make_pair(ch, code)];
+            const auto key = std::make_pair(ch, code);
+            if (++freq[key] == 1) rep_pa[key] = a;
         }
         if (in_region == 0) continue;
         std::pair<uint64_t, uint64_t> dom(0, 0);
@@ -3582,7 +3643,7 @@ inline HierarchyResult recover_region_hierarchy(
             }
         }
         if (dom_cnt * 2 <= in_region) continue;
-        r_banks.push_back(RegionBank{i, dom.first, dom.second});
+        r_banks.push_back(RegionBank{i, dom.first, dom.second, rep_pa[dom]});
     }
     if (r_banks.size() < 4) return out;
 
@@ -3658,11 +3719,7 @@ inline HierarchyResult recover_region_hierarchy(
                 if (!bank_has_med[p]) continue;
                 lat_vec.push_back(bank_med[p]);
             }
-            uint64_t pa = 0;
-            for (auto a : banks[r_banks[p].index]) {
-                if (work.contains(a)) { pa = a; break; }
-            }
-            const uint64_t u = eval_masks(work.transform(pa), unit_basis);
+            const uint64_t u = eval_masks(work.transform(r_banks[p].sample_pa), unit_basis);
             unit_samples[u].push_back(std::move(lat_vec));
         }
         std::map<uint64_t, std::vector<double>> unit_lat;
@@ -3803,7 +3860,7 @@ inline HierarchyResult recover_region_hierarchy(
             (out.bank_group.found && bg_basis.size() >= 2 && m > bg_basis.size())
                 ? std::max<size_t>(2, (m - bg_basis.size()) + 1)
                 : 2;
-        const size_t max_ch_kdim = std::min<size_t>(6, m - 1);
+        const size_t max_ch_kdim = std::min<size_t>(8, m - 1);
         detail::PairwiseSubspace sub;
         if (min_ch_kdim <= max_ch_kdim) {
             sub = detail::detect_pairwise_subspace(
@@ -3812,17 +3869,43 @@ inline HierarchyResult recover_region_hierarchy(
         if (sub.found) {
             const auto orth = detail::orthogonal_masks(work.functions, sub.kernel);
             if (orth.size() == m - sub.kernel_dim) {
-                if (out.bank_group.found && !is_gf2_subspace(orth, bg_basis)) {
-                    out.diag += "L3(ch-bw) rejected: recovered channel basis is not a subspace of V_BG\n";
-                    return false;
+                if (!out.bank_group.found || is_gf2_subspace(orth, bg_basis)) {
+                    out.channel_found = true;
+                    out.channel_from_pairwise = true;
+                    out.channels = ilv_ch_mult * (uint64_t(1) << orth.size());
+                    out.channel_min_gap = sub.in_min - sub.out_max;
+                    out.channel_within_spread = sub.in_max - sub.in_min;
+                    out_ch_basis = orth;
+                    return true;
                 }
-                out.channel_found = true;
-                out.channel_from_pairwise = true;
-                out.channels = ilv_ch_mult * (uint64_t(1) << orth.size());
-                out.channel_min_gap = sub.in_min - sub.out_max;
-                out.channel_within_spread = sub.in_max - sub.in_min;
-                out_ch_basis = orth;
-                return true;
+                // If bank-level orth is not a subspace of V_BG (e.g. BG-representative
+                // probing where within-BG bits are constant across reps), fall through
+                // to the BG-level cross-BG pass below.
+            }
+        } else if (m >= 4) {
+            // Affine-coset channel fallback: on dual-subchannel DDR5 / dual-rank
+            // controllers where half-duplex R/W contention peaks on the sibling
+            // sub-channel/rank coset C = r ^ K_subch inside each channel, the
+            // enclosing subspace K_ch = K_subch U C directly gives V_ch.
+            const size_t max_ch_q = std::min<size_t>(7, m - 2);
+            const size_t min_ch_q = std::max<size_t>(2, min_ch_kdim > 1 ? min_ch_kdim - 1 : 2);
+            if (min_ch_q <= max_ch_q) {
+                const auto ch_coset = detail::detect_dual_rank_coset(
+                    ch_diffs, m, r_banks.size(), options, min_ch_q, max_ch_q);
+                if (ch_coset.found && ch_coset.units_per_parent < (size_t(1) << m)) {
+                    const auto orth = detail::orthogonal_masks(work.functions, ch_coset.parent_kernel);
+                    if (orth.size() == m - (ch_coset.rank_kernel_dim + 1)) {
+                        if (!out.bank_group.found || is_gf2_subspace(orth, bg_basis)) {
+                            out.channel_found = true;
+                            out.channel_from_pairwise = true;
+                            out.channels = ilv_ch_mult * (uint64_t(1) << orth.size());
+                            out.channel_min_gap = ch_coset.coset_min - ch_coset.out_max;
+                            out.channel_within_spread = ch_coset.coset_max - ch_coset.coset_min;
+                            out_ch_basis = orth;
+                            return true;
+                        }
+                    }
+                }
             }
         }
 
@@ -3876,7 +3959,7 @@ inline HierarchyResult recover_region_hierarchy(
                     bg_ch_diffs[kv.first.second.first ^ kv.first.second.second].push_back(
                         median_double(kv.second));
                 }
-                const size_t max_bg_kdim = std::min<size_t>(5, bg_basis.size() - 1);
+                const size_t max_bg_kdim = std::min<size_t>(6, bg_basis.size() - 1);
                 const auto bg_sub = detail::detect_pairwise_subspace(
                     bg_ch_diffs, bg_basis.size(), seen_bgs.size(), options, max_bg_kdim, 1);
                 if (bg_sub.found) {
@@ -3890,7 +3973,24 @@ inline HierarchyResult recover_region_hierarchy(
                         out_ch_basis = orth;
                         return true;
                     }
-                } else if (!bg_ch_diffs.empty()) {
+                } else if (bg_basis.size() >= 4) {
+                    const size_t max_bg_q = std::min<size_t>(5, bg_basis.size() - 2);
+                    const auto bg_coset = detail::detect_dual_rank_coset(
+                        bg_ch_diffs, bg_basis.size(), seen_bgs.size(), options, 2, max_bg_q);
+                    if (bg_coset.found && bg_coset.units_per_parent < (size_t(1) << bg_basis.size())) {
+                        const auto orth = detail::orthogonal_masks(bg_basis, bg_coset.parent_kernel);
+                        if (orth.size() == bg_basis.size() - (bg_coset.rank_kernel_dim + 1)) {
+                            out.channel_found = true;
+                            out.channel_from_pairwise = true;
+                            out.channels = ilv_ch_mult * (uint64_t(1) << orth.size());
+                            out.channel_min_gap = bg_coset.coset_min - bg_coset.out_max;
+                            out.channel_within_spread = bg_coset.coset_max - bg_coset.coset_min;
+                            out_ch_basis = orth;
+                            return true;
+                        }
+                    }
+                }
+                if (!bg_ch_diffs.empty()) {
                     std::vector<std::pair<double, uint64_t>> ranked;
                     for (const auto& kv : bg_ch_diffs)
                         ranked.push_back(std::make_pair(median_double(kv.second), kv.first));
@@ -4008,11 +4108,7 @@ inline HierarchyResult recover_region_hierarchy(
         std::vector<uint64_t> bank_mc(r_banks.size(), 0);
         if (scoped) {
             for (size_t p = 0; p < r_banks.size(); ++p) {
-                uint64_t pa = 0;
-                for (auto a : banks[r_banks[p].index]) {
-                    if (work.contains(a)) { pa = a; break; }
-                }
-                bank_mc[p] = eval_masks(work.transform(pa), *scope_ch_basis);
+                bank_mc[p] = eval_masks(work.transform(r_banks[p].sample_pa), *scope_ch_basis);
             }
         }
 
@@ -4230,11 +4326,7 @@ inline HierarchyResult recover_region_hierarchy(
             std::vector<uint64_t> fast_mc(r_banks.size(), 0);
             if (out.channel_found && !ch_basis.empty()) {
                 for (size_t p = 0; p < r_banks.size(); ++p) {
-                    uint64_t pa = 0;
-                    for (auto a : banks[r_banks[p].index]) {
-                        if (work.contains(a)) { pa = a; break; }
-                    }
-                    fast_mc[p] = eval_masks(work.transform(pa), ch_basis);
+                    fast_mc[p] = eval_masks(work.transform(r_banks[p].sample_pa), ch_basis);
                 }
             }
             std::vector<double> f_base(r_banks.size(), 0.0);
