@@ -2116,13 +2116,24 @@ inline PairwiseSubspace detect_pairwise_subspace(
         // compressed even though the XOR-closed k == 4 bank-group subspace stands
         // cleanly above the parent plateau with overwhelming per-pair separation.
         // Restrict to k == 4 so L2 does not prematurely pick a sub-channel (k >= 8)
-        // ahead of its enclosing channel subspace.
-        const bool nested_tier_rel_ok =
+        // ahead of its enclosing channel subspace. When the parent plateau is
+        // overwhelming (>= 10*sigma_out) and pair separation is near-total (>= 98%),
+        // allow tighter gap compression down to 8% of lift (and 0.75 * min_absolute_delta)
+        // for 2DPC DDR5 where cross-rank turnaround elevates out_max near the lowest
+        // same-BG diff.
+        const bool nested_tier_tight_ok =
             k == 4 &&
-            (out_max - out_med) >= std::max(2.0 * options.min_absolute_delta, 4.0 * sigma_out) &&
-            gap >= std::max(options.min_absolute_delta, std::max(3.0, options.min_sigma_gap) * sigma_out) &&
-            gap >= 0.15 * lift &&
-            in_frac >= 0.95 && out_frac >= 0.95;
+            (out_max - out_med) >= std::max(2.0 * options.min_absolute_delta, 10.0 * sigma_out) &&
+            gap >= std::max(0.75 * options.min_absolute_delta, std::max(3.0, options.min_sigma_gap) * sigma_out) &&
+            gap >= 0.08 * lift &&
+            in_frac >= 0.98 && out_frac >= 0.98;
+        const bool nested_tier_rel_ok =
+            nested_tier_tight_ok ||
+            (k == 4 &&
+             (out_max - out_med) >= std::max(2.0 * options.min_absolute_delta, 4.0 * sigma_out) &&
+             gap >= std::max(options.min_absolute_delta, std::max(3.0, options.min_sigma_gap) * sigma_out) &&
+             gap >= 0.15 * lift &&
+             in_frac >= 0.95 && out_frac >= 0.95);
 
         const char* fail_reason = nullptr;
         if (lift < options.min_absolute_delta || gap <= 0.0) fail_reason = "lift/gap";

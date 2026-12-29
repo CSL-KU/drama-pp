@@ -4106,6 +4106,56 @@ int main() {
             assert(h.nested_functions.back() == bits({8, 14, 22}));
             assert(h.nested_functions[6] == bits({6}));
         }
+
+        // (e) Tighter compressed-gap SPR 2DPC profile (log-devel-20261228.txt):
+        //     cross-rank (b2=1) same-subchannel plateau sits at +7.6 while lowest same-BG
+        //     diff 0x20 sits at +8.6 (gap=1.0, lift=8.5, rel_gap=11.8%, sigma~0.2, pair_sep>=98%).
+        {
+            std::vector<std::vector<double>> rd_tight(n, std::vector<double>(n, 0.0));
+            for (size_t k = 0; k < 32; ++k) {
+                const size_t a = (k * step) % n;
+                for (size_t b = 0; b < n; ++b) {
+                    if (a == b || rd_tight[a][b] > 0.0) continue;
+                    const uint64_t d = a ^ b;
+                    double t = 25.2;
+                    if ((d & 0x80) == 0) {
+                        if ((d & 0x01) == 0) {
+                            if (d == 0x02) t = 25.2 + 15.0;
+                            else if (d == 0x22) t = 25.2 + 11.0;
+                            else if (d == 0x20) t = 25.2 + 8.6;
+                            else if (d & 0x04) t = 25.2 + 7.6;
+                            else t = 25.2 + 7.1;
+                        } else {
+                            t = 25.2 + 0.1;
+                        }
+                    }
+                    t += noise() * 0.5; // +/- 0.15
+                    rd_tight[a][b] = rd_tight[b][a] = t;
+                }
+            }
+            std::vector<std::vector<double>> rw_coset(n, std::vector<double>(n, 0.0));
+            for (size_t k = 0; k < 16; ++k) {
+                const size_t a = (k * 16) % n;
+                for (size_t b = 0; b < n; ++b) {
+                    if (a == b || rw_coset[a][b] > 0.0) continue;
+                    const uint64_t d = a ^ b;
+                    double t = 50.6 + noise() * 5.0;
+                    if ((d & 0x80) == 0 && (d & 0x01) == 1) {
+                        t += 4200.0 + double((d * 37) % 1000) + noise() * 100.0;
+                    } else if ((d & 0x80) == 0) {
+                        t += 20.0 + noise() * 10.0;
+                    }
+                    rw_coset[a][b] = rw_coset[b][a] = t;
+                }
+            }
+            const auto h = recover_region_hierarchy(
+                spr_sets, spr_rec[0], rd_tight, BankGroupOptions(), nullptr, nullptr, &rw_coset);
+            assert(h.channel_found && h.channels == 2 && h.channel_bits == 1);
+            assert(h.subchannel_found && h.subchannels == 4 && h.subchannel_bits == 2);
+            assert(h.bank_group.found && h.bank_group.bank_groups == 64 && h.bank_group_bits == 6);
+            assert(h.nested_functions.back() == bits({8, 14, 22}));
+            assert(h.nested_functions[6] == bits({6}));
+        }
     }
 
     std::cout << "Mapping solver and format tests passed\n";
