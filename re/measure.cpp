@@ -269,6 +269,11 @@ uint64_t getTimingUnscaled(pointer first, pointer second, size_t outer, size_t i
             *s;
             clflush(f);
             clflush(s);
+    #if defined(__x86_64__)
+            if (j + 1 < inner) {
+                asm volatile ("mfence; lfence" ::: "memory");
+            }
+    #endif
         }
 
         uint64_t res = (rdtsc2() - t0);
