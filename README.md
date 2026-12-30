@@ -10,12 +10,14 @@ This code is based on [DRAMA](https://github.com/isec-tugraz/drama) and includes
 - Added recovery of separate XOR mappings for asymmetric physical ranges and
   single-bit or multi-bit XOR-selected regions (e.g., hashed multi-channel
   controllers with mixed single-rank and dual-rank DIMMs), with
-  zero-fragmentation splitting and cross-region basis alignment.
+  zero-fragmentation splitting, cross-region basis alignment, and automatic
+  cross-region physical bank aliasing (`alias`) for Intel Flex Memory.
 - Added recovery of non-power-of-two N-way channel interleaving (e.g., 3-channel
-  X99/Haswell-E, 6-channel Xeon, and AMD DF4 NP2 hashed 3/5/6/10/12-channel
-  interleaving such as EPYC Genoa NPS4/NPS2/NPS1) and automatic PCI/MMIO hole /
-  base-offset normalization (`hole` / `offset`) for power-of-two and interleaved
-  regions, with optional timing-outlier tolerance.
+  X99/Haswell-E including SAD-before-TAD `raw_ch` across PCI holes, 6-channel
+  Xeon, and AMD DF4 NP2 hashed 3/5/6/10/12-channel interleaving such as EPYC
+  Genoa NPS4/NPS2/NPS1) and automatic PCI/MMIO hole / base-offset normalization
+  (`hole` / `offset`) for power-of-two and interleaved regions, with optional
+  timing-outlier tolerance.
 - Added multi-level DRAM hierarchy recovery (bank groups, ranks, sub-channels, and
   memory controllers), automatic memory-type / expected-bank-count detection
   (SPD, SMBIOS/DMI, EDAC), and a `row_size` detector.
@@ -217,27 +219,36 @@ selector 1 6
 
 Memory controllers with a non-power-of-two number of channels (such as 3×4GB on
 a quad-channel Haswell-E/X99 board) interleave across channels using modulo and
-integer division by `WAYS` after subtracting any PCI MMIO hole offset:
+integer division by `WAYS` after subtracting any PCI MMIO hole offset (`DA`):
 
-- `channel = ((PA - OFFSET) >> SHIFT) % WAYS`
-- `CA = ((((PA - OFFSET) >> SHIFT) / WAYS) << SHIFT) | ((PA - OFFSET) & ((1 << SHIFT) - 1))`
+- `channel = ((DA - OFFSET) >> SHIFT) % WAYS` (or `((PA - OFFSET) >> SHIFT) % WAYS` when `raw_ch` is set)
+- `CA = ((((DA - OFFSET) >> SHIFT) / WAYS) << SHIFT) | ((DA - OFFSET) & ((1 << SHIFT) - 1))`
 
-The recovered map represents this with an `interleave WAYS SHIFT OFFSET` line
-(and an optional `channel C` line when channels have different DIMM geometries),
-followed by the intra-channel XOR functions over `CA` bits:
+The recovered map represents this with an `interleave WAYS SHIFT [OFFSET] [raw_ch]`
+line (and an optional `channel C` line when channels have different DIMM
+geometries), followed by the intra-channel XOR functions over `CA` bits. On
+SAD-before-TAD controllers such as Intel Haswell-E/X99 across a 1 GiB PCI hole
+(`0x40000000 / 64 ≡ 1 mod 3`), `raw_ch` indicates that channel selection runs on
+raw `PA` while `CA` divides the hole-subtracted `DA`, unifying low and high RAM
+into a single 48-bank region:
 
 ```text
-[0x10f1c3000-0x27e369fff]
-interleave 3 6 0x40000000
-6 20
-17 21
+[0x0-0xffffffffffffffff]
+hole 0xc0000000-0xffffffff
+interleave 3 6 0x0 raw_ch
+# Bank-within-BG (2 bits)
 18 22
 19 23
+
+# Bank-group (2 bits)
+6 20
+17 21
 ```
 
-`bank_id` automatically evaluates `interleave` and `channel` directives and
-assigns `WAYS × 2^(number of functions)` disjoint bank IDs to a symmetric
-interleaved region (or `2^(number of functions)` per channel-specialized region).
+`bank_id` automatically evaluates `hole`, `interleave` (including `raw_ch`), and
+`channel` directives, rejects in-hole MMIO addresses, and assigns
+`WAYS × 2^(number of functions)` disjoint bank IDs to a symmetric interleaved
+region (or `2^(number of functions)` per channel-specialized region).
 
 For AMD Data Fabric 4 (DF4) non-power-of-two hashed interleaving (such as EPYC
 Genoa `DF4_NPS4_3CHAN_HASH`, `DF4_NPS2_6CHAN_HASH`, `DF4_NPS1_12CHAN_HASH`,
@@ -337,14 +348,18 @@ Look up an address using either a legacy flat map or a region map:
 
 `bank_id` selects the matching region, applies any `hole`/`offset` and
 `interleave` transforms to obtain the normalized DRAM address, and evaluates
-the region's XOR functions. It gives regions disjoint bank-code spaces using
-cumulative offsets of each region's `bank_count()` (`2^(number of functions)`,
-or `WAYS × 2^(number of functions)` for symmetric interleaved regions). Bank
-codes are inferred labels, not controller bank numbers; their ordering can
-change between recoveries. Regions are labeled independently, including when a
-physical bank spans two ranges. Unmatched, in-hole, or ambiguously matched
-addresses are errors. The older `region` / `selector` file format is also
-accepted.
+the region's XOR functions. Non-aliased regions receive disjoint bank-code
+spaces using cumulative offsets of each region's `bank_count()`
+(`2^(number of functions)`, or `WAYS × 2^(number of functions)` for symmetric
+interleaved regions). When a physical channel spans multiple addressing regimes
+(e.g., Intel Flex Memory where Channel A appears in both a dual-channel zone
+and a single-channel zone), `measure` emits `alias <ref_region_idx> [xor_bias]`
+on the second region so `bank_id` reuses the referenced region's global bank,
+bank-group, rank, sub-channel, and channel IDs (applying the optional XOR bias
+to the local code) without double-counting spanning physical banks. Bank codes
+are inferred labels, not controller bank numbers; their ordering can change
+between recoveries. Unmatched, in-hole, or ambiguously matched addresses are
+errors. The older `region` / `selector` file format is also accepted.
 
 ### Design Documentation
 

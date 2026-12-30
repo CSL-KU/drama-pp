@@ -75,11 +75,11 @@ $$
 **1. Optional non-power-of-two channel interleave** (e.g., 3-channel or 6-channel platforms with ways $`W`$ and granularity shift $`s`$):
 
 $$
-\text{ch} = \left\lfloor \frac{\text{DA}}{2^s} \right\rfloor \bmod W, \qquad
+\text{ch} = \left\lfloor \frac{A_{\text{ch}}}{2^s} \right\rfloor \bmod W, \qquad
 \text{DA}' = \left\lfloor \frac{\lfloor \text{DA} / 2^s \rfloor}{W} \right\rfloor \cdot 2^s + (\text{DA} \bmod 2^s)
 $$
 
-*(For standard power-of-two systems, $`\text{DA}' = \text{DA}`$.)*
+where $`A_{\text{ch}} = \text{PA}`$ on SAD-before-TAD controllers (`interleave ... raw_ch`, such as Intel Haswell-E/X99 across a 1 GiB PCI hole where $`2^{30}/64 \equiv 1 \pmod 3`$) and $`A_{\text{ch}} = \text{DA}`$ otherwise. *(For standard power-of-two systems, $`\text{DA}' = \text{DA}`$.)*
 
 **2. XOR bank hash evaluation:** Given $`k`$ linearly independent bit masks $`M_0, \dots, M_{k-1}`$:
 
@@ -233,7 +233,7 @@ def pa_to_bank(pa: int, hole_first: int = 0x80000000, hole_last: int = 0xFFFFFFF
 
 ## 5. Representation & Usage in `drama++`
 
-### Map Directives ([bank_mapping.h](bank_mapping.h#L48-L71))
+### Map Directives ([bank_mapping.h](bank_mapping.h#L117-L140))
 
 `drama++` represents address normalization with `AddressOffset` on each `Region`, serialized directly after the `[first-last]` region header:
 
@@ -241,13 +241,15 @@ def pa_to_bank(pa: int, hole_first: int = 0x80000000, hole_last: int = 0xFFFFFFF
 | :--- | :--- | :--- | :--- |
 | `hole START-END` | Inclusive MMIO hole `[START, END]` | `PA < START` or `PA > END` | `PA > END ? PA - (END - START + 1) : PA` |
 | `offset BYTES` | Unconditional base/TAD subtraction | `PA >= BYTES` | `PA - BYTES` |
+| `interleave W S [O] raw_ch` | SAD-before-TAD modulo interleave paired with `hole` | Valid for `hole` and `DA >= O` | Channel from raw `PA`; `CA` divides hole-adjusted `DA` |
 
 * **`hole`** is emitted automatically when sampled addresses exist on **both sides** of a physical gap (keeping low and high RAM unified in one bank-ID space).
 * **`offset`** is emitted automatically when all sampled addresses lie **above** the hole/TAD base (e.g., `[0x100000000-0xffffffffffffffff]` with `offset 0x80000000`).
+* **`raw_ch`** is appended automatically to `interleave` when a modulo-interleaved platform straddles a PCI hole whose size is not divisible by $`W \cdot 2^s`$ (such as Intel Haswell-E/X99 with `hole 0xc0000000-0xffffffff` and `interleave 3 6 0x0 raw_ch`).
 
 ### Automatic Recovery & CLI Tools
 
-No extra flags are needed—`try_address_offset()` in [mapping_solver.h](mapping_solver.h#L718-L859) runs automatically inside `discover()` whenever raw-`PA` GF(2) recovery fails:
+No extra flags are needed—`try_interleave()` (Mode 1a, [mapping_solver.h](mapping_solver.h#L812-L876)) and `try_address_offset()` ([mapping_solver.h](mapping_solver.h#L1045-L1200)) run automatically inside `discover()` whenever raw-`PA` GF(2) recovery fails:
 
 ```bash
 # Online measurement + automatic hole/offset recovery:

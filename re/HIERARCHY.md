@@ -342,15 +342,15 @@ Recovered nested `map.txt`:
 
 ### 5.6 Empirical Evaluation on Asymmetric Flex-Mode DDR4-2133 (3×16 GiB 2Rx8, 4R + 2R)
 
-On an Intel desktop system populated with **3 × 16 GiB 2Rx8 DDR4-2133** DIMMs (48 GiB total: Channel A with 2×16 GiB = 4 ranks / 64 banks; Channel B with 1×16 GiB = 2 ranks / 32 banks), Intel Flex Mode splits physical memory at `bit 35` into a 32 GiB dual-channel interleaved zone (`selector 0 35`, channel hash `8 9 12 13 18 19`) and a 16 GiB single-channel zone on Channel A (`selector 1 35`), yielding 3 single-channel regions (`64 + 32 + 64 = 160` loaded banks across 96 physical banks).
+On an Intel desktop system populated with **3 × 16 GiB 2Rx8 DDR4-2133** DIMMs (48 GiB total: Channel A with 2×16 GiB = 4 ranks / 64 banks; Channel B with 1×16 GiB = 2 ranks / 32 banks), Intel Flex Mode splits physical memory at `bit 35` into a 32 GiB dual-channel interleaved zone (`selector 0 35`, channel hash `8 9 12 13 18 19`) and a 16 GiB single-channel zone on Channel A (`selector 1 35`). `unify_aliased_regions()` automatically attaches `alias 0` to Region 2, unifying the 3 regions into **96 global bank IDs (`0..95`), 24 BGs (`0..23`), and 6 Ranks (`0..5`)** while skipping redundant pairwise probing on Region 2.
 
-In Stage-2 streaming reads (`sudo ./measure -s 96 -g 30 -A -P map.txt -v 2`), same-BG `tCCD_L` (`+8.7` to `+9.0` cycles/line), cross-rank `tRTRS` (`+7.9` to `+8.6` cycles/line), and the L2-prefetcher-aliased in-page `BG0` diff `0x01` (`7 14` in Regions 0/1; `6 13` in Region 2, at `+6.9` to `+8.9` cycles/line) all sit in the slow tier above the 11 clean same-rank diff-BG diffs (`-0.3` to `+1.8` cycles/line). `detect_fast_rank_bg_pair()` recovers all 3 nested tiers across every region with **100.0% pair separation** and zero false channel splits:
+In Stage-2 streaming reads (`sudo ./measure -f map.txt`), same-BG `tCCD_L` (`+8.6` to `+9.0` cycles/line), cross-rank `tRTRS` (`+7.8` to `+8.2` cycles/line), and the L2-prefetcher-aliased in-page `BG0` diff `0x01` (`7 14` in Regions 0/1; `6 13` in Region 2) all sit in the slow tier above the 11 clean same-rank diff-BG diffs. `detect_fast_rank_bg_pair()` recovers all 3 nested tiers with **100.0% pair separation** and zero false channel splits:
 
 | Region | Geometry | Bank-within-BG | BG-within-rank | Rank | Measured Signal |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Region 0** (Ch A, interleaved) | 4R × 4 BG × 4 bk (64) | `17 22`, `19 24` | `7 14`, `15 20` | `16 21`, `18 23` | BG `+8.9` vs `+1.5` (**100.0%**); Rank `+8.6` vs `+1.5` |
-| **Region 1** (Ch B, interleaved) | 2R × 4 BG × 4 bk (32) | `17 21`, `18 22` | `7 14`, `15 19` | `16 20` | BG `+8.7` vs `+1.3` (**100.0%**); Rank `+7.9` vs `+1.3` |
-| **Region 2** (Ch A, Flex 1-ch) | 4R × 4 BG × 4 bk (64) | `16 21`, `18 23` | `6 13`, `14 19` | `15 20`, `17 22` | BG `+9.0` vs `+1.8` (**100.0%**); Rank `+8.4` vs `+1.8` |
+| **Region 0** (Ch A, interleaved) | 4R × 4 BG × 4 bk (64) | `17 22`, `19 24` | `7 14`, `15 20` | `16 21`, `18 23` | BG `+9.0` vs `+0.1` (**100.0%**); Rank `+8.2` vs `+0.1` |
+| **Region 1** (Ch B, interleaved) | 2R × 4 BG × 4 bk (32) | `17 21`, `18 22` | `7 14`, `15 19` | `16 20` | BG `+8.6` vs `+0.4` (**100.0%**); Rank `+7.8` vs `+0.4` |
+| **Region 2** (Ch A, Flex 1-ch, `alias 0`) | 4R × 4 BG × 4 bk (aliased to R0) | `16 21`, `18 23` | `6 13`, `14 19` | `15 20`, `17 22` | Unified with Region 0 via `alias 0` (exact 1-bit shift) |
 
 *(Region 2's recovered `Bank-within-BG`, `BG-within-rank`, and `Rank` masks are the exact 1-bit downward shift of Region 0's masks, matching Intel's single-channel vs. dual-channel IMC bit assignment across all three tiers.)*
 
