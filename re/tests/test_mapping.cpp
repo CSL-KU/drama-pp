@@ -4158,5 +4158,295 @@ int main() {
         }
     }
 
+    // =========================================================================
+    // Test: SAD-before-TAD 3-way modulo interleaving across a 1 GiB PCI hole
+    // (Intel Haswell-E / X99: channel = (PA >> 6) % 3 on raw PA; CA from
+    // hole-subtracted DRAM address).
+    // =========================================================================
+    {
+        const uint64_t hole_first = 0xc0000000ULL;
+        const uint64_t hole_last  = 0xffffffffULL;
+        const uint64_t hole_size  = hole_last - hole_first + 1ULL;
+        const std::vector<uint64_t> ca_funcs = {
+            bits({6, 20}), bits({17, 21}), bits({18, 22}), bits({19, 23})
+        };
+        auto x99_bank_of = [&](uint64_t pa) -> int {
+            if (pa >= hole_first && pa <= hole_last) return -1;
+            const uint64_t ch = (pa >> 6) % 3ULL;
+            const uint64_t da = (pa > hole_last) ? (pa - hole_size) : pa;
+            const uint64_t ca = (((da >> 6) / 3ULL) << 6) | (da & 0x3fULL);
+            uint64_t local = 0;
+            for (size_t i = 0; i < ca_funcs.size(); ++i) {
+                if (parity(ca & ca_funcs[i])) local |= (1ULL << i);
+            }
+            return int(ch * 16ULL + local);
+        };
+
+        std::mt19937_64 rng(0x59301230ULL);
+        std::vector<std::vector<uint64_t>> x99_sets(48);
+        auto sample_pa = [&](bool high_ram) -> uint64_t {
+            if (!high_ram) {
+                // Low RAM: [0x100000, 0xbfffffc0]
+                return 0x100000ULL + ((rng() % ((hole_first - 0x100000ULL) >> 6)) << 6);
+            }
+            // High RAM: [0x100000000, 0x33fffffc0] (9 GiB above 4 GiB)
+            return (hole_last + 1ULL) + ((rng() % ((9ULL << 30) >> 6)) << 6);
+        };
+        while (true) {
+            bool done = true;
+            for (const auto& s : x99_sets) {
+                if (s.size() < 48) { done = false; break; }
+            }
+            if (done) break;
+            const uint64_t pa = sample_pa((rng() & 3ULL) != 0ULL);
+            const int b = x99_bank_of(pa);
+            if (b >= 0 && x99_sets[size_t(b)].size() < 48) {
+                x99_sets[size_t(b)].push_back(pa);
+            }
+        }
+
+        SolverOptions opts = automatic;
+        opts.low = 6;
+        opts.high = 33;
+        auto rec = recover(x99_sets, {}, opts);
+        assert(rec.size() == 1);
+        assert(rec[0].addr_offset.is_hole());
+        assert(rec[0].addr_offset.hole_first() == hole_first &&
+               rec[0].addr_offset.hole_last() == hole_last);
+        assert(rec[0].interleave.enabled());
+        assert(rec[0].interleave.ways == 3 && rec[0].interleave.shift == 6 &&
+               rec[0].interleave.offset == 0 && rec[0].interleave.raw_channel);
+        assert(total_bank_count(rec) == 48);
+        assert(count_mismatches(x99_sets, rec).first == 0);
+
+        // In-hole MMIO addresses must be rejected.
+        must_fail([&] { bank_id(rec, 0xc0000000ULL); });
+        must_fail([&] { bank_id(rec, 0xd8001040ULL); });
+        must_fail([&] { bank_id(rec, 0xffffffc0ULL); });
+
+        // All 48 sets must map to 48 distinct global bank IDs across low and high RAM.
+        std::set<uint64_t> seen_ids;
+        for (const auto& s : x99_sets) {
+            const uint64_t bid = bank_id(rec, s[0]);
+            assert(bid < 48);
+            for (uint64_t a : s) assert(bank_id(rec, a) == bid);
+            seen_ids.insert(bid);
+        }
+        assert(seen_ids.size() == 48);
+
+        // Round-trip write_map / read_map preserves raw_ch and exact bank IDs.
+        std::ostringstream oss;
+        write_map(oss, rec, true);
+        const std::string text = oss.str();
+        assert(text.find("raw_ch") != std::string::npos);
+        assert(text.find("hole 0xc0000000-0xffffffff") != std::string::npos);
+        std::istringstream iss(text);
+        const auto rt = read_map(iss);
+        assert(rt.size() == 1 && rt[0].interleave.enabled() && rt[0].interleave.raw_channel);
+        assert(rt[0].addr_offset.is_hole() &&
+               rt[0].addr_offset.hole_first() == hole_first &&
+               rt[0].addr_offset.hole_last() == hole_last);
+        for (const auto& s : x99_sets) {
+            for (uint64_t a : s) assert(bank_id(rt, a) == bank_id(rec, a));
+        }
+
+        // Verify hierarchy recovery (12 BGs = 3 channels x 4 BG/ch) on raw_ch region.
+        std::vector<std::vector<double>> timings(48, std::vector<double>(48, 0.0));
+        for (size_t i = 0; i < 48; ++i) {
+            for (size_t j = i + 1; j < 48; ++j) {
+                const bool same_ch = (i / 16) == (j / 16);
+                const bool same_bg = same_ch && (((i & 0xc) == (j & 0xc)));
+                timings[i][j] = timings[j][i] = same_bg ? 48.0 : (same_ch ? 32.0 : 30.0);
+            }
+        }
+        auto rec_h = rec;
+        const auto h_res = recover_hierarchy(x99_sets, rec_h, timings, BankGroupOptions());
+        assert(h_res.size() == 1 && h_res[0].bank_group.found);
+        assert(h_res[0].bank_group.bank_groups == 12); // 3 channels x 4 BGs per channel
+        std::set<uint64_t> seen_bgs;
+        for (const auto& s : x99_sets) {
+            uint64_t bg0 = 0;
+            assert(try_bank_group_id(rec_h, s[0], bg0));
+            assert(bg0 < 12);
+            for (uint64_t a : s) {
+                uint64_t bg = 0;
+                assert(try_bank_group_id(rec_h, a, bg) && bg == bg0);
+            }
+            seen_bgs.insert(bg0);
+        }
+        assert(seen_bgs.size() == 12);
+    }
+
+    // =========================================================================
+    // Test: Cross-region physical bank aliasing (`alias <ref> [bias]`) for
+    // asymmetric Flex Memory (Skylake-style 3-region topology with Ch A
+    // spanning Region 0 and Region 2, including nontrivial affine basis + bias).
+    // =========================================================================
+    {
+        // Symmetric zone: [0x0, 0x7fffffff] (2 GiB = 1 GiB Ch A + 1 GiB Ch B)
+        //   Ch selector = parity(PA & {6, 12}) (0 -> Ch A, 1 -> Ch B)
+        // Asymmetric zone: [0x80000000, 0xbfffffff] (1 GiB, Ch A only)
+        //   Channel A has 64 banks (16 BGs, 4 Ranks) spanning both zones.
+        //   Channel B has 32 banks (8 BGs, 2 Ranks) in symmetric zone only.
+        const uint64_t split_addr = 0x80000000ULL;
+        const uint64_t ch_sel = bits({6, 12});
+
+        // Ch A in Region 0 (6 bits: b0..b1 within BG, b2..b3 BG within Rank, b4..b5 Rank).
+        const std::vector<uint64_t> f_a0 = {
+            bits({14, 18}), bits({15, 19}), // bank-within-BG
+            bits({16, 20}), bits({17, 21}), // BG-within-Rank
+            bits({7, 13}),  bits({22})      // Rank (4 ranks)
+        };
+        // Ch B in Region 1 (5 bits: 32 banks, 8 BGs, 2 Ranks).
+        const std::vector<uint64_t> f_b1 = {
+            bits({14, 18}), bits({15, 19}),
+            bits({16, 20}), bits({17, 21}),
+            bits({7, 13})
+        };
+        // Ch A in Region 2 (shifted/permuted hardware wiring + nonzero XOR bias 0x15
+        // so Region 2's raw basis requires both linear transform and alias_xor).
+        const std::vector<uint64_t> f_a2 = {
+            bits({13, 17}), bits({14, 18}),
+            bits({15, 19}), bits({16, 20}),
+            bits({6, 12}),  bits({21})
+        };
+        const uint64_t true_bias = 0x15ULL;
+
+        auto eval_bits = [](uint64_t x, const std::vector<uint64_t>& fns) -> uint64_t {
+            uint64_t c = 0;
+            for (size_t i = 0; i < fns.size(); ++i) {
+                if (parity(x & fns[i])) c |= (1ULL << i);
+            }
+            return c;
+        };
+        // Invertible linear map on 6-bit local bank color (mixes bits across tiers
+        // only within-tier or overall; here keep tier-preserving invertible map:
+        // swap b0<->b1, b2'=b2^b3, b4'=b4^b5).
+        auto apply_perm = [](uint64_t c) -> uint64_t {
+            uint64_t b0 = (c >> 0) & 1, b1 = (c >> 1) & 1;
+            uint64_t b2 = (c >> 2) & 1, b3 = (c >> 3) & 1;
+            uint64_t b4 = (c >> 4) & 1, b5 = (c >> 5) & 1;
+            return (b1 << 0) | (b0 << 1) | ((b2 ^ b3) << 2) | (b3 << 3) |
+                   ((b4 ^ b5) << 4) | (b5 << 5);
+        };
+
+        std::mt19937_64 rng(0x6700CAFEULL);
+        std::vector<std::vector<uint64_t>> flex_sets(96);
+        while (true) {
+            bool done = true;
+            for (const auto& s : flex_sets) {
+                if (s.size() < 60) { done = false; break; }
+            }
+            if (done) break;
+            const bool upper = (rng() % 3ULL) == 0ULL;
+            if (!upper) {
+                const uint64_t pa = (rng() % (split_addr >> 6)) << 6;
+                if (parity(pa & ch_sel) == 0) {
+                    const uint64_t c = eval_bits(pa, f_a0);
+                    if (flex_sets[c].size() < 60) flex_sets[c].push_back(pa);
+                } else {
+                    const uint64_t c = eval_bits(pa, f_b1);
+                    if (flex_sets[64 + c].size() < 60) flex_sets[64 + c].push_back(pa);
+                }
+            } else {
+                const uint64_t pa = split_addr + ((rng() % ((1ULL << 30) >> 6)) << 6);
+                const uint64_t c_raw = eval_bits(pa - split_addr, f_a2);
+                const uint64_t c = apply_perm(c_raw) ^ true_bias;
+                if (flex_sets[c].size() < 60) flex_sets[c].push_back(pa);
+            }
+        }
+
+        SolverOptions opts = automatic;
+        opts.low = 6;
+        opts.high = 30;
+        auto rec = recover(flex_sets, {}, opts);
+        assert(rec.size() == 3);
+        size_t alias_count = 0;
+        for (const auto& r : rec) {
+            if (r.has_alias) ++alias_count;
+        }
+        assert(alias_count == 1);
+        assert(total_bank_count(rec) == 96);
+        assert(count_mismatches(flex_sets, rec).first == 0);
+
+        // Every spanning set (0..63) and Ch B set (64..95) must map to a single
+        // unique global bank ID in 0..95 across all regions!
+        std::set<uint64_t> seen_ids;
+        for (size_t si = 0; si < 96; ++si) {
+            const uint64_t bid = bank_id(rec, flex_sets[si][0]);
+            assert(bid < 96);
+            bool saw_low = false, saw_high = false;
+            for (uint64_t a : flex_sets[si]) {
+                assert(bank_id(rec, a) == bid);
+                if (a < split_addr) saw_low = true;
+                else saw_high = true;
+            }
+            if (si < 64) assert(saw_low && saw_high);
+            seen_ids.insert(bid);
+        }
+        assert(seen_ids.size() == 96);
+
+        // Round-trip write_map / read_map preserves alias + xor bias and exact IDs.
+        std::ostringstream oss;
+        write_map(oss, rec, true);
+        const std::string text = oss.str();
+        assert(text.find("alias ") != std::string::npos);
+        std::istringstream iss(text);
+        const auto rt = read_map(iss);
+        assert(rt.size() == 3 && total_bank_count(rt) == 96);
+        for (const auto& s : flex_sets) {
+            for (uint64_t a : s) assert(bank_id(rt, a) == bank_id(rec, a));
+        }
+
+        // Verify hierarchy recovery unifies BG (0..23) and Rank (0..5) across the alias!
+        // DDR4 streaming-read profile: same-BG (tCCD_L) = 48, cross-rank (tRTRS) = 40,
+        // same-rank diff-BG (tCCD_S) = 32, different channel = 30.
+        std::vector<std::vector<double>> rd(96, std::vector<double>(96, 0.0));
+        for (size_t i = 0; i < 96; ++i) {
+            for (size_t j = i + 1; j < 96; ++j) {
+                const bool same_ch = (i < 64) == (j < 64);
+                const size_t li = (i < 64) ? i : (i - 64);
+                const size_t lj = (j < 64) ? j : (j - 64);
+                const bool same_rank = same_ch && ((li >> 4) == (lj >> 4));
+                const bool same_bg   = same_rank && (((li >> 2) & 3) == ((lj >> 2) & 3));
+                rd[i][j] = rd[j][i] = same_bg ? 48.0 : (same_rank ? 32.0 : (same_ch ? 40.0 : 30.0));
+            }
+        }
+        auto rec_h = rec;
+        const auto h_res = recover_hierarchy(flex_sets, rec_h, rd, BankGroupOptions());
+        assert(h_res.size() == 3);
+        std::set<uint64_t> seen_bgs, seen_ranks;
+        for (size_t si = 0; si < 96; ++si) {
+            uint64_t bg0 = 0, rk0 = 0;
+            assert(try_bank_group_id(rec_h, flex_sets[si][0], bg0));
+            assert(try_rank_id(rec_h, flex_sets[si][0], rk0));
+            assert(bg0 < 24);
+            assert(rk0 < 6);
+            for (uint64_t a : flex_sets[si]) {
+                uint64_t bg = 0, rk = 0;
+                assert(try_bank_group_id(rec_h, a, bg) && bg == bg0);
+                assert(try_rank_id(rec_h, a, rk) && rk == rk0);
+            }
+            seen_bgs.insert(bg0);
+            seen_ranks.insert(rk0);
+        }
+        assert(seen_bgs.size() == 24);
+        assert(seen_ranks.size() == 6);
+
+        // Verify hierarchy map round-trips with alias preserved.
+        std::ostringstream hoss;
+        write_map(hoss, rec_h, true);
+        std::istringstream hiss(hoss.str());
+        const auto hrt = read_map(hiss);
+        for (const auto& s : flex_sets) {
+            for (uint64_t a : s) {
+                uint64_t bg1 = 0, bg2 = 0, rk1 = 0, rk2 = 0;
+                assert(bank_id(hrt, a) == bank_id(rec_h, a));
+                assert(try_bank_group_id(rec_h, a, bg1) && try_bank_group_id(hrt, a, bg2) && bg1 == bg2);
+                assert(try_rank_id(rec_h, a, rk1) && try_rank_id(hrt, a, rk2) && rk1 == rk2);
+            }
+        }
+    }
+
     std::cout << "Mapping solver and format tests passed\n";
 }

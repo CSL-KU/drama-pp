@@ -809,6 +809,71 @@ inline bool try_interleave(const BankSets& local, const Region& region, const So
             ? std::vector<uint64_t>{0}
             : candidate_offsets(region.first, eff_min, cand.shift);
 
+        // Mode 1a: SAD-before-TAD PCI/MMIO hole + N-way modulo interleaving
+        // (e.g., Intel Haswell-E/Xeon 3-channel across a 1 GiB PCI hole where
+        // 0x40000000/64 != 0 mod 3, so channel selection runs on raw PA while
+        // CA uses hole-adjusted DA). Tested before unholed Mode 1 when samples
+        // straddle an empty physical gap so low-RAM samples are not absorbed as
+        // RANSAC outliers under a high-RAM-only offset.
+        if (!ao.enabled() && !region.addr_offset.enabled() && cand.hash_mode == InterleaveHash::None) {
+            const auto holes = detect_hole_candidates(local);
+            const size_t max_holes = std::min(size_t(16), holes.size());
+            for (size_t hi = 0; hi < max_holes; ++hi) {
+                const auto& hole = holes[hi];
+                bool all_valid = true;
+                for (const auto& s : local) {
+                    for (auto a : s) {
+                        if (!hole.valid_address(a)) { all_valid = false; break; }
+                    }
+                    if (!all_valid) break;
+                }
+                if (!all_valid) continue;
+
+                const bool need_raw_ch = (((hole.subtract >> cand.shift) % cand.ways) != 0);
+                Interleave ilv(cand.ways, cand.shift, 0, false, 0, InterleaveHash::None, 0, need_raw_ch);
+                BankSets ca_sets(local.size());
+                std::vector<size_t> groups(local.size(), 0);
+                bool valid_groups = true;
+                for (size_t i = 0; i < local.size(); ++i) {
+                    std::array<size_t, 16> ch_cnt{};
+                    for (auto a : local[i]) {
+                        const uint64_t ch_addr = need_raw_ch ? a : hole.apply(a);
+                        ++ch_cnt[ilv.channel_of(ch_addr)];
+                    }
+                    uint64_t best_ch = 0;
+                    size_t best_c = 0;
+                    for (uint64_t c = 0; c < ilv.ways; ++c) {
+                        if (ch_cnt[c] > best_c) {
+                            best_c = ch_cnt[c];
+                            best_ch = c;
+                        }
+                    }
+                    groups[i] = size_t(best_ch);
+                    for (auto a : local[i]) {
+                        const uint64_t ch_addr = need_raw_ch ? a : hole.apply(a);
+                        if (ilv.channel_of(ch_addr) == best_ch)
+                            ca_sets[i].push_back(ilv.transform(hole.apply(a)));
+                    }
+                    if (ca_sets[i].empty()) { valid_groups = false; break; }
+                }
+                if (!valid_groups) continue;
+
+                std::vector<uint64_t> functions;
+                if (!fit_and_compact_grouped(ca_sets, groups, size_t(ilv.ways), options, functions))
+                    continue;
+
+                Region recovered = region;
+                recovered.addr_offset = hole;
+                recovered.interleave = ilv;
+                recovered.functions = std::move(functions);
+                if (!verify_recovered_region(local, recovered, options.max_outlier_rate))
+                    continue;
+
+                result.push_back(std::move(recovered));
+                return true;
+            }
+        }
+
         // Mode 1: Symmetric N-way interleave (all channels share identical intra-DIMM XOR functions).
         for (auto offset : offsets) {
             const auto variants = expand_interleave_variants(cand, shifted_local, offset, options.max_outlier_rate);
@@ -1734,12 +1799,7 @@ inline bool discover(const BankSets& sets, const Region& region, const SolverOpt
 // elementary physical range interval (matching verify_recovered_regions).
 inline std::pair<size_t, size_t> count_mismatches(const BankSets& sets, const std::vector<Region>& regions) {
     if (regions.empty()) return std::make_pair(size_t(0), size_t(0));
-    std::vector<uint64_t> offsets(regions.size(), 0);
-    uint64_t code_off = 0;
-    for (size_t i = 0; i < regions.size(); ++i) {
-        offsets[i] = code_off;
-        code_off += regions[i].bank_count();
-    }
+    const auto offsets = region_bank_offsets(regions);
     const auto cuts = range_cut_points(regions);
     size_t mismatches = 0, total = 0;
     for (const auto& set : sets) {
@@ -1897,6 +1957,167 @@ inline void align_region_bases(const BankSets& sets, std::vector<Region>& region
     }
 }
 
+// Detect regions that represent the exact same physical banks under a different
+// addressing regime (e.g., Intel Flex Memory where Channel A spans dual-channel
+// and single-channel zones). Using spanning bank sets shared across both regions,
+// solve for the unique affine GF(2) isomorphism c_ref = A * c_target ^ b, align
+// `target.functions` via A, and attach `alias <ref> [b]` so global bank and
+// hierarchy IDs unify cleanly without double-counting spanning physical banks.
+inline void unify_aliased_regions(const BankSets& sets, std::vector<Region>& regions) {
+    const size_t n = regions.size();
+    if (n < 2) return;
+    for (auto& r : regions) {
+        r.has_alias = false;
+        r.alias_region = 0;
+        r.alias_xor = 0;
+    }
+
+    auto tail_vec = [](const std::vector<uint64_t>& v, size_t k) {
+        return std::vector<uint64_t>(v.end() - static_cast<std::ptrdiff_t>(k), v.end());
+    };
+
+    for (size_t t = 1; t < n; ++t) {
+        Region& target = regions[t];
+        if (target.functions.empty()) continue;
+        if (target.interleave.enabled() && !target.interleave.has_channel) continue;
+        const size_t m = target.functions.size();
+        if (m == 0 || m > 20) continue;
+        const uint64_t bank_cnt = target.bank_count();
+        const size_t min_span = std::max<size_t>(size_t(2), size_t(bank_cnt / 2));
+
+        for (size_t r = 0; r < t; ++r) {
+            const Region& ref = regions[r];
+            if (ref.has_alias || ref.functions.size() != m) continue;
+            if (ref.interleave.enabled() && !ref.interleave.has_channel) continue;
+            if (ref.bank_count() != bank_cnt) continue;
+
+            std::vector<std::pair<uint64_t, uint64_t>> pairs;
+            std::map<uint64_t, uint64_t> t_to_r, r_to_t;
+            bool consistent = true;
+            for (const auto& s : sets) {
+                std::map<uint64_t, size_t> fr, ft;
+                size_t nr = 0, nt = 0;
+                for (auto a : s) {
+                    if (ref.contains(a)) { ++fr[ref.color(a)]; ++nr; }
+                    if (target.contains(a)) { ++ft[target.color(a)]; ++nt; }
+                }
+                if (nr == 0 || nt == 0) continue;
+                uint64_t cr = 0, ct = 0;
+                size_t br = 0, bt = 0;
+                for (const auto& kv : fr) if (kv.second > br) { br = kv.second; cr = kv.first; }
+                for (const auto& kv : ft) if (kv.second > bt) { bt = kv.second; ct = kv.first; }
+                if (br * 2 <= nr || bt * 2 <= nt) continue;
+                auto it_tr = t_to_r.find(ct);
+                auto it_rt = r_to_t.find(cr);
+                if (it_tr != t_to_r.end() && it_tr->second != cr) { consistent = false; break; }
+                if (it_rt != r_to_t.end() && it_rt->second != ct) { consistent = false; break; }
+                if (it_tr == t_to_r.end()) {
+                    t_to_r[ct] = cr;
+                    r_to_t[cr] = ct;
+                    pairs.push_back(std::make_pair(cr, ct));
+                }
+            }
+            if (!consistent || pairs.size() < min_span) continue;
+
+            // Solve c_ref ^ r0 = A * (c_target ^ t0) over GF(2)^m via RREF.
+            const uint64_t r0 = pairs[0].first;
+            const uint64_t t0 = pairs[0].second;
+            std::vector<uint64_t> row_t(m, 0), row_r(m, 0);
+            size_t rank_t = 0;
+            for (size_t pi = 1; pi < pairs.size(); ++pi) {
+                uint64_t dt = pairs[pi].second ^ t0;
+                uint64_t dr = pairs[pi].first ^ r0;
+                for (int bit = int(m) - 1; bit >= 0; --bit) {
+                    if (!(dt & (1ULL << bit))) continue;
+                    if (row_t[size_t(bit)]) {
+                        dt ^= row_t[size_t(bit)];
+                        dr ^= row_r[size_t(bit)];
+                    } else {
+                        row_t[size_t(bit)] = dt;
+                        row_r[size_t(bit)] = dr;
+                        ++rank_t;
+                        break;
+                    }
+                }
+            }
+            if (rank_t != m) continue;
+            for (size_t j = 0; j < m; ++j) {
+                for (size_t i = j + 1; i < m; ++i) {
+                    if (row_t[i] & (1ULL << j)) {
+                        row_t[i] ^= row_t[j];
+                        row_r[i] ^= row_r[j];
+                    }
+                }
+            }
+            LinearBasis img_basis;
+            size_t rank_r = 0;
+            for (size_t j = 0; j < m; ++j)
+                if (img_basis.add(row_r[j])) ++rank_r;
+            if (rank_r != m) continue;
+
+            auto apply_A = [&](uint64_t x) -> uint64_t {
+                uint64_t y = 0;
+                for (size_t j = 0; j < m; ++j)
+                    if ((x >> j) & 1ULL) y ^= row_r[j];
+                return y;
+            };
+            bool affine_ok = true;
+            const uint64_t bias = r0 ^ apply_A(t0);
+            for (const auto& pr : pairs) {
+                if ((apply_A(pr.second) ^ bias) != pr.first) {
+                    affine_ok = false;
+                    break;
+                }
+            }
+            if (!affine_ok) continue;
+
+            std::vector<uint64_t> new_funcs(m, 0);
+            for (size_t i = 0; i < m; ++i) {
+                uint64_t mask = 0;
+                for (size_t j = 0; j < m; ++j)
+                    if ((row_r[j] >> i) & 1ULL) mask ^= target.functions[j];
+                new_funcs[i] = mask;
+            }
+            if (!same_gf2_span(new_funcs, target.functions)) continue;
+
+            const bool ref_has_h = (ref.bank_group_bits || ref.rank_bits ||
+                                    ref.subchannel_bits || ref.channel_bits);
+            const bool tgt_has_h = (target.bank_group_bits || target.rank_bits ||
+                                    target.subchannel_bits || target.channel_bits);
+            if (ref_has_h && tgt_has_h) {
+                if (ref.bank_group_bits != target.bank_group_bits ||
+                    ref.rank_bits != target.rank_bits ||
+                    ref.subchannel_bits != target.subchannel_bits ||
+                    ref.channel_bits != target.channel_bits) continue;
+                if (target.bank_group_bits > 0 &&
+                    !same_gf2_span(tail_vec(new_funcs, target.bank_group_bits),
+                                   tail_vec(target.functions, target.bank_group_bits))) continue;
+                if (target.rank_bits > 0 &&
+                    !same_gf2_span(tail_vec(new_funcs, target.rank_bits),
+                                   tail_vec(target.functions, target.rank_bits))) continue;
+                if (target.subchannel_bits > 0 &&
+                    !same_gf2_span(tail_vec(new_funcs, target.subchannel_bits),
+                                   tail_vec(target.functions, target.subchannel_bits))) continue;
+                if (target.channel_bits > 0 &&
+                    !same_gf2_span(tail_vec(new_funcs, target.channel_bits),
+                                   tail_vec(target.functions, target.channel_bits))) continue;
+            }
+
+            target.functions = std::move(new_funcs);
+            if (ref_has_h && !tgt_has_h) {
+                target.bank_group_bits = ref.bank_group_bits;
+                target.rank_bits = ref.rank_bits;
+                target.subchannel_bits = ref.subchannel_bits;
+                target.channel_bits = ref.channel_bits;
+            }
+            target.has_alias = true;
+            target.alias_region = r;
+            target.alias_xor = bias;
+            break;
+        }
+    }
+}
+
 inline std::vector<Region> recover(const BankSets& sets, std::vector<Region> ranges,
                                   const SolverOptions& options) {
     if (options.low < 0 || options.high > 63 || options.low > options.high)
@@ -1931,6 +2152,7 @@ inline std::vector<Region> recover(const BankSets& sets, std::vector<Region> ran
         if (result.size() > options.max_regions) throw std::runtime_error("too many mapping regions");
     }
     align_region_bases(sets, result);
+    unify_aliased_regions(sets, result);
     return result;
 }
 
@@ -3431,7 +3653,7 @@ inline BankGroupResult recover_region_bank_groups(
             ++in_region;
             const uint64_t adj = region.addr_offset.apply(a);
             const uint64_t ch = (region.interleave.enabled() && !region.interleave.has_channel)
-                                    ? region.interleave.channel_of(adj)
+                                    ? region.interleave_channel(a)
                                     : 0;
             const uint64_t code = eval_masks(region.interleave.transform(adj), region.functions);
             ++freq[std::make_pair(ch, code)];
@@ -3577,6 +3799,7 @@ inline std::vector<BankGroupResult> recover_bank_groups(
         results.push_back(std::move(res));
     }
     align_region_bases(banks, regions);
+    unify_aliased_regions(banks, regions);
     for (size_t i = 0; i < regions.size(); ++i) {
         if (results[i].found && !results[i].nested_functions.empty()) {
             results[i].nested_functions = regions[i].functions;
@@ -3638,7 +3861,7 @@ inline HierarchyResult recover_region_hierarchy(
             ++in_region;
             const uint64_t adj = work.addr_offset.apply(a);
             const uint64_t ch = (work.interleave.enabled() && !work.interleave.has_channel)
-                                    ? work.interleave.channel_of(adj)
+                                    ? work.interleave_channel(a)
                                     : 0;
             const uint64_t code = eval_masks(work.interleave.transform(adj), work.functions);
             const auto key = std::make_pair(ch, code);
@@ -4399,7 +4622,7 @@ inline HierarchyResult recover_region_hierarchy(
                         const uint64_t adj = work.addr_offset.apply(a);
                         const uint64_t il_ch =
                             (work.interleave.enabled() && !work.interleave.has_channel)
-                                ? work.interleave.channel_of(adj)
+                                ? work.interleave_channel(a)
                                 : 0;
                         const uint64_t tf = work.interleave.transform(adj);
                         const uint64_t mc = (out.channel_found && !ch_basis.empty())
@@ -4760,6 +4983,7 @@ inline std::vector<HierarchyResult> recover_hierarchy(
         results.push_back(std::move(res));
     }
     align_region_bases(banks, regions);
+    unify_aliased_regions(banks, regions);
     for (size_t i = 0; i < regions.size(); ++i) {
         if (!results[i].nested_functions.empty()) {
             results[i].nested_functions = regions[i].functions;

@@ -32,12 +32,13 @@ struct Interleave {
     uint64_t channel = 0;
     InterleaveHash hash_mode = InterleaveHash::None;
     unsigned hash_ctl = 0; // DF4 hash bits: bit0=64K, bit1=2M, bit2=1G
+    bool raw_channel = false; // Compute channel_of() on raw PA before hole/offset subtraction (SAD-before-TAD).
 
     Interleave() = default;
     Interleave(uint64_t w, unsigned s, uint64_t off = 0, bool hc = false, uint64_t ch = 0,
-               InterleaveHash hm = InterleaveHash::None, unsigned hctl = 0)
+               InterleaveHash hm = InterleaveHash::None, unsigned hctl = 0, bool rc = false)
         : ways(w), shift(s), offset(off), has_channel(hc), channel(ch),
-          hash_mode(hm), hash_ctl(hctl) {}
+          hash_mode(hm), hash_ctl(hctl), raw_channel(rc) {}
 
     bool enabled() const { return ways > 1; }
     bool is_df4_np2() const { return hash_mode == InterleaveHash::AmdDf4Np2; }
@@ -154,9 +155,20 @@ struct Region {
     size_t rank_bits = 0;
     size_t subchannel_bits = 0;
     size_t channel_bits = 0;
+    // Optional physical bank-ID alias to an earlier region (e.g., Intel Flex Memory
+    // where one channel spans dual-channel and single-channel regions under different
+    // XOR addressing regimes). When enabled, global bank/hierarchy IDs reuse
+    // `alias_region`'s base offset and local codes are XORed with `alias_xor`.
+    bool has_alias = false;
+    size_t alias_region = 0;
+    uint64_t alias_xor = 0;
 
     uint64_t transform(uint64_t address) const {
         return interleave.transform(addr_offset.apply(address));
+    }
+
+    uint64_t interleave_channel(uint64_t address) const {
+        return interleave.channel_of(interleave.raw_channel ? address : addr_offset.apply(address));
     }
 
     bool contains(uint64_t address) const {
@@ -165,7 +177,8 @@ struct Region {
         const uint64_t adjusted = addr_offset.apply(address);
         if (interleave.enabled()) {
             if (adjusted < interleave.offset) return false;
-            if (interleave.has_channel && interleave.channel_of(adjusted) != interleave.channel)
+            if (interleave.raw_channel && address < interleave.offset) return false;
+            if (interleave.has_channel && interleave_channel(address) != interleave.channel)
                 return false;
         }
         const uint64_t target = interleave.transform(adjusted);
@@ -190,8 +203,9 @@ struct Region {
         uint64_t result = 0;
         for (size_t i = 0; i < functions.size(); ++i)
             result |= uint64_t(parity(target & functions[i])) << i;
+        if (has_alias) result ^= alias_xor;
         if (interleave.enabled() && !interleave.has_channel)
-            result += interleave.channel_of(adjusted) * (1ULL << functions.size());
+            result += interleave_channel(address) * (1ULL << functions.size());
         return result;
     }
 
@@ -212,8 +226,9 @@ struct Region {
         uint64_t result = 0;
         for (size_t i = 0; i < bits; ++i)
             result |= uint64_t(parity(target & functions[shift + i])) << i;
+        if (has_alias) result ^= (alias_xor >> shift);
         if (interleave.enabled() && !interleave.has_channel)
-            result += interleave.channel_of(adjusted) * (1ULL << bits);
+            result += interleave_channel(address) * (1ULL << bits);
         return result;
     }
 
@@ -412,22 +427,31 @@ inline std::vector<Region> read_map(std::istream& input) {
                         throw std::runtime_error("interleave must follow a region header and precede selectors/functions");
                     std::string ways_tok, shift_tok, offset_tok, mode_tok, ctl_tok, extra;
                     if (!(tokens >> ways_tok >> shift_tok))
-                        throw std::runtime_error("interleave requires WAYS SHIFT [OFFSET [df4_hash CTL]]");
+                        throw std::runtime_error("interleave requires WAYS SHIFT [OFFSET [raw_ch | df4_hash CTL]]");
                     const uint64_t ways = number(ways_tok);
                     const uint64_t shift = number(shift_tok);
                     uint64_t offset = 0;
                     InterleaveHash hash_mode = InterleaveHash::None;
                     unsigned hash_ctl = 0;
+                    bool raw_channel = false;
                     if (tokens >> offset_tok) {
                         offset = number(offset_tok);
                         if (tokens >> mode_tok) {
-                            if (mode_tok != "df4_hash" || !(tokens >> ctl_tok) || (tokens >> extra))
+                            if (mode_tok == "raw_ch") {
+                                if (tokens >> extra)
+                                    throw std::runtime_error("unexpected token after raw_ch: " + extra);
+                                raw_channel = true;
+                            } else if (mode_tok == "df4_hash") {
+                                if (!(tokens >> ctl_tok) || (tokens >> extra))
+                                    throw std::runtime_error("df4_hash requires a single control mask");
+                                const uint64_t ctl = number(ctl_tok);
+                                if (ctl > 7)
+                                    throw std::runtime_error("df4_hash control mask must be in 0..7");
+                                hash_mode = InterleaveHash::AmdDf4Np2;
+                                hash_ctl = unsigned(ctl);
+                            } else {
                                 throw std::runtime_error("unexpected token after interleave offset: " + mode_tok);
-                            const uint64_t ctl = number(ctl_tok);
-                            if (ctl > 7)
-                                throw std::runtime_error("df4_hash control mask must be in 0..7");
-                            hash_mode = InterleaveHash::AmdDf4Np2;
-                            hash_ctl = unsigned(ctl);
+                            }
                         }
                     }
                     if (ways < 2) throw std::runtime_error("interleave ways must be at least 2");
@@ -445,6 +469,25 @@ inline std::vector<Region> read_map(std::istream& input) {
                     regions.back().interleave.offset = offset;
                     regions.back().interleave.hash_mode = hash_mode;
                     regions.back().interleave.hash_ctl = hash_ctl;
+                    regions.back().interleave.raw_channel = raw_channel;
+                } else if (keyword == "alias") {
+                    if (!sectioned || regions.back().has_alias || !regions.back().functions.empty())
+                        throw std::runtime_error("alias must follow a region header and precede functions");
+                    std::string target_tok, xor_tok, extra;
+                    if (!(tokens >> target_tok))
+                        throw std::runtime_error("alias requires a target region index");
+                    const uint64_t target_idx = number(target_tok);
+                    uint64_t xor_bias = 0;
+                    if (tokens >> xor_tok) {
+                        xor_bias = number(xor_tok);
+                        if (tokens >> extra)
+                            throw std::runtime_error("unexpected token after alias bias: " + extra);
+                    }
+                    if (target_idx + 1 >= regions.size())
+                        throw std::runtime_error("alias target must reference an earlier region");
+                    regions.back().has_alias = true;
+                    regions.back().alias_region = size_t(target_idx);
+                    regions.back().alias_xor = xor_bias;
                 } else if (keyword == "channel") {
                     if (!sectioned || !regions.back().interleave.enabled() ||
                         regions.back().interleave.has_channel || !regions.back().functions.empty())
@@ -507,6 +550,16 @@ inline std::vector<Region> read_map(std::istream& input) {
             region.subchannel_bits >= region.functions.size() ||
             region.channel_bits >= region.functions.size())
             throw std::runtime_error("region has no lower-level bank functions");
+        if (region.has_alias) {
+            if (region.alias_region >= i)
+                throw std::runtime_error("alias target must reference an earlier region");
+            if (regions[region.alias_region].has_alias)
+                throw std::runtime_error("alias target cannot itself be an alias");
+            if (regions[region.alias_region].bank_count() != region.bank_count())
+                throw std::runtime_error("alias region bank count must match target region");
+            if (region.alias_xor >= (1ULL << region.functions.size()))
+                throw std::runtime_error("alias bias exceeds local bank-code width");
+        }
     }
     return regions;
 }
@@ -544,10 +597,18 @@ inline void write_map(std::ostream& output, const std::vector<Region>& regions, 
                        << region.interleave.offset << std::dec;
                 if (region.interleave.is_df4_np2()) {
                     output << " df4_hash 0x" << std::hex << region.interleave.hash_ctl << std::dec;
+                } else if (region.interleave.raw_channel) {
+                    output << " raw_ch";
                 }
                 output << '\n';
                 if (region.interleave.has_channel)
                     output << "channel " << region.interleave.channel << '\n';
+            }
+            if (region.has_alias) {
+                output << "alias " << region.alias_region;
+                if (region.alias_xor != 0)
+                    output << " 0x" << std::hex << region.alias_xor << std::dec;
+                output << '\n';
             }
             for (const auto& selector : region.selectors) {
                 output << "selector " << selector.value << ' ';
@@ -602,20 +663,49 @@ inline void write_map(std::ostream& output, const std::vector<Region>& regions, 
     }
 }
 
-// Give each region a disjoint bank-code space. Codes are inferred labels,
-// not controller bank numbers; equal local colors in different regions differ.
-inline uint64_t bank_id(const std::vector<Region>& regions, uint64_t address) {
-    uint64_t offset = 0, result = 0;
-    bool matched = false;
+inline std::vector<uint64_t> region_bank_offsets(const std::vector<Region>& regions) {
+    std::vector<uint64_t> offsets(regions.size(), 0);
+    uint64_t next = 0;
+    for (size_t i = 0; i < regions.size(); ++i) {
+        if (regions[i].has_alias) {
+            if (regions[i].alias_region >= i)
+                throw std::runtime_error("invalid alias region index");
+            offsets[i] = offsets[regions[i].alias_region];
+        } else {
+            offsets[i] = next;
+            const uint64_t count = regions[i].bank_count();
+            if (next > UINT64_MAX - count)
+                throw std::runtime_error("bank-code space exceeds 64 bits");
+            next += count;
+        }
+    }
+    return offsets;
+}
+
+inline uint64_t total_bank_count(const std::vector<Region>& regions) {
+    uint64_t total = 0;
     for (const auto& region : regions) {
+        if (region.has_alias) continue;
         const uint64_t count = region.bank_count();
-        if (offset > UINT64_MAX - count) throw std::runtime_error("bank-code space exceeds 64 bits");
-        if (region.contains(address)) {
+        if (total > UINT64_MAX - count)
+            throw std::runtime_error("bank-code space exceeds 64 bits");
+        total += count;
+    }
+    return total;
+}
+
+// Give each non-aliased region a disjoint bank-code space; aliased regions
+// reuse their target region's base offset to unify spanning physical banks.
+inline uint64_t bank_id(const std::vector<Region>& regions, uint64_t address) {
+    const auto offsets = region_bank_offsets(regions);
+    uint64_t result = 0;
+    bool matched = false;
+    for (size_t i = 0; i < regions.size(); ++i) {
+        if (regions[i].contains(address)) {
             if (matched) throw std::runtime_error("physical address matches overlapping regions");
             matched = true;
-            result = offset + region.color(address);
+            result = offsets[i] + regions[i].color(address);
         }
-        offset += count;
     }
     if (!matched) throw std::runtime_error("physical address is outside the mapped regions");
     return result;
@@ -645,25 +735,35 @@ inline bool has_channels(const std::vector<Region>& regions) {
     return false;
 }
 
-// Resolve a disjoint bank-group ID across regions. Returns false if the matching
+// Resolve a disjoint bank-group ID across regions (unifying aliased regions
+// when both share the same bank-group count). Returns false if the matching
 // region has no bank-group functions; throws on unmatched or overlapping regions.
 inline bool try_bank_group_id(const std::vector<Region>& regions, uint64_t address, uint64_t& out) {
-    uint64_t offset = 0, result = 0;
+    std::vector<uint64_t> offsets(regions.size(), 0);
+    uint64_t next = 0;
+    uint64_t result = 0;
     bool matched = false;
     bool has_bg = false;
-    for (const auto& region : regions) {
+    for (size_t i = 0; i < regions.size(); ++i) {
+        const auto& region = regions[i];
         const uint64_t count = region.bank_group_count();
-        if (offset > UINT64_MAX - count)
-            throw std::runtime_error("bank-group code space exceeds 64 bits");
+        if (region.has_alias && region.alias_region < i &&
+            count > 0 && regions[region.alias_region].bank_group_count() == count) {
+            offsets[i] = offsets[region.alias_region];
+        } else {
+            offsets[i] = next;
+            if (next > UINT64_MAX - count)
+                throw std::runtime_error("bank-group code space exceeds 64 bits");
+            next += count;
+        }
         if (region.contains(address)) {
             if (matched) throw std::runtime_error("physical address matches overlapping regions");
             matched = true;
             if (region.has_bank_groups()) {
                 has_bg = true;
-                result = offset + region.bank_group_color(address);
+                result = offsets[i] + region.bank_group_color(address);
             }
         }
-        offset += count;
     }
     if (!matched) throw std::runtime_error("physical address is outside the mapped regions");
     if (!has_bg) return false;
@@ -679,22 +779,31 @@ inline uint64_t bank_group_id(const std::vector<Region>& regions, uint64_t addre
 }
 
 inline bool try_rank_id(const std::vector<Region>& regions, uint64_t address, uint64_t& out) {
-    uint64_t offset = 0, result = 0;
+    std::vector<uint64_t> offsets(regions.size(), 0);
+    uint64_t next = 0;
+    uint64_t result = 0;
     bool matched = false;
     bool has_rk = false;
-    for (const auto& region : regions) {
+    for (size_t i = 0; i < regions.size(); ++i) {
+        const auto& region = regions[i];
         const uint64_t count = region.rank_count();
-        if (offset > UINT64_MAX - count)
-            throw std::runtime_error("rank code space exceeds 64 bits");
+        if (region.has_alias && region.alias_region < i &&
+            count > 0 && regions[region.alias_region].rank_count() == count) {
+            offsets[i] = offsets[region.alias_region];
+        } else {
+            offsets[i] = next;
+            if (next > UINT64_MAX - count)
+                throw std::runtime_error("rank code space exceeds 64 bits");
+            next += count;
+        }
         if (region.contains(address)) {
             if (matched) throw std::runtime_error("physical address matches overlapping regions");
             matched = true;
             if (region.has_ranks()) {
                 has_rk = true;
-                result = offset + region.rank_color(address);
+                result = offsets[i] + region.rank_color(address);
             }
         }
-        offset += count;
     }
     if (!matched) throw std::runtime_error("physical address is outside the mapped regions");
     if (!has_rk) return false;
@@ -710,22 +819,31 @@ inline uint64_t rank_id(const std::vector<Region>& regions, uint64_t address) {
 }
 
 inline bool try_subchannel_id(const std::vector<Region>& regions, uint64_t address, uint64_t& out) {
-    uint64_t offset = 0, result = 0;
+    std::vector<uint64_t> offsets(regions.size(), 0);
+    uint64_t next = 0;
+    uint64_t result = 0;
     bool matched = false;
     bool has_sc = false;
-    for (const auto& region : regions) {
+    for (size_t i = 0; i < regions.size(); ++i) {
+        const auto& region = regions[i];
         const uint64_t count = region.subchannel_count();
-        if (offset > UINT64_MAX - count)
-            throw std::runtime_error("subchannel code space exceeds 64 bits");
+        if (region.has_alias && region.alias_region < i &&
+            count > 0 && regions[region.alias_region].subchannel_count() == count) {
+            offsets[i] = offsets[region.alias_region];
+        } else {
+            offsets[i] = next;
+            if (next > UINT64_MAX - count)
+                throw std::runtime_error("subchannel code space exceeds 64 bits");
+            next += count;
+        }
         if (region.contains(address)) {
             if (matched) throw std::runtime_error("physical address matches overlapping regions");
             matched = true;
             if (region.has_subchannels()) {
                 has_sc = true;
-                result = offset + region.subchannel_color(address);
+                result = offsets[i] + region.subchannel_color(address);
             }
         }
-        offset += count;
     }
     if (!matched) throw std::runtime_error("physical address is outside the mapped regions");
     if (!has_sc) return false;
@@ -741,22 +859,31 @@ inline uint64_t subchannel_id(const std::vector<Region>& regions, uint64_t addre
 }
 
 inline bool try_channel_id(const std::vector<Region>& regions, uint64_t address, uint64_t& out) {
-    uint64_t offset = 0, result = 0;
+    std::vector<uint64_t> offsets(regions.size(), 0);
+    uint64_t next = 0;
+    uint64_t result = 0;
     bool matched = false;
     bool has_ch = false;
-    for (const auto& region : regions) {
+    for (size_t i = 0; i < regions.size(); ++i) {
+        const auto& region = regions[i];
         const uint64_t count = region.channel_count();
-        if (offset > UINT64_MAX - count)
-            throw std::runtime_error("channel code space exceeds 64 bits");
+        if (region.has_alias && region.alias_region < i &&
+            count > 0 && regions[region.alias_region].channel_count() == count) {
+            offsets[i] = offsets[region.alias_region];
+        } else {
+            offsets[i] = next;
+            if (next > UINT64_MAX - count)
+                throw std::runtime_error("channel code space exceeds 64 bits");
+            next += count;
+        }
         if (region.contains(address)) {
             if (matched) throw std::runtime_error("physical address matches overlapping regions");
             matched = true;
             if (region.has_channels()) {
                 has_ch = true;
-                result = offset + region.channel_color(address);
+                result = offsets[i] + region.channel_color(address);
             }
         }
-        offset += count;
     }
     if (!matched) throw std::runtime_error("physical address is outside the mapped regions");
     if (!has_ch) return false;

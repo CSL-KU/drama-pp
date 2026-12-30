@@ -496,12 +496,22 @@ static std::vector<std::vector<double>> probe_bank_groups(
     };
 
     // Group bank indices by recovered region so we never waste probes across regions.
+    // For regions participating in a physical bank alias (e.g., Skylake Flex Channel A
+    // spanning dual-channel and single-channel zones), include all banks touching the
+    // target region and skip redundant probing of the aliased region.
+    std::vector<bool> is_alias_target(regions.size(), false);
+    for (const auto& reg : regions)
+        if (reg.has_alias && reg.alias_region < regions.size())
+            is_alias_target[reg.alias_region] = true;
+
     std::vector<std::vector<size_t>> region_banks(regions.size());
     for (size_t r = 0; r < regions.size(); ++r) {
+        if (regions[r].has_alias) continue;
         for (size_t i = 0; i < banks.size(); ++i) {
             size_t hits = 0;
             for (auto a : banks[i]) if (regions[r].contains(a)) ++hits;
-            if (hits * 2 > banks[i].size()) region_banks[r].push_back(i);
+            if (is_alias_target[r] ? (hits > 0) : (hits * 2 > banks[i].size()))
+                region_banks[r].push_back(i);
         }
     }
 
@@ -579,7 +589,7 @@ static std::vector<std::vector<double>> probe_bank_groups(
                 const uint64_t pa = dominant_bank_pa(banks[idx], reg);
                 const uint64_t adj = reg.addr_offset.apply(pa);
                 const uint64_t ch = (reg.interleave.enabled() && !reg.interleave.has_channel)
-                                        ? reg.interleave.channel_of(adj) : 0;
+                                        ? reg.interleave_channel(pa) : 0;
                 const uint64_t target = reg.interleave.transform(adj);
                 const uint64_t local_code = drama::eval_masks(target, reg.functions);
                 const uint64_t bg_code = local_code >> within_bits;
@@ -668,13 +678,19 @@ static std::vector<std::vector<double>> probe_bank_latencies_multi(
 
 static inline bool fast_bank_id(const std::vector<drama::Region>& regions,
                                 uint64_t pa, uint64_t& bid_out) {
-    uint64_t offset = 0;
-    for (const auto& reg : regions) {
-        if (reg.contains(pa)) {
-            bid_out = offset + reg.color(pa);
+    uint64_t next = 0;
+    std::vector<uint64_t> offsets(regions.size(), 0);
+    for (size_t i = 0; i < regions.size(); ++i) {
+        if (regions[i].has_alias && regions[i].alias_region < i) {
+            offsets[i] = offsets[regions[i].alias_region];
+        } else {
+            offsets[i] = next;
+            next += regions[i].bank_count();
+        }
+        if (regions[i].contains(pa)) {
+            bid_out = offsets[i] + regions[i].color(pa);
             return true;
         }
-        offset += reg.bank_count();
     }
     return false;
 }
@@ -1355,7 +1371,7 @@ static void probe_x86_nt_bg_dense(
         const uint64_t pa = dominant_bank_pa(banks[idx], orig_reg);
         const uint64_t adj = orig_reg.addr_offset.apply(pa);
         const uint64_t ch = (orig_reg.interleave.enabled() && !orig_reg.interleave.has_channel)
-                                ? orig_reg.interleave.channel_of(adj) : 0;
+                                ? orig_reg.interleave_channel(pa) : 0;
         const uint64_t local_code = drama::eval_masks(orig_reg.interleave.transform(adj),
                                                       bg_res.nested_functions);
         const uint64_t bg_code = local_code >> within_bits;
@@ -1426,7 +1442,7 @@ static std::vector<std::vector<double>> probe_x86_bank_groups_read(
                 ch_key = drama::eval_masks(reg.transform(pa), ch_masks);
             }
             if (reg.interleave.enabled() && !reg.interleave.has_channel) {
-                ch_key += reg.interleave.channel_of(reg.addr_offset.apply(pa)) *
+                ch_key += reg.interleave_channel(pa) *
                           (uint64_t(1) << ch_masks.size());
             }
             by_ch[ch_key].push_back(idx);
@@ -1560,7 +1576,7 @@ static std::vector<std::vector<double>> probe_x86_channels_rw(
                 const uint64_t pa = dominant_bank_pa(banks[idx], reg);
                 const uint64_t adj = reg.addr_offset.apply(pa);
                 const uint64_t ch = (reg.interleave.enabled() && !reg.interleave.has_channel)
-                                        ? reg.interleave.channel_of(adj) : 0;
+                                        ? reg.interleave_channel(pa) : 0;
                 const uint64_t local_code = drama::eval_masks(reg.interleave.transform(adj),
                                                               reg.functions);
                 const uint64_t bg_code = local_code >> within_bits;
@@ -1856,7 +1872,7 @@ static void probe_arm64_bw_bg_dense(
         const uint64_t pa = dominant_bank_pa(banks[idx], orig_reg);
         const uint64_t adj = orig_reg.addr_offset.apply(pa);
         const uint64_t ch = (orig_reg.interleave.enabled() && !orig_reg.interleave.has_channel)
-                                ? orig_reg.interleave.channel_of(adj) : 0;
+                                ? orig_reg.interleave_channel(pa) : 0;
         const uint64_t local_code = drama::eval_masks(orig_reg.interleave.transform(adj),
                                                       bg_res.nested_functions);
         const uint64_t bg_code = local_code >> within_bits;
@@ -1904,12 +1920,18 @@ static std::vector<drama::HierarchyResult> run_hierarchy_recovery(
 #if defined(__x86_64__)
     // Group bank indices per region so we can check which regions still lack
     // bank-group or channel separation after the standard clflush/latency pass.
+    std::vector<bool> is_alias_target(regions.size(), false);
+    for (const auto& reg : orig_regions)
+        if (reg.has_alias && reg.alias_region < regions.size())
+            is_alias_target[reg.alias_region] = true;
     std::vector<std::vector<size_t>> region_banks(regions.size());
     for (size_t r = 0; r < regions.size(); ++r) {
+        if (orig_regions[r].has_alias) continue;
         for (size_t i = 0; i < banks.size(); ++i) {
             size_t hits = 0;
             for (auto a : banks[i]) if (orig_regions[r].contains(a)) ++hits;
-            if (hits * 2 > banks[i].size()) region_banks[r].push_back(i);
+            if (is_alias_target[r] ? (hits > 0) : (hits * 2 > banks[i].size()))
+                region_banks[r].push_back(i);
         }
     }
 
@@ -2121,6 +2143,7 @@ static std::vector<drama::HierarchyResult> run_hierarchy_recovery(
 
                 if (updated) {
                     drama::align_region_bases(banks, regions);
+                    drama::unify_aliased_regions(banks, regions);
                     for (size_t r = 0; r < regions.size(); ++r) {
                         if (!hier_results[r].nested_functions.empty()) {
                             hier_results[r].nested_functions = regions[r].functions;
@@ -2135,12 +2158,18 @@ static std::vector<drama::HierarchyResult> run_hierarchy_recovery(
     // Apple M1) where single-core DC CIVAC and serialized latency cannot separate
     // equidistant memory channels: run 2-core pre-flushed streaming reads on the
     // fastest physical cores to saturate per-channel (or per-BG) bandwidth.
+    std::vector<bool> is_alias_target(regions.size(), false);
+    for (const auto& reg : orig_regions)
+        if (reg.has_alias && reg.alias_region < regions.size())
+            is_alias_target[reg.alias_region] = true;
     std::vector<std::vector<size_t>> region_banks(regions.size());
     for (size_t r = 0; r < regions.size(); ++r) {
+        if (orig_regions[r].has_alias) continue;
         for (size_t i = 0; i < banks.size(); ++i) {
             size_t hits = 0;
             for (auto a : banks[i]) if (orig_regions[r].contains(a)) ++hits;
-            if (hits * 2 > banks[i].size()) region_banks[r].push_back(i);
+            if (is_alias_target[r] ? (hits > 0) : (hits * 2 > banks[i].size()))
+                region_banks[r].push_back(i);
         }
     }
 
@@ -2214,6 +2243,7 @@ static std::vector<drama::HierarchyResult> run_hierarchy_recovery(
                 }
                 if (updated) {
                     drama::align_region_bases(banks, regions);
+                    drama::unify_aliased_regions(banks, regions);
                     for (size_t r = 0; r < regions.size(); ++r) {
                         if (!hier_results[r].nested_functions.empty()) {
                             hier_results[r].nested_functions = regions[r].functions;
@@ -2279,8 +2309,7 @@ static void collect_live_banks_from_mapping(
     if (!mapping || mapping_size < g_page_size || g_pagemap_fd < 0) return;
 
     std::map<uint64_t, std::vector<addrpair>> by_bank;
-    uint64_t total_expected = 0;
-    for (const auto& reg : regions) total_expected += reg.bank_count();
+    const uint64_t total_expected = drama::total_bank_count(regions);
     if (total_expected == 0) return;
     if (total_expected <= 32 && max_per_bank < 24) max_per_bank = 24;
 
@@ -2444,8 +2473,7 @@ static int solve_mapping(const drama::BankSets& banks,
         }
         if (detect_hierarchy && live_sets && live_sets->size() == banks.size() && banks.size() >= 4) {
             const double t_hier_start = monotonic_seconds();
-            uint64_t total_expected = 0;
-            for (const auto& reg : recovered) total_expected += reg.bank_count();
+            const uint64_t total_expected = drama::total_bank_count(recovered);
             const drama::BankSets* hier_banks = &banks;
             const std::vector<std::vector<addrpair>>* hier_live = live_sets;
             drama::BankSets full_banks;
