@@ -2357,13 +2357,29 @@ inline PairwiseSubspace detect_pairwise_subspace(
              gap >= 0.15 * lift &&
              in_frac >= 0.95 && out_frac >= 0.95);
 
+        // Non-contending (out) pairs often cluster tightly at the latency floor
+        // while contending (in) pairs have wider quantization/queueing spread,
+        // placing the symmetric midpoint disproportionately close to the in-group
+        // lower tail. When the XOR-closed median cliff is overwhelming (>= 5*sigma,
+        // >= 50% relative gap) and out-group purity is high (>= 90%), accept
+        // strong balanced separation (at least +2.5% above the baseline average)
+        // with in_frac within 10% of req_pair. Note that at out_frac == 90%,
+        // balanced >= 82.5% still requires in_frac >= 75% (no relaxation).
+        const bool tight_out_pair_ok =
+            k >= 4 &&
+            gap >= std::max(2.0 * options.min_absolute_delta, 5.0 * sigma_out) &&
+            gap >= 0.50 * lift &&
+            out_frac >= 0.90 &&
+            in_frac >= std::max(0.65, req_pair - 0.10) &&
+            0.5 * (in_frac + out_frac) >= 0.5 * (req_pair + 0.85) + 0.025;
+
         const char* fail_reason = nullptr;
         if (lift < options.min_absolute_delta || gap <= 0.0) fail_reason = "lift/gap";
         else if (gap < req_sigma * sigma_out) fail_reason = "sigma_gap";
         else if (gap < req_rel * lift && !nested_tier_rel_ok) fail_reason = "rel_gap";
         else if (peak_lift > 0.0 && lift < options.min_uniformity * peak_lift && !dual_rank_coset_ok)
             fail_reason = "uniformity";
-        else if (in_frac < req_pair || out_frac < 0.85) fail_reason = "pair_sep";
+        else if ((in_frac < req_pair || out_frac < 0.85) && !tight_out_pair_ok) fail_reason = "pair_sep";
 
         if (fail_reason) {
             std::ostringstream fd;

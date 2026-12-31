@@ -452,19 +452,11 @@ static std::vector<std::vector<double>> probe_bank_groups(
     std::vector<std::vector<double>> timings(n, std::vector<double>(n, 0.0));
     if (n < 4) return timings;
 
-    const size_t base_inner = std::max<size_t>(num_reads_inner, 50);
-    size_t small_min_inner = 50;
+    size_t min_inner = 50;
 #if defined(__aarch64__)
-    {
-        uint64_t freq = 0;
-        asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-        // On low-frequency AArch64 timers (e.g., Tegra X1 19.2 MHz), amplify
-        // inner reads for small bank counts (<= 32 banks) so small same-channel
-        // deltas don't quantize in 0.5-tick steps, while staying away from
-        // integer LPDDR4 tREFI multiples (~110 iters ~= 5.3 * tREFI).
-        if (freq > 0 && freq <= 25000000ULL) small_min_inner = 110;
-    }
+    min_inner = arm64_hierarchy_min_inner(read_arm64_cntfrq());
 #endif
+    const size_t base_inner = std::max<size_t>(num_reads_inner, min_inner);
 
     // Warm up CPU/memory clocks for ~250ms so DVFS settles before probing.
     warmup_clocks(live_sets, 0.25);
@@ -525,8 +517,7 @@ static std::vector<std::vector<double>> probe_bank_groups(
         const size_t nr = rb.size();
         if (nr < 4) continue;
         const bool small_region = (nr <= 32);
-        const size_t r_inner = std::max<size_t>(
-            num_reads_inner, small_region ? small_min_inner : 50);
+        const size_t r_inner = base_inner;
         const size_t r_outer = 2;
         const size_t r_pairs = small_region ? 20 : 3;
         if (nr <= 128) {
@@ -629,19 +620,21 @@ static std::vector<std::vector<double>> probe_bank_latencies_multi(
     const size_t lat_outer = 2;
     const size_t samples_per_bank = 3;
 
+    // Sweep all banks on the inner loop and samples on the outer loop, taking
+    // the minimum across temporally separated passes so a transient OS interrupt
+    // or DVFS blip cannot spike multiple samples of a bank or consecutive banks
+    // in the same memory controller.
     auto measure_current_cpu = [&]() -> std::vector<double> {
         std::vector<double> latencies(n, 0.0);
-        for (size_t a = 0; a < n; ++a) {
-            const auto& sa = live_sets[a];
-            if (sa.empty()) continue;
-            const size_t cnt = std::min(samples_per_bank, sa.size());
-            std::vector<double> vals;
-            vals.reserve(cnt);
-            for (size_t k = 0; k < cnt; ++k) {
-                const size_t idx = (k * sa.size()) / cnt;
-                vals.push_back(double(getSingleTimingUnscaled(sa[idx].first, lat_outer, lat_inner)));
+        for (size_t k = 0; k < samples_per_bank; ++k) {
+            for (size_t a = 0; a < n; ++a) {
+                const auto& sa = live_sets[a];
+                if (sa.empty()) continue;
+                const size_t cnt = std::min(samples_per_bank, sa.size());
+                const size_t idx = ((k % cnt) * sa.size()) / cnt;
+                const double t = double(getSingleTimingUnscaled(sa[idx].first, lat_outer, lat_inner));
+                if (latencies[a] == 0.0 || t < latencies[a]) latencies[a] = t;
             }
-            latencies[a] = drama::median_double(vals);
         }
         return latencies;
     };
@@ -661,7 +654,7 @@ static std::vector<std::vector<double>> probe_bank_latencies_multi(
             CPU_ZERO(&pin);
             CPU_SET(cpus[ci], &pin);
             if (sched_setaffinity(0, sizeof(pin), &pin) != 0) continue;
-            if (ci > 0) warmup_clocks(live_sets, 0.05);
+            if (ci > 0) warmup_clocks(live_sets, 0.25);
             per_cluster.push_back(measure_current_cpu());
         }
         if (have_orig) sched_setaffinity(0, sizeof(orig_mask), &orig_mask);

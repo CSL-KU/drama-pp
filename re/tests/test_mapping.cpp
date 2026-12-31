@@ -537,6 +537,17 @@ int main() {
             assert(c300.outer == 7 && c300.inner == 3);
             const TimingLoopConfig c1g = arm64_auto_timing_loops(1000000000ULL);
             assert(c1g.outer == 8 && c1g.inner == 2);
+
+            // Pairwise hierarchy probing inner-loop floor scales up on low-frequency
+            // AArch64 timers (19.2-31.25 MHz) so ~3-4 ns sub-channel deltas don't
+            // quantize near the noise floor, while staying at 50 on >= 54 MHz / 1 GHz.
+            assert(arm64_hierarchy_min_inner(0) == 50);
+            assert(arm64_hierarchy_min_inner(19200000ULL) == 110);
+            assert(arm64_hierarchy_min_inner(24000000ULL) == 110);
+            assert(arm64_hierarchy_min_inner(31250000ULL) == 100);
+            assert(arm64_hierarchy_min_inner(54000000ULL) == 50);
+            assert(arm64_hierarchy_min_inner(100000000ULL) == 50);
+            assert(arm64_hierarchy_min_inner(1000000000ULL) == 50);
         }
 
         // 8c. Auto mapping size calculation and /proc/meminfo parser.
@@ -1094,6 +1105,81 @@ int main() {
         assert(h2[0].channel_found && h2[0].channels == 8);
         assert(rec_2d[0].bank_group_bits == 6 && rec_2d[0].subchannel_bits == 4 &&
                rec_2d[0].channel_bits == 3);
+
+        // AGX Orin L2(sc) tight-floor pair_sep regression: when cross-SC pairs sit
+        // tightly at the latency floor (out_frac=98.4%, sigma=0.4) while quantized
+        // same-SC pairs (in=[5.5..7.0], 11-sigma cliff) land 1 pair shy of 75% at the
+        // symmetric midpoint (71/96 = 74.0%), balanced separation must accept k=4,
+        // while noisy out-of-kernel pairs (out_frac < 95%) or weak k=2 must reject.
+        {
+            std::map<uint64_t, std::vector<double>> diffs;
+            auto make_in = [](double med, size_t n_low) {
+                std::vector<double> v(32, med);
+                for (size_t i = 0; i < n_low; ++i) v[i] = 2.5;
+                return v;
+            };
+            auto make_out = [](double med, size_t n_high) {
+                std::vector<double> v(32, med);
+                for (size_t i = 0; i < n_high; ++i) v[i] = 4.0;
+                return v;
+            };
+            // Exact XOR-closed k=4 subspace {0x04, 0x18, 0x1c}: 71/96 = 73.96% > 3.25
+            diffs[0x18] = make_in(7.0, 8);
+            diffs[0x04] = make_in(5.5, 8);
+            diffs[0x1c] = make_in(5.5, 9);
+            // Cross-SC (same-MC) diffs: 126/128 = 98.44% < 3.25, out_max=1.0, out_med=0.5, sigma~0.37
+            diffs[0x25] = make_out(1.0, 2);
+            diffs[0x21] = make_out(0.5, 0);
+            diffs[0x39] = make_out(0.5, 0);
+            diffs[0x3d] = make_out(0.0, 0);
+
+            const auto sc_ok = drama::detail::detect_pairwise_subspace(
+                diffs, 6, 64, BankGroupOptions(), 5);
+            assert(sc_ok.found && sc_ok.group_size == 4 && sc_ok.kernel_dim == 2);
+
+            // Also verify inner=100 AGX Orin Region 1 trace (in=[11.0..19.5], out=[-0.5..0.5],
+            // 26-sigma cliff, in_frac=72.9%, out_frac=94.5%, balanced=83.7%).
+            std::map<uint64_t, std::vector<double>> diffs_100;
+            diffs_100[0x1c] = make_in(19.5, 8);
+            diffs_100[0x0c] = make_in(11.0, 9);
+            diffs_100[0x10] = make_in(11.0, 9);
+            diffs_100[0x31] = make_out(0.5, 7);
+            diffs_100[0x21] = make_out(0.0, 0);
+            diffs_100[0x3d] = make_out(0.0, 0);
+            diffs_100[0x2d] = make_out(-0.5, 0);
+            for (size_t i = 0; i < 7; ++i) diffs_100[0x31][i] = 7.0;
+            const auto sc_100 = drama::detail::detect_pairwise_subspace(
+                diffs_100, 6, 64, BankGroupOptions(), 5);
+            assert(sc_100.found && sc_100.group_size == 4 && sc_100.kernel_dim == 2);
+
+            // Negative check 1: noisy out-group (out_frac = 116/128 = 90.6%, balanced = 82.3% < 82.5%)
+            // and out_frac < 90% must reject.
+            auto diffs_noisy_out = diffs;
+            diffs_noisy_out[0x25] = make_out(1.0, 12);
+            const auto sc_noisy = drama::detail::detect_pairwise_subspace(
+                diffs_noisy_out, 6, 64, BankGroupOptions(), 5);
+            assert(!sc_noisy.found);
+
+            // Negative check 2: in_frac below 65% (60/96 = 62.5%) must still reject.
+            auto diffs_low_in = diffs;
+            diffs_low_in[0x18] = make_in(7.0, 12);
+            diffs_low_in[0x04] = make_in(5.5, 12);
+            diffs_low_in[0x1c] = make_in(5.5, 12);
+            const auto sc_low_in = drama::detail::detect_pairwise_subspace(
+                diffs_low_in, 6, 64, BankGroupOptions(), 5);
+            assert(!sc_low_in.found);
+
+            // Negative check 3: k=2 (trivially XOR-closed) must never trigger tight_out_pair_ok.
+            std::map<uint64_t, std::vector<double>> diffs_k2;
+            diffs_k2[0x04] = make_in(6.0, 8); // 24/32 = 75% < 85% req for k=2
+            diffs_k2[0x18] = make_out(1.0, 0);
+            diffs_k2[0x1c] = make_out(0.5, 0);
+            diffs_k2[0x25] = make_out(0.5, 0);
+            diffs_k2[0x21] = make_out(0.0, 0);
+            const auto sc_k2 = drama::detail::detect_pairwise_subspace(
+                diffs_k2, 6, 64, BankGroupOptions(), 5);
+            assert(!sc_k2.found);
+        }
     }
 
     // Asymmetric 1R + 2R dual-channel (48 banks): Ch0 (bit 8 == 0) has 2 ranks split

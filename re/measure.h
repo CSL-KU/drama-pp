@@ -324,6 +324,19 @@ inline TimingLoopConfig arm64_auto_timing_loops(uint64_t cntfrq_hz) {
     return TimingLoopConfig{8, 2};                                  // >500 MHz (1 GHz ARMv8.6+: Graviton3/4, Grace, AmpereOne)
 }
 
+// Minimum inner-loop read count for pairwise DRAM hierarchy probing on AArch64.
+// Targets an effective timer resolution (cntfrq_hz * inner) of >= ~3 GHz so
+// small (~3-4 ns/access) sub-channel or same-channel contention deltas produce
+// >= 10 ticks instead of quantizing near the 5-tick noise floor on 19.2-31.25 MHz
+// timers, while staying at 50 on >= 54 MHz / 1 GHz timers. Uses 110 for <= 25 MHz
+// (e.g. Tegra X1 19.2 MHz) to stay away from integer LPDDR4 tREFI multiples
+// (~110 iters ~= 5.3 * tREFI).
+inline size_t arm64_hierarchy_min_inner(uint64_t cntfrq_hz) {
+    if (cntfrq_hz > 0 && cntfrq_hz <= 25000000ULL) return 110;  // 19.2-24 MHz (Tegra X1, Snapdragon, Apple M)
+    if (cntfrq_hz > 0 && cntfrq_hz <= 40000000ULL) return 100;  // 31.25 MHz (Jetson Orin Nano/NX/AGX)
+    return 50;                                                  // >= 54 MHz (RPi 4/5, Graviton3/4, Grace, AmpereOne)
+}
+
 #if defined(__aarch64__)
 inline uint64_t read_arm64_cntfrq() {
     uint64_t freq = 0;
