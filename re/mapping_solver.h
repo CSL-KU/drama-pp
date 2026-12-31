@@ -4162,8 +4162,11 @@ inline HierarchyResult recover_region_hierarchy(
         // BG-level cross-BG fallback when bank groups are already known: excludes
         // same-BG pairs so same-BG tCCD_L/tWTR_L spikes (or BG-representative sparse
         // probing such as half-duplex R/W channel probes) do not obscure the coarser
-        // channel subspace inside V_BG.
-        if (out.bank_group.found && within_bg_bits > 0 && bg_basis.size() >= 2) {
+        // channel subspace inside V_BG. Require bg_basis.size() >= 3 and min_kernel_dim = 2
+        // (>= 4 BGs/channel, genuine GF(2) closure) so a noisy single-channel 4-BG
+        // region cannot trigger a spurious k=2 (n=2 pairs) channel split; any 1Rx16
+        // 2-BG/ch dual-channel region is still handled by bank-level L3(ch-bw) (k=8).
+        if (out.bank_group.found && within_bg_bits > 0 && bg_basis.size() >= 3) {
             std::vector<double> bg_ch_base(r_banks.size(), 0.0);
             std::vector<bool> bg_ch_has_base(r_banks.size(), false);
             std::vector<double> bg_valid_bases;
@@ -4211,7 +4214,7 @@ inline HierarchyResult recover_region_hierarchy(
                 }
                 const size_t max_bg_kdim = std::min<size_t>(6, bg_basis.size() - 1);
                 const auto bg_sub = detail::detect_pairwise_subspace(
-                    bg_ch_diffs, bg_basis.size(), seen_bgs.size(), options, max_bg_kdim, 1);
+                    bg_ch_diffs, bg_basis.size(), seen_bgs.size(), options, max_bg_kdim, 2);
                 if (bg_sub.found) {
                     const auto orth = detail::orthogonal_masks(bg_basis, bg_sub.kernel);
                     if (orth.size() == bg_basis.size() - bg_sub.kernel_dim) {

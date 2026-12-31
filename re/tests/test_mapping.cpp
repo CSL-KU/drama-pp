@@ -2839,6 +2839,31 @@ int main() {
                 assert(hres[0].bank_group.found && hres[0].bank_group.bank_groups == 4 &&
                        hres[0].bank_group.banks_per_group == 4);
                 assert(!hres[0].channel_found && !hres[0].rank_found && !hres[0].subchannel_found);
+
+                // Even if one BG XOR diff (n=2 BG pairs) has an elevated BG-pair median
+                // from non-uniform per-bank R/W contention jitter (so bank-level L3(ch-bw)
+                // sees no closed coset, as on single-channel 1R 16-bank DDR4), L3(ch-bg)
+                // must NOT accept a trivially closed k=2 channel split.
+                auto rw16_spiked = rw16;
+                const double bank_grad[4] = {16.0, 10.0, 10.0, 1.0};
+                for (size_t i = 0; i < 16; ++i) {
+                    const uint64_t bgi = eval_masks(sets16[i].front(), {r_bg0, r_bg1});
+                    const uint64_t bai = eval_masks(sets16[i].front(), {r_ba0, r_ba1});
+                    for (size_t j = i + 1; j < 16; ++j) {
+                        const uint64_t bgj = eval_masks(sets16[j].front(), {r_bg0, r_bg1});
+                        const uint64_t baj = eval_masks(sets16[j].front(), {r_ba0, r_ba1});
+                        if ((bgi ^ bgj) == 1) {
+                            rw16_spiked[i][j] = rw16_spiked[j][i] += bank_grad[bai ^ baj];
+                        }
+                    }
+                }
+                std::vector<Region> rec_sp = {sc1r};
+                const auto hres_sp = recover_hierarchy(
+                    sets16, rec_sp, rd16, BankGroupOptions(), nullptr, nullptr, &rw16_spiked);
+                assert(hres_sp.size() == 1 && hres_sp[0].bank_group.found &&
+                       hres_sp[0].bank_group.bank_groups == 4);
+                assert(!hres_sp[0].channel_found && !hres_sp[0].rank_found &&
+                       !hres_sp[0].subchannel_found);
             }
         }
     }
